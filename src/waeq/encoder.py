@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -16,6 +16,14 @@ from waeq.codecs import (
     is_trajectory_codec,
 )
 from waeq.codecs.passthrough import encode_passthrough
+from waeq.compensate import (
+    DEFAULT_CALIBRATION_LABEL,
+    Compensator,
+    calibration_batches_from_texts,
+    check_compensation_config,
+    collect_hessian_store,
+    default_calibration_text,
+)
 from waeq.container import WaeqWriter, encode_tokenizer_files
 from waeq.math_ops import compute_error_metrics
 from waeq.safetensors_io import (
@@ -46,6 +54,49 @@ def _should_passthrough(name: str, shape: tuple[int, ...], config: CodecConfig) 
     return False
 
 
+def _prepare_compensator(
+    source: SafeTensorsModelSource,
+    config: CodecConfig,
+    tensor_names: list[str],
+    *,
+    calibration_texts: Sequence[str] | None,
+    hessian_cache: str | os.PathLike[str] | None,
+    calibration_dtype: torch.dtype,
+    keep_hessians: bool,
+    progress_cb: Callable[[str, int, int], None] | None,
+) -> tuple[CodecConfig, Compensator | None]:
+    """Collect the input statistics that `config.compensate` needs; (config, None) if it is "none"."""
+    if config.compensate == "none":
+        return config, None
+    check_compensation_config(config)
+    if source.model_dir is None:
+        raise ValueError("error compensation needs a model directory: it loads the tokenizer and the model for calibration")
+    if not config.calibration:
+        config = replace(config, calibration="custom text" if calibration_texts else DEFAULT_CALIBRATION_LABEL)
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(source.model_dir))
+    if calibration_texts is None:
+        calibration_texts = [default_calibration_text()]
+    batches = calibration_batches_from_texts(
+        tokenizer,
+        list(calibration_texts),
+        count=config.calibration_samples,
+        length=config.calibration_length,
+        seed=config.calibration_seed,
+    )
+    store = collect_hessian_store(
+        source.model_dir,
+        batches,
+        tensor_names=tensor_names,
+        cache_dir=hessian_cache,
+        layers_per_pass=config.calibration_layers_per_pass,
+        dtype=calibration_dtype,
+        progress_cb=progress_cb,
+    )
+    return config, Compensator(config, store, drop_after_use=not keep_hessians)
+
+
 def encode_safetensors_model(
     source_path: str | os.PathLike[str],
     output_path: str | os.PathLike[str],
@@ -56,6 +107,10 @@ def encode_safetensors_model(
     compute_metrics: bool = True,
     progress_cb: Callable[[str, int, int], None] | None = None,
     tensor_filter: Callable[[str], bool] | None = None,
+    calibration_texts: Sequence[str] | None = None,
+    hessian_cache: str | os.PathLike[str] | None = None,
+    calibration_dtype: torch.dtype = torch.float32,
+    keep_hessians: bool = False,
 ) -> EncodeReport:
     """Stream an F16 SafeTensors model into a standalone .waeq equation archive.
 
@@ -70,6 +125,13 @@ def encode_safetensors_model(
         tensor_filter: Optional predicate selecting which tensors to encode. A filtered
             archive is a measurement artifact: its manifest covers only the selected
             tensors and it cannot be loaded for generation.
+        calibration_texts: Texts for error compensation (`config.compensate`); WikiText-103
+            validation when None.
+        hessian_cache: Directory for the per-layer input statistics; in memory when None.
+            They are collected again for every archive unless `keep_hessians` is set.
+        calibration_dtype: Dtype the source model runs in while collecting them.
+        keep_hessians: Leave the cached statistics in place after encoding, so that a
+            directory with every H can be reused for another archive (or removed by hand).
 
     Returns:
         EncodeReport containing the finalized ModelManifest and per-item metrics.
@@ -78,6 +140,18 @@ def encode_safetensors_model(
     source = SafeTensorsModelSource(source_path)
     tok_files = encode_tokenizer_files(source.model_dir) if bundle_tokenizer else {}
 
+    use_trajectories = is_trajectory_codec(config.codec)
+    shapes = {
+        name: shape
+        for name, shape in source.tensor_shapes.items()
+        if tensor_filter is None or tensor_filter(name)
+    }
+    config, compensator = _prepare_compensator(
+        source, config, list(shapes),
+        calibration_texts=calibration_texts, hessian_cache=hessian_cache,
+        calibration_dtype=calibration_dtype, keep_hessians=keep_hessians, progress_cb=progress_cb,
+    )
+
     writer = WaeqWriter(
         codec_config=config,
         model_config=source.model_config,
@@ -85,12 +159,6 @@ def encode_safetensors_model(
         tied_weights=source.tied_weights,
     )
 
-    use_trajectories = is_trajectory_codec(config.codec)
-    shapes = {
-        name: shape
-        for name, shape in source.tensor_shapes.items()
-        if tensor_filter is None or tensor_filter(name)
-    }
     if use_trajectories:
         traj_groups, standalone_names = group_layer_tensors(shapes, min_dim=2)
     else:
@@ -105,7 +173,9 @@ def encode_safetensors_model(
         layer_indices = [idx for idx, _ in members]
         member_names = tuple(name for _, name in members)
         tensors = [source.get_tensor(name, device=device) for name in member_names]
-        blob = encode_trajectory(group_name, tensors, config, layer_indices=layer_indices)
+        sub_kwargs = compensator.trajectory_kwargs(member_names, tensors) if compensator is not None else None
+        blob = encode_trajectory(group_name, tensors, config, layer_indices=layer_indices, sub_kwargs=sub_kwargs)
+        del sub_kwargs
         writer.add_blob(blob, kind="trajectory", member_names=member_names)
 
         if compute_metrics:
@@ -138,7 +208,8 @@ def encode_safetensors_model(
         if _should_passthrough(name, tuple(tensor.shape), config):
             blob = encode_passthrough(name, tensor, config)
         else:
-            blob = encode_tensor(name, tensor, config)
+            page_kwargs = compensator.page_kwargs(name, tensor) if compensator is not None else {}
+            blob = encode_tensor(name, tensor, config, **page_kwargs)
         writer.add_blob(blob, kind="tensor")
 
         if compute_metrics:
@@ -164,6 +235,8 @@ def encode_safetensors_model(
             progress_cb(name, done, total_items)
 
     summary_metrics = summarize_tensor_metrics(metrics_list)
+    if compensator is not None:
+        summary_metrics["compensation"] = compensator.summary()
     manifest = writer.finalize(output_path, summary_metrics=summary_metrics)
     elapsed = time.perf_counter() - t0
     return EncodeReport(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -50,8 +51,17 @@ def is_trajectory_codec(codec_name: str) -> bool:
     return codec_name in TRAJECTORY_CODECS
 
 
-def encode_tensor(name: str, tensor: torch.Tensor, config: CodecConfig) -> EncodedBlob:
-    """Dispatch single-tensor encoding to the registered codec."""
+def encode_tensor(
+    name: str,
+    tensor: torch.Tensor,
+    config: CodecConfig,
+    **encoder_kwargs: Any,
+) -> EncodedBlob:
+    """Dispatch single-tensor encoding to the registered codec.
+
+    `encoder_kwargs` are passed to the page codec; today that is `indices` (level indices
+    chosen by error compensation) and `column_weights` (importance of each input channel).
+    """
     codec_name = config.codec
     if codec_name == "hybrid":
         codec_name = config.hybrid_sub_codec
@@ -60,7 +70,9 @@ def encode_tensor(name: str, tensor: torch.Tensor, config: CodecConfig) -> Encod
     if codec_name not in TENSOR_CODECS:
         raise ValueError(f"Unknown tensor codec: {codec_name!r}. Available: {list(TENSOR_CODECS)}")
     encoder, _ = TENSOR_CODECS[codec_name]
-    return encoder(name, tensor, config)
+    if encoder_kwargs and codec_name not in ("quantile_curve", "spline_quantile"):
+        raise ValueError(f"{codec_name} cannot take level indices or column weights")
+    return encoder(name, tensor, config, **encoder_kwargs)
 
 
 def decode_tensor(
@@ -81,13 +93,23 @@ def encode_trajectory(
     config: CodecConfig,
     *,
     layer_indices: list[int] | None = None,
+    sub_kwargs: Callable[[int], dict[str, Any]] | None = None,
 ) -> EncodedBlob:
-    """Dispatch cross-layer trajectory encoding to the registered trajectory codec."""
+    """Dispatch cross-layer trajectory encoding to the registered trajectory codec.
+
+    `sub_kwargs(k)` returns extra keyword arguments for the page codec of basis tensor k
+    (level indices from error compensation); only the identity spline hybrid supports it.
+    """
     if config.codec not in TRAJECTORY_CODECS:
         raise ValueError(
             f"Unknown trajectory codec: {config.codec!r}. Available: {list(TRAJECTORY_CODECS)}"
         )
-    return TRAJECTORY_CODECS[config.codec](group_name, tensors, config, layer_indices=layer_indices)
+    encoder = TRAJECTORY_CODECS[config.codec]
+    if sub_kwargs is None:
+        return encoder(group_name, tensors, config, layer_indices=layer_indices)
+    if config.codec != "hybrid":
+        raise ValueError(f"{config.codec} has no page codec to compensate")
+    return encoder(group_name, tensors, config, layer_indices=layer_indices, sub_kwargs=sub_kwargs)
 
 
 __all__ = [

@@ -17,6 +17,8 @@ import torch
 from waeq.codecs.base import (
     array_to_bytes,
     bytes_to_tensor,
+    column_weights_to_pages,
+    indices_to_pages,
     make_blob,
     pad_to_pages,
     torch_dtype_name,
@@ -31,8 +33,19 @@ from waeq.math_ops import (
 from waeq.types import CodecConfig, EncodedBlob
 
 
-def encode_spline_quantile(name: str, tensor: torch.Tensor, config: CodecConfig) -> EncodedBlob:
-    """Encode tensor into per-page monotone PCHIP cubic Hermite quantile curves + packed coords."""
+def encode_spline_quantile(
+    name: str,
+    tensor: torch.Tensor,
+    config: CodecConfig,
+    *,
+    indices: torch.Tensor | None = None,
+    column_weights: torch.Tensor | None = None,
+) -> EncodedBlob:
+    """Encode tensor into per-page monotone PCHIP cubic Hermite quantile curves + packed coords.
+
+    `indices` (tensor-shaped level indices) bypasses nearest rounding; `column_weights`
+    (per input channel of a 2D tensor) makes the codebook fit importance-weighted.
+    """
     bits = max(1, min(8, int(config.bits)))
     flat = tensor.detach().float().reshape(-1)
     pages, pad = pad_to_pages(flat, config.page_size)
@@ -50,8 +63,11 @@ def encode_spline_quantile(name: str, tensor: torch.Tensor, config: CodecConfig)
             bits=bits,
             num_knots=config.num_knots,
             lloyd_iters=config.lloyd_iters,
+            weights=column_weights_to_pages(column_weights, tensor, config.page_size),
         )
         eff_knots = int(x_knots.shape[0])
+        if indices is not None:
+            q_idx = indices_to_pages(indices, num_pages, page_len)
         packed = pack_bits(q_idx.cpu().numpy(), bits)
 
     return make_blob(
