@@ -12,6 +12,10 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
+from waeq.gguf import GGMLType, GGUFValueType, GgufKV, hf_to_gguf_name, permute_qk_rows, permuted_projection
+from waeq.gguf_writer import write_gguf_from_tensors
+from waeq.safetensors_io import SafeTensorsModelSource
+
 
 def build_tiny_hf_llama_checkpoint(
     model_dir: Path,
@@ -92,3 +96,35 @@ def build_tiny_hf_llama_checkpoint(
 @pytest.fixture
 def tiny_hf_llama_factory():
     return build_tiny_hf_llama_checkpoint
+
+
+def build_tiny_gguf_from_hf(src_dir: Path, gguf_path: Path, *, default_type: GGMLType = GGMLType.Q8_0) -> None:
+    src = SafeTensorsModelSource(src_dir)
+    cfg = src.model_config
+    kvs = [
+        GgufKV("general.architecture", GGUFValueType.STRING, "llama"),
+        GgufKV("general.name", GGUFValueType.STRING, "tiny-llama-test"),
+        GgufKV("llama.context_length", GGUFValueType.UINT32, int(cfg["max_position_embeddings"])),
+        GgufKV("llama.embedding_length", GGUFValueType.UINT32, int(cfg["hidden_size"])),
+        GgufKV("llama.block_count", GGUFValueType.UINT32, int(cfg["num_hidden_layers"])),
+        GgufKV("llama.feed_forward_length", GGUFValueType.UINT32, int(cfg["intermediate_size"])),
+        GgufKV("llama.attention.head_count", GGUFValueType.UINT32, int(cfg["num_attention_heads"])),
+        GgufKV("llama.attention.head_count_kv", GGUFValueType.UINT32, int(cfg["num_key_value_heads"])),
+        GgufKV("llama.attention.layer_norm_rms_epsilon", GGUFValueType.FLOAT32, float(cfg.get("rms_norm_eps", 1e-6))),
+        GgufKV("llama.vocab_size", GGUFValueType.UINT32, int(cfg["vocab_size"])),
+    ]
+    tensors = {}
+    for name in src.tensor_names:
+        weight = src.get_tensor(name)
+        which = permuted_projection(name)
+        if which is not None:  # llama.cpp stores Q and K rows in its RoPE pair layout
+            heads = int(cfg["num_key_value_heads" if which == "k" else "num_attention_heads"])
+            weight = permute_qk_rows(weight, heads, to_gguf=True)
+        tensors[hf_to_gguf_name(name)] = weight
+    write_gguf_from_tensors(gguf_path, tensors, kvs, default_type=default_type)
+
+
+@pytest.fixture
+def tiny_gguf_builder():
+    """Write the tiny checkpoint as a GGUF with llama.cpp's tensor layout and metadata."""
+    return build_tiny_gguf_from_hf

@@ -410,36 +410,10 @@ def test_hf_gguf_name_map_passthrough_and_variants() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_tiny_gguf_from_hf(src_dir: Path, gguf_path: Path, *, default_type: GGMLType = GGMLType.Q8_0) -> None:
-    src = SafeTensorsModelSource(src_dir)
-    cfg = src.model_config
-    kvs = [
-        GgufKV("general.architecture", GGUFValueType.STRING, "llama"),
-        GgufKV("general.name", GGUFValueType.STRING, "tiny-llama-test"),
-        GgufKV("llama.context_length", GGUFValueType.UINT32, int(cfg["max_position_embeddings"])),
-        GgufKV("llama.embedding_length", GGUFValueType.UINT32, int(cfg["hidden_size"])),
-        GgufKV("llama.block_count", GGUFValueType.UINT32, int(cfg["num_hidden_layers"])),
-        GgufKV("llama.feed_forward_length", GGUFValueType.UINT32, int(cfg["intermediate_size"])),
-        GgufKV("llama.attention.head_count", GGUFValueType.UINT32, int(cfg["num_attention_heads"])),
-        GgufKV("llama.attention.head_count_kv", GGUFValueType.UINT32, int(cfg["num_key_value_heads"])),
-        GgufKV("llama.attention.layer_norm_rms_epsilon", GGUFValueType.FLOAT32, float(cfg.get("rms_norm_eps", 1e-6))),
-        GgufKV("llama.vocab_size", GGUFValueType.UINT32, int(cfg["vocab_size"])),
-    ]
-    tensors = {}
-    for name in src.tensor_names:
-        weight = src.get_tensor(name)
-        which = permuted_projection(name)
-        if which is not None:  # llama.cpp stores Q and K rows in its RoPE pair layout
-            heads = int(cfg["num_key_value_heads" if which == "k" else "num_attention_heads"])
-            weight = permute_qk_rows(weight, heads, to_gguf=True)
-        tensors[hf_to_gguf_name(name)] = weight
-    write_gguf_from_tensors(gguf_path, tensors, kvs, default_type=default_type)
-
-
-def test_open_model_source_dispatch(tmp_path: Path, tiny_hf_llama_factory) -> None:
+def test_open_model_source_dispatch(tmp_path: Path, tiny_hf_llama_factory, tiny_gguf_builder) -> None:
     hf_dir = tiny_hf_llama_factory(tmp_path / "hf_model", tied=True)
     gguf_path = tmp_path / "tiny.gguf"
-    _build_tiny_gguf_from_hf(hf_dir, gguf_path)
+    tiny_gguf_builder(hf_dir, gguf_path)
 
     s_dir = open_model_source(hf_dir)
     assert isinstance(s_dir, SafeTensorsModelSource)
@@ -462,11 +436,11 @@ def test_open_model_source_dispatch(tmp_path: Path, tiny_hf_llama_factory) -> No
 
 
 def test_gguf_encode_inspect_export_and_info_cli(
-    tmp_path: Path, capsys, tiny_hf_llama_factory
+    tmp_path: Path, capsys, tiny_hf_llama_factory, tiny_gguf_builder
 ) -> None:
     hf_dir = tiny_hf_llama_factory(tmp_path / "hf_model", tied=True)
     src_gguf = tmp_path / "tiny_src.gguf"
-    _build_tiny_gguf_from_hf(hf_dir, src_gguf, default_type=GGMLType.Q8_0)
+    tiny_gguf_builder(hf_dir, src_gguf, default_type=GGMLType.Q8_0)
 
     # 1. gguf-info CLI (--json and text)
     assert cli_main(["gguf-info", str(src_gguf), "--json"]) == 0

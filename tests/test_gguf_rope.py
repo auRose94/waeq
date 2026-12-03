@@ -18,7 +18,6 @@ from waeq.gguf import (
 from waeq.gguf_writer import export_waeq_to_gguf
 from waeq.safetensors_io import SafeTensorsModelSource
 from waeq.types import CodecConfig
-from tests.test_gguf import _build_tiny_gguf_from_hf
 
 
 def test_permutation_puts_halves_in_adjacent_pairs() -> None:
@@ -59,11 +58,11 @@ def test_which_tensors_and_architectures_are_affected() -> None:
     assert not {"qwen2", "qwen3", "glm4", "glm4moe", "gemma", "deepseek2"} & SPLIT_HALF_ROPE_ARCHS
 
 
-def test_llama_q_and_k_survive_a_gguf_round_trip_exactly(tmp_path: Path, tiny_hf_llama_factory) -> None:
+def test_llama_q_and_k_survive_a_gguf_round_trip_exactly(tmp_path: Path, tiny_hf_llama_factory, tiny_gguf_builder) -> None:
     """HF -> GGUF (llama.cpp layout) -> .waeq -> GGUF must hand back the same Q/K rows in each layout."""
     hf_dir = tiny_hf_llama_factory(tmp_path / "hf", tied=True)
     gguf_path = tmp_path / "tiny_f16.gguf"
-    _build_tiny_gguf_from_hf(hf_dir, gguf_path, default_type=GGMLType.F16)
+    tiny_gguf_builder(hf_dir, gguf_path, default_type=GGMLType.F16)
 
     hf = SafeTensorsModelSource(hf_dir)
     heads = int(hf.model_config["num_attention_heads"])
