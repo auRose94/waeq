@@ -83,6 +83,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         calibration_texts=calibration_texts,
         hessian_cache=args.hessian_cache,
         calibration_dtype=calibration_dtype,
+        workers=args.workers,
     )
     m = report.manifest
     out_file_size = Path(args.output).stat().st_size
@@ -184,6 +185,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         residency=args.residency,
         tokenizer_path=args.tokenizer,
         verify_checksum=args.verify,
+        workers=args.workers,
     ) as lm:
         def _stream(tok: str) -> None:
             print(tok, end="", flush=True)
@@ -451,6 +453,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument("--keep-embeddings-fp16", action="store_true")
     p_enc.add_argument("--no-tokenizer", action="store_true")
     p_enc.add_argument("--skip-metrics", action="store_true")
+    p_enc.add_argument("--workers", type=int, default=1,
+                       help="encoder worker threads for chunked page-codec fitting "
+                            "(1 = sequential; 0 = auto: CPU count capped at 32)")
     p_enc.add_argument("--device", default=None)
     p_enc.add_argument("--quiet", action="store_true")
     p_enc.add_argument("--json", action="store_true")
@@ -479,6 +484,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--tokenizer", default=None)
     p_gen.add_argument("--layer-drift", type=float, default=0.0, help="Experimental sinusoidal layer-X interpolation amplitude")
     p_gen.add_argument("--cache-weights", action="store_true", help="Memoize synthesized weights (fast repeated tokens; costs a materialized model's worth of RAM)")
+    p_gen.add_argument("--workers", type=int, default=1,
+                       help="synthesis worker threads for chunked per-page decoding "
+                            "(1 = sequential; 0 = auto: CPU count capped at 32)")
     p_gen.add_argument("--verify", action="store_true")
     p_gen.add_argument("--stream", action="store_true")
     p_gen.add_argument("--json", action="store_true")

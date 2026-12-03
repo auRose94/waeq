@@ -410,3 +410,19 @@ def test_cached_statistics_are_reused_by_a_later_archive(tmp_path: Path, tiny_hf
     ).manifest
     assert third.sha256 == first.sha256
     assert not list(cache.iterdir())  # consumed on the way out
+
+
+@pytest.mark.parametrize("mode", ["gptq", "imatrix"])
+def test_workers_do_not_change_a_compensated_archive(tmp_path: Path, tiny_hf_llama_factory, mode: str) -> None:
+    """Compensation always takes the whole-tensor path, so the worker count cannot matter."""
+    src_dir = tiny_hf_llama_factory(tmp_path / "src", tied=True)
+    config = _config(page_size=256, compensate=mode, calibration_samples=2, calibration_length=32)
+    one = encode_safetensors_model(
+        src_dir, tmp_path / "one.waeq", config, compute_metrics=False, calibration_texts=[_CALIB_TEXT], workers=1,
+    ).manifest
+    four = encode_safetensors_model(
+        src_dir, tmp_path / "four.waeq", config, compute_metrics=False, calibration_texts=[_CALIB_TEXT], workers=4,
+        hessian_cache=tmp_path / "h", keep_hessians=True,
+    ).manifest
+    assert four.sha256 == one.sha256
+    assert four.payload_bytes == one.payload_bytes

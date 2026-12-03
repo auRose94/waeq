@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,13 +34,59 @@ import torch.nn.functional as F
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from waeq.codecs import decode_tensor, decode_trajectory_at
+from waeq.codecs.base import resolve_workers, torch_thread_pool
+from waeq.codecs.dct_block import decode_dct_block
 from waeq.codecs.layer_trajectory import (
     _basis_weights_at_x,
     combine_basis,
     decode_trajectory_basis,
 )
+from waeq.codecs.quantile_curve import decode_quantile_curve
+from waeq.codecs.spline_quantile import decode_spline_quantile
 from waeq.container import WaeqReader, extract_tokenizer_files
 from waeq.types import BlobIndexEntry, EncodedBlob, ModelManifest
+
+# Decoders whose per-page independence allows chunked parallel synthesis. Blobs in any
+# other codec decode through the whole-tensor decode_tensor path unchanged.
+_PAGE_DECODERS = {
+    "quantile_curve": decode_quantile_curve,
+    "spline_quantile": decode_spline_quantile,
+    "dct_block": decode_dct_block,
+}
+
+
+def _decode_page_blob(
+    blob: EncodedBlob,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    executor: Executor | None,
+) -> torch.Tensor:
+    """Decode a blob, using the chunked parallel path when a pool is available."""
+    decoder = _PAGE_DECODERS.get(blob.codec)
+    if decoder is not None and executor is not None:
+        return decoder(blob, device=device, dtype=dtype, executor=executor)
+    return decode_tensor(blob, device=device, dtype=dtype)
+
+
+def _hybrid_sub_blob(blob: EncodedBlob, k: int) -> tuple[str, EncodedBlob]:
+    """Build the k-th basis tensor's page-codec blob exactly as decode_trajectory_basis does."""
+    sub_codec = str(blob.meta.get("sub_codec", "quantile_curve"))
+    if sub_codec not in _PAGE_DECODERS:
+        raise ValueError(f"Unknown hybrid sub-codec {sub_codec!r}")
+    layer_shape = tuple(int(d) for d in blob.meta["layer_shape"])
+    default_keys = ["coeffs", "packed_idx"]
+    key_names = blob.meta.get("sub_array_keys", [default_keys] * int(blob.meta["num_basis"]))[k]
+    sub_blob = EncodedBlob(
+        name=f"{blob.name}.basis_{k}",
+        codec=sub_codec,
+        shape=layer_shape,
+        orig_dtype=blob.orig_dtype,
+        meta=blob.meta["sub_metas"][k],
+        arrays={an: blob.arrays[f"basis_{k}.{an}"] for an in key_names},
+        array_shapes={an: blob.array_shapes[f"basis_{k}.{an}"] for an in key_names},
+        array_dtypes={an: blob.array_dtypes[f"basis_{k}.{an}"] for an in key_names},
+    )
+    return sub_codec, sub_blob
 
 
 @dataclass
@@ -122,6 +169,7 @@ class EquationWeightStore:
         reader: WaeqReader,
         *,
         residency: str = "compact",
+        workers: int | None = 1,
     ) -> None:
         if residency not in ("compact", "disk_stream"):
             raise ValueError(f"residency must be 'compact' or 'disk_stream', got {residency!r}")
@@ -129,6 +177,10 @@ class EquationWeightStore:
         self.residency = residency
         self.stats = SynthesisStats()
         self._cached_blobs: dict[str, EncodedBlob] = {}
+        # Worker threads for chunked parallel synthesis of per-page codec tensors.
+        # 1 (the default) keeps the sequential whole-tensor decode; 0 or None means auto
+        # (os.cpu_count() capped at 32). Results are identical for any worker count.
+        self._workers = resolve_workers(workers)
         # Optional float32 cache of each trajectory's decoded basis tensors. A natural
         # spline has non-zero weight on every knot at fractional x, so without this cache a
         # virtual-page sweep re-decodes all K basis tensors per layer for every x.
@@ -138,6 +190,15 @@ class EquationWeightStore:
         if residency == "compact":
             for entry in reader.manifest.entries:
                 self._cached_blobs[entry.name] = reader.read_blob(entry)
+
+    @property
+    def workers(self) -> int:
+        """Effective worker thread count for parallel synthesis (1 = sequential)."""
+        return self._workers
+
+    def set_workers(self, workers: int | None) -> None:
+        """Set the worker thread count for chunked parallel synthesis (0/None = auto)."""
+        self._workers = resolve_workers(workers)
 
     def release_decoded_basis(self) -> None:
         """Drop any cached float32 basis tensors (frees about one fp32 copy of the weights)."""
@@ -214,12 +275,15 @@ class EquationWeightStore:
                     blob = self._cached_blobs[entry.name]
                 else:
                     blob = self.reader.read_blob(entry)
-                basis = [
-                    decode_trajectory_basis(blob, k, device)
-                    for k in range(int(entry.meta["num_basis"]))
-                ]
-                self._decoded_basis[cache_key] = basis
                 eq_bytes = blob.payload_bytes
+                if self._workers > 1:
+                    basis = self._decode_all_basis_parallel(blob, device)
+                else:
+                    basis = [
+                        decode_trajectory_basis(blob, k, device)
+                        for k in range(int(entry.meta["num_basis"]))
+                    ]
+                self._decoded_basis[cache_key] = basis
             weights = _basis_weights_at_x(entry.meta, x, extrapolate=extrapolate)
             layer_shape = tuple(int(d) for d in entry.meta["layer_shape"])
             weight = combine_basis(basis.__getitem__, weights, layer_shape, device, dtype)
@@ -229,12 +293,59 @@ class EquationWeightStore:
                 blob = self._cached_blobs[entry.name]
             else:
                 blob = self.reader.read_blob(entry, array_filter=active_arrays)
-            weight = decode_trajectory_at(blob, x, device=device, dtype=dtype, extrapolate=extrapolate)
+            if self._workers > 1 and str(blob.meta.get("sub_codec", "quantile_curve")) in _PAGE_DECODERS:
+                weight = self._synthesize_trajectory_parallel(blob, x, device, dtype, extrapolate)
+            else:
+                weight = decode_trajectory_at(blob, x, device=device, dtype=dtype, extrapolate=extrapolate)
         self.stats.synthesis_calls += 1
         self.stats.equation_bytes_read += eq_bytes
         self.stats.synthesized_fp16_bytes += weight.numel() * 2
         self.stats.synthesis_time_sec += time.perf_counter() - t0
         return weight
+
+    def _decode_basis_parallel(
+        self,
+        blob: EncodedBlob,
+        k: int,
+        device: torch.device | str,
+        executor: Executor | None,
+    ) -> torch.Tensor:
+        """Decode the k-th hybrid basis tensor, chunked on the pool when available."""
+        _, sub_blob = _hybrid_sub_blob(blob, k)
+        return _decode_page_blob(sub_blob, device, torch.float32, executor)
+
+    def _decode_all_basis_parallel(
+        self,
+        blob: EncodedBlob,
+        device: torch.device | str,
+    ) -> list[torch.Tensor]:
+        """Decode every basis tensor of a hybrid trajectory with chunked parallel jobs."""
+        num_basis = int(blob.meta["num_basis"])
+        with torch_thread_pool(self._workers) as executor:
+            return [self._decode_basis_parallel(blob, k, device, executor) for k in range(num_basis)]
+
+    def _synthesize_trajectory_parallel(
+        self,
+        blob: EncodedBlob,
+        x: float,
+        device: torch.device | str,
+        dtype: torch.dtype,
+        extrapolate: str | None,
+    ) -> torch.Tensor:
+        """Evaluate W(x) with the active basis tensors decoded in chunked parallel jobs.
+
+        Mirrors decode_trajectory_at exactly, decoding only the basis tensors with
+        |w_k(x)| >= 1e-7 on the pool, then combining them on the restored main thread.
+        """
+        weights = _basis_weights_at_x(blob.meta, x, extrapolate=extrapolate)
+        layer_shape = tuple(int(d) for d in blob.meta["layer_shape"])
+        decoded: dict[int, torch.Tensor] = {}
+        with torch_thread_pool(self._workers) as executor:
+            for k in range(int(weights.shape[0])):
+                if abs(float(weights[k])) < 1e-7:
+                    continue
+                decoded[k] = self._decode_basis_parallel(blob, k, device, executor)
+        return combine_basis(decoded.__getitem__, weights, layer_shape, device, dtype)
 
     def synthesize_tensor(
         self,
@@ -269,7 +380,11 @@ class EquationWeightStore:
             blob = self._cached_blobs[entry.name]
         else:
             blob = self.reader.read_blob(entry)
-        weight = decode_tensor(blob, device=device, dtype=dtype)
+        if self._workers > 1 and blob.codec in _PAGE_DECODERS:
+            with torch_thread_pool(self._workers) as executor:
+                weight = _decode_page_blob(blob, device, dtype, executor)
+        else:
+            weight = decode_tensor(blob, device=device, dtype=dtype)
         self.stats.synthesis_calls += 1
         self.stats.equation_bytes_read += blob.payload_bytes
         self.stats.synthesized_fp16_bytes += weight.numel() * 2
@@ -542,8 +657,14 @@ class EquationCausalLM:
         residency: str = "compact",
         tokenizer_path: str | os.PathLike[str] | None = None,
         verify_checksum: bool = False,
+        workers: int | None = 1,
     ) -> EquationCausalLM:
-        """Load a .waeq archive directly into an executable streaming CausalLM."""
+        """Load a .waeq archive directly into an executable streaming CausalLM.
+
+        Args:
+            workers: Worker threads for chunked parallel weight synthesis (1 = sequential
+                default; 0 or None = auto). Identical outputs for any worker count.
+        """
         dev = torch.device(
             device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
         )
@@ -555,7 +676,7 @@ class EquationCausalLM:
             reader.close()
             raise ValueError(f"SHA-256 checksum verification failed for {waeq_path}")
 
-        store = EquationWeightStore(reader, residency=residency)
+        store = EquationWeightStore(reader, residency=residency, workers=workers)
         hf_config = _build_hf_config(reader.manifest.model_config)
 
         # Build architecture skeleton on meta device (zero F16 weight allocation)

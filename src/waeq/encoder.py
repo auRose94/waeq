@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 import torch
@@ -15,7 +16,12 @@ from waeq.codecs import (
     encode_trajectory,
     is_trajectory_codec,
 )
+from waeq.codecs.base import resolve_workers, torch_thread_pool
+from waeq.codecs.dct_block import encode_dct_block
+from waeq.codecs.layer_trajectory import encode_hybrid_trajectory
 from waeq.codecs.passthrough import encode_passthrough
+from waeq.codecs.quantile_curve import encode_quantile_curve
+from waeq.codecs.spline_quantile import encode_spline_quantile
 from waeq.compensate import (
     DEFAULT_CALIBRATION_LABEL,
     Compensator,
@@ -31,7 +37,7 @@ from waeq.safetensors_io import (
     is_embedding_or_head,
 )
 from waeq.sources import ModelSource, open_model_source
-from waeq.types import CodecConfig, ModelManifest, TensorMetrics
+from waeq.types import CodecConfig, EncodedBlob, ModelManifest, TensorMetrics
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,69 @@ def _prepare_compensator(
     return config, Compensator(config, store, drop_after_use=not keep_hessians)
 
 
+def _encode_page_tensor(
+    name: str,
+    tensor: torch.Tensor,
+    config: CodecConfig,
+    executor: ThreadPoolExecutor | None,
+    **page_kwargs,
+) -> EncodedBlob:
+    """Encode one standalone tensor with the same codec dispatch as encode_tensor.
+
+    The three per-page codecs accept an executor and fit their pages in chunks on the
+    pool (byte-identical results); `page_kwargs` (compensation) takes the whole-tensor
+    path inside them. Every other codec is dispatched unchanged.
+    """
+    codec_name = config.codec
+    if codec_name == "hybrid":
+        codec_name = config.hybrid_sub_codec
+    elif codec_name in ("layer_chebyshev", "layer_spline"):
+        return encode_tensor(name, tensor, config)
+    if codec_name == "quantile_curve":
+        return encode_quantile_curve(name, tensor, config, executor=executor, **page_kwargs)
+    if codec_name == "spline_quantile":
+        return encode_spline_quantile(name, tensor, config, executor=executor, **page_kwargs)
+    if codec_name == "dct_block":
+        return encode_dct_block(name, tensor, config, executor=executor)
+    return encode_tensor(name, tensor, config, **page_kwargs)
+
+
+class _GroupPrefetcher:
+    """Preload the next trajectory group's source tensors in a background thread.
+
+    Overlaps checkpoint I/O (and safetensors dequantization) with pool encoding so no
+    core sits idle waiting on disk between groups. The cost is one extra group of
+    tensors resident while the current group encodes.
+    """
+
+    def __init__(self, source: ModelSource, device: torch.device | str) -> None:
+        self._source = source
+        self._device = device
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="waeq-prefetch")
+        self._pending: Future | None = None
+
+    def request(self, member_names: Sequence[str]) -> None:
+        if self._pending is not None:
+            raise RuntimeError("a group prefetch is already pending")
+        self._pending = self._executor.submit(
+            lambda: [self._source.get_tensor(n, device=self._device) for n in member_names]
+        )
+
+    def take(self) -> list[torch.Tensor]:
+        if self._pending is None:
+            raise RuntimeError("no group prefetch was requested")
+        try:
+            return self._pending.result()
+        finally:
+            self._pending = None
+
+    def close(self) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
+        self._executor.shutdown(wait=True)
+
+
 def encode_safetensors_model(
     source_path: str | os.PathLike[str],
     output_path: str | os.PathLike[str],
@@ -111,6 +180,8 @@ def encode_safetensors_model(
     hessian_cache: str | os.PathLike[str] | None = None,
     calibration_dtype: torch.dtype = torch.float32,
     keep_hessians: bool = False,
+    workers: int | None = 1,
+    prefetch: bool = True,
 ) -> EncodeReport:
     """Stream an F16 SafeTensors model into a standalone .waeq equation archive.
 
@@ -132,6 +203,14 @@ def encode_safetensors_model(
         calibration_dtype: Dtype the source model runs in while collecting them.
         keep_hessians: Leave the cached statistics in place after encoding, so that a
             directory with every H can be reused for another archive (or removed by hand).
+        workers: Worker threads for the per-page codecs' chunked fitting. 1 (the
+            default) keeps today's sequential whole-tensor behaviour; 0 or None means
+            auto (os.cpu_count() capped at 32). The pool runs torch ops single-threaded
+            per worker and the archive bytes are identical for any worker count. An
+            archive with error compensation always takes the whole-tensor path (the
+            column loop wants all of torch's threads), so `workers` only preloads there.
+        prefetch: With workers > 1, load the next trajectory group's tensors in a
+            background thread while the current group encodes.
 
     Returns:
         EncodeReport containing the finalized ModelManifest and per-item metrics.
@@ -164,75 +243,105 @@ def encode_safetensors_model(
     else:
         traj_groups, standalone_names = {}, sorted(shapes)
 
+    num_workers = resolve_workers(workers)
+    prefetcher = _GroupPrefetcher(source, device) if num_workers > 1 and prefetch else None
+    # Error compensation picks each weight's level in a Python column loop over the whole
+    # matrix; pinning torch to one thread per worker would only slow that down.
+    pool_workers = 1 if compensator is not None else num_workers
+
     total_items = len(traj_groups) + len(standalone_names)
     done = 0
     metrics_list: list[TensorMetrics] = []
 
-    # 1. Encode cross-layer trajectories W(X) across layer axis X
-    for group_name, members in traj_groups.items():
-        layer_indices = [idx for idx, _ in members]
-        member_names = tuple(name for _, name in members)
-        tensors = [source.get_tensor(name, device=device) for name in member_names]
-        sub_kwargs = compensator.trajectory_kwargs(member_names, tensors) if compensator is not None else None
-        blob = encode_trajectory(group_name, tensors, config, layer_indices=layer_indices, sub_kwargs=sub_kwargs)
-        del sub_kwargs
-        writer.add_blob(blob, kind="trajectory", member_names=member_names)
+    try:
+        # 1. Encode cross-layer trajectories W(X) across layer axis X
+        group_items = list(traj_groups.items())
+        if prefetcher is not None and group_items:
+            prefetcher.request([name for _, name in group_items[0][1]])
+        for group_i, (group_name, members) in enumerate(group_items):
+            layer_indices = [idx for idx, _ in members]
+            member_names = tuple(name for _, name in members)
+            if prefetcher is not None:
+                tensors = prefetcher.take()
+                if group_i + 1 < len(group_items):
+                    prefetcher.request([name for _, name in group_items[group_i + 1][1]])
+            else:
+                tensors = [source.get_tensor(name, device=device) for name in member_names]
+            sub_kwargs = compensator.trajectory_kwargs(member_names, tensors) if compensator is not None else None
+            with torch_thread_pool(pool_workers) as executor:
+                if config.codec == "hybrid":
+                    blob = encode_hybrid_trajectory(
+                        group_name,
+                        tensors,
+                        config,
+                        layer_indices=layer_indices,
+                        sub_kwargs=sub_kwargs,
+                        executor=executor,
+                    )
+                else:
+                    blob = encode_trajectory(group_name, tensors, config, layer_indices=layer_indices)
+            del sub_kwargs
+            writer.add_blob(blob, kind="trajectory", member_names=member_names)
 
-        if compute_metrics:
-            recons = decode_trajectory_all(blob, device=device, dtype=torch.float32)
-            target_stack = torch.stack([t.float() for t in tensors], dim=0)
-            recon_stack = torch.stack(recons, dim=0)
-            rmse, rel_l2, max_abs, cos, snr = compute_error_metrics(target_stack, recon_stack)
-            metrics_list.append(
-                TensorMetrics(
-                    name=group_name,
-                    codec=blob.codec,
-                    numel=int(target_stack.numel()),
-                    source_fp16_bytes=blob.source_fp16_bytes,
-                    encoded_bytes=blob.payload_bytes,
-                    rmse=rmse,
-                    rel_l2=rel_l2,
-                    max_abs_err=max_abs,
-                    cosine_sim=cos,
-                    snr_db=snr,
+            if compute_metrics:
+                recons = decode_trajectory_all(blob, device=device, dtype=torch.float32)
+                target_stack = torch.stack([t.float() for t in tensors], dim=0)
+                recon_stack = torch.stack(recons, dim=0)
+                rmse, rel_l2, max_abs, cos, snr = compute_error_metrics(target_stack, recon_stack)
+                metrics_list.append(
+                    TensorMetrics(
+                        name=group_name,
+                        codec=blob.codec,
+                        numel=int(target_stack.numel()),
+                        source_fp16_bytes=blob.source_fp16_bytes,
+                        encoded_bytes=blob.payload_bytes,
+                        rmse=rmse,
+                        rel_l2=rel_l2,
+                        max_abs_err=max_abs,
+                        cosine_sim=cos,
+                        snr_db=snr,
+                    )
                 )
-            )
-        del tensors
-        done += 1
-        if progress_cb is not None:
-            progress_cb(group_name, done, total_items)
+            del tensors
+            done += 1
+            if progress_cb is not None:
+                progress_cb(group_name, done, total_items)
 
-    # 2. Encode standalone tensors (embeddings, norms, or all tensors for per-tensor codecs)
-    for name in standalone_names:
-        tensor = source.get_tensor(name, device=device)
-        if _should_passthrough(name, tuple(tensor.shape), config):
-            blob = encode_passthrough(name, tensor, config)
-        else:
-            page_kwargs = compensator.page_kwargs(name, tensor) if compensator is not None else {}
-            blob = encode_tensor(name, tensor, config, **page_kwargs)
-        writer.add_blob(blob, kind="tensor")
+        # 2. Encode standalone tensors (embeddings, norms, or all tensors for per-tensor codecs)
+        for name in standalone_names:
+            tensor = source.get_tensor(name, device=device)
+            if _should_passthrough(name, tuple(tensor.shape), config):
+                blob = encode_passthrough(name, tensor, config)
+            else:
+                page_kwargs = compensator.page_kwargs(name, tensor) if compensator is not None else {}
+                with torch_thread_pool(pool_workers) as executor:
+                    blob = _encode_page_tensor(name, tensor, config, executor, **page_kwargs)
+            writer.add_blob(blob, kind="tensor")
 
-        if compute_metrics:
-            recon = decode_tensor(blob, device=device, dtype=torch.float32)
-            rmse, rel_l2, max_abs, cos, snr = compute_error_metrics(tensor, recon)
-            metrics_list.append(
-                TensorMetrics(
-                    name=name,
-                    codec=blob.codec,
-                    numel=int(tensor.numel()),
-                    source_fp16_bytes=blob.source_fp16_bytes,
-                    encoded_bytes=blob.payload_bytes,
-                    rmse=rmse,
-                    rel_l2=rel_l2,
-                    max_abs_err=max_abs,
-                    cosine_sim=cos,
-                    snr_db=snr,
+            if compute_metrics:
+                recon = decode_tensor(blob, device=device, dtype=torch.float32)
+                rmse, rel_l2, max_abs, cos, snr = compute_error_metrics(tensor, recon)
+                metrics_list.append(
+                    TensorMetrics(
+                        name=name,
+                        codec=blob.codec,
+                        numel=int(tensor.numel()),
+                        source_fp16_bytes=blob.source_fp16_bytes,
+                        encoded_bytes=blob.payload_bytes,
+                        rmse=rmse,
+                        rel_l2=rel_l2,
+                        max_abs_err=max_abs,
+                        cosine_sim=cos,
+                        snr_db=snr,
+                    )
                 )
-            )
-        del tensor
-        done += 1
-        if progress_cb is not None:
-            progress_cb(name, done, total_items)
+            del tensor
+            done += 1
+            if progress_cb is not None:
+                progress_cb(name, done, total_items)
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
 
     summary_metrics = summarize_tensor_metrics(metrics_list)
     if compensator is not None:

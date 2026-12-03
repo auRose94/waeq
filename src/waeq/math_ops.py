@@ -469,12 +469,21 @@ def idct2(x: torch.Tensor) -> torch.Tensor:
     return cn.T @ x @ cm
 
 
-def block_dct2(w2d: torch.Tensor, block_size: int) -> tuple[torch.Tensor, int, int]:
-    """Apply orthonormal B x B blockwise 2D DCT-II to a 2D tensor (edge-padded to multiples of B)."""
+def resolve_block_size(rows: int, cols: int, block_size: int) -> int:
+    """Effective block size for a (rows, cols) matrix: block_size clamped to the larger side."""
+    return max(1, min(int(block_size), max(int(rows), int(cols))))
+
+
+def block_dct2_padded(w2d: torch.Tensor, b: int) -> tuple[torch.Tensor, int, int]:
+    """Blockwise 2D DCT-II with an explicitly given block size (see block_dct2).
+
+    Callers that process row strips of a larger matrix pass the block size resolved on
+    the whole matrix so strip results are bit-identical to the whole-tensor transform.
+    """
     if w2d.ndim != 2:
         raise ValueError(f"block_dct2 expects 2D tensor, got {tuple(w2d.shape)}")
     rows, cols = w2d.shape
-    b = max(1, min(int(block_size), max(rows, cols)))
+    b = max(1, min(int(b), max(rows, cols)))
     pad_r = (b - (rows % b)) % b
     pad_c = (b - (cols % b)) % b
     work = w2d.float()
@@ -490,6 +499,14 @@ def block_dct2(w2d: torch.Tensor, block_size: int) -> tuple[torch.Tensor, int, i
     # Batched C @ tile @ C^T
     spec = torch.matmul(torch.matmul(cb[None, :, :], tiles), cb.T[None, :, :])
     return spec.reshape(nr, nc, b, b).permute(0, 2, 1, 3).reshape(rows + pad_r, cols + pad_c), pad_r, pad_c
+
+
+def block_dct2(w2d: torch.Tensor, block_size: int) -> tuple[torch.Tensor, int, int]:
+    """Apply orthonormal B x B blockwise 2D DCT-II to a 2D tensor (edge-padded to multiples of B)."""
+    if w2d.ndim != 2:
+        raise ValueError(f"block_dct2 expects 2D tensor, got {tuple(w2d.shape)}")
+    rows, cols = w2d.shape
+    return block_dct2_padded(w2d, resolve_block_size(rows, cols, block_size))
 
 
 def block_idct2(spec: torch.Tensor, block_size: int, orig_rows: int, orig_cols: int) -> torch.Tensor:
@@ -682,6 +699,47 @@ def fit_spline_quantile_pages(
     return x_knots, y_knots_fp16, q_idx
 
 
+def eval_fitted_curve_levels(curve: str, arrays: dict[str, torch.Tensor], bits: int) -> torch.Tensor:
+    """Evaluate a fitted quantile curve at its 2^bits uniform levels u in [-1, 1].
+
+    Reproduces exactly the curve values computed inside fit_quantile_curve_pages
+    (curve="chebyshev", needs "coeffs") and fit_spline_quantile_pages (curve="pchip",
+    needs "x_knots"/"y_knots") from the arrays those functions return, so callers can
+    re-derive their assignment decisions without re-fitting.
+    """
+    if curve not in ("chebyshev", "pchip"):
+        raise ValueError(f"unknown quantile curve {curve!r}; expected 'chebyshev' or 'pchip'")
+    m_levels = 1 << int(bits)
+    ref = arrays["coeffs"] if curve == "chebyshev" else arrays["y_knots"]
+    u_grid = normalize_coords(m_levels, device=ref.device, dtype=torch.float32)
+    if curve == "pchip":
+        return pchip_eval(arrays["x_knots"], arrays["y_knots"].float(), u_grid)
+    return chebyshev_eval_clenshaw(arrays["coeffs"], u_grid)
+
+
+def assign_nearest_levels(work: torch.Tensor, curve_vals: torch.Tensor) -> torch.Tensor:
+    """Assign each element of work (P, G) to its nearest level in curve_vals (P, M).
+
+    This is the brute-force nearest-level assignment, used even for monotone curves
+    where the binary-search shortcut in _assign_to_curve would be faster, so callers
+    that must match a whole-tensor non-monotone assignment bit-for-bit can do so.
+    """
+    if work.ndim != 2 or curve_vals.ndim != 2 or work.shape[0] != curve_vals.shape[0]:
+        raise ValueError(
+            f"assign_nearest_levels expects (P, G) work and (P, M) curve_vals, got "
+            f"{tuple(work.shape)} and {tuple(curve_vals.shape)}"
+        )
+    p_count, g_size = work.shape
+    m_levels = curve_vals.shape[1]
+    q_idx = torch.empty((p_count, g_size), device=work.device, dtype=torch.uint8)
+    chunk = max(1, 2048 // m_levels)
+    for start in range(0, p_count, chunk):
+        end = min(p_count, start + chunk)
+        diff = (work[start:end, :, None] - curve_vals[start:end, None, :]).abs()
+        q_idx[start:end] = diff.argmin(dim=-1).to(torch.uint8)
+    return q_idx
+
+
 def eval_spline_quantile_pages(
     x_knots: torch.Tensor,
     y_knots: torch.Tensor,
@@ -782,6 +840,34 @@ def unpack_bits(data: bytes, num_elements: int, bits: int) -> np.ndarray:
             if idx >= num_elements:
                 break
             out[idx] = int(tail_bits[e * bits : (e + 1) * bits].dot(1 << np.arange(bits)) % 256)
+    return out
+
+
+def unpack_bits_range(data: bytes, start: int, num_elements: int, bits: int) -> np.ndarray:
+    """Unpack elements [start, start + num_elements) of the packed bitstream.
+
+    Every pack_bits width writes contiguous little-endian bit fields of exactly `bits`
+    bits, so an arbitrary element range can be recovered from a sliding bit window over
+    the covered bytes. This lets decoders materialize only a chunk's worth of indices
+    instead of unpacking the whole stream; the values match unpack_bits(data, ...)[start:...].
+    """
+    if not (1 <= bits <= 8):
+        raise ValueError(f"bits must be in [1, 8], got {bits}")
+    if num_elements < 0 or start < 0:
+        raise ValueError("start and num_elements must be non-negative")
+    if num_elements == 0:
+        return np.empty(0, dtype=np.uint8)
+    first_bit = start * bits
+    last_bit = first_bit + num_elements * bits
+    byte_lo = first_bit // 8
+    byte_hi = min(len(data), (last_bit + 7) // 8)
+    raw = np.frombuffer(data, dtype=np.uint8)[byte_lo:byte_hi]
+    bitstream = np.unpackbits(raw, bitorder="little")
+    offset = first_bit - byte_lo * 8
+    idx = offset + np.arange(num_elements, dtype=np.int64) * bits
+    out = np.zeros(num_elements, dtype=np.uint8)
+    for j in range(bits):
+        out |= (bitstream[idx + j] & 1).astype(np.uint8) << np.uint8(j)
     return out
 
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from concurrent.futures import Executor
 
 import torch
 
@@ -329,12 +330,17 @@ def encode_hybrid_trajectory(
     *,
     layer_indices: list[int] | None = None,
     sub_kwargs: Callable[[int], dict] | None = None,
+    executor: Executor | None = None,
 ) -> EncodedBlob:
     """Encode L layers into a cross-layer trajectory whose basis tensors use a per-page equation.
 
-    `sub_kwargs(k)` supplies extra page-codec arguments for basis tensor k (level indices
-    chosen by error compensation). It requires an identity trajectory, where basis tensor k
-    is layer tensor k; a fitted basis mixes the layers and has no layer to compensate for.
+    Args:
+        sub_kwargs: Returns extra page-codec arguments for basis tensor k (level indices
+            chosen by error compensation). It requires an identity trajectory, where basis
+            tensor k is layer tensor k; a fitted basis mixes the layers and has no layer to
+            compensate for.
+        executor: Optional ThreadPoolExecutor over which the per-page sub-codec fits basis
+            tensors in chunks. Blob bytes are identical for any executor/worker count.
     """
     if sub_kwargs is not None and not (
         config.trajectory_mode == "spline" and config.trajectory_ratio >= 1.0
@@ -364,7 +370,7 @@ def encode_hybrid_trajectory(
     sub_array_keys: list[list[str]] = []
     for k, bt in enumerate(basis_tensors):
         extra = sub_kwargs(k) if sub_kwargs is not None else {}
-        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config, **extra)
+        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config, executor=executor, **extra)
         del extra
         sub_metas.append(sub_blob.meta)
         keys_k: list[str] = []
