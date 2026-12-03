@@ -19,6 +19,8 @@ from waeq.gguf import (
     dequantize_tensor,
     gguf_to_hf_name,
     hf_to_gguf_name,
+    permute_qk_rows,
+    permuted_projection,
 )
 from waeq.codecs.passthrough import encode_passthrough
 from waeq.container import WaeqWriter
@@ -423,7 +425,14 @@ def _build_tiny_gguf_from_hf(src_dir: Path, gguf_path: Path, *, default_type: GG
         GgufKV("llama.attention.layer_norm_rms_epsilon", GGUFValueType.FLOAT32, float(cfg.get("rms_norm_eps", 1e-6))),
         GgufKV("llama.vocab_size", GGUFValueType.UINT32, int(cfg["vocab_size"])),
     ]
-    tensors = {hf_to_gguf_name(name): src.get_tensor(name) for name in src.tensor_names}
+    tensors = {}
+    for name in src.tensor_names:
+        weight = src.get_tensor(name)
+        which = permuted_projection(name)
+        if which is not None:  # llama.cpp stores Q and K rows in its RoPE pair layout
+            heads = int(cfg["num_key_value_heads" if which == "k" else "num_attention_heads"])
+            weight = permute_qk_rows(weight, heads, to_gguf=True)
+        tensors[hf_to_gguf_name(name)] = weight
     write_gguf_from_tensors(gguf_path, tensors, kvs, default_type=default_type)
 
 

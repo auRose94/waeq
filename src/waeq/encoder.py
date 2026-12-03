@@ -30,7 +30,7 @@ from waeq.safetensors_io import (
     group_layer_tensors,
     is_embedding_or_head,
 )
-from waeq.sources import open_model_source
+from waeq.sources import ModelSource, open_model_source
 from waeq.types import CodecConfig, ModelManifest, TensorMetrics
 
 
@@ -55,7 +55,7 @@ def _should_passthrough(name: str, shape: tuple[int, ...], config: CodecConfig) 
 
 
 def _prepare_compensator(
-    source: SafeTensorsModelSource,
+    source: ModelSource,
     config: CodecConfig,
     tensor_names: list[str],
     *,

@@ -31,6 +31,7 @@ from waeq.gguf import (
     GGUF_MAGIC,
     GGUF_VERSION,
     KVALUES_IQ4NL,
+    SPLIT_HALF_ROPE_ARCHS,
     GGMLType,
     GGUFValueType,
     GgufKV,
@@ -39,6 +40,8 @@ from waeq.gguf import (
     align_up,
     gguf_to_hf_name,
     hf_to_gguf_name,
+    permute_qk_rows,
+    permuted_projection,
     tensor_nbytes,
 )
 
@@ -666,6 +669,20 @@ def export_waeq_to_gguf(
                 plan_meta.append((alias_gname, alias_hf, gtype))
                 extra_tied.append((alias_gname, alias_hf, target_hf, gtype))
 
+        # Q and K of a split-half-RoPE architecture go out in llama.cpp's row layout.
+        rope_heads: dict[str, int] = {}
+        if arch in SPLIT_HALF_ROPE_ARCHS:
+            for key, heads_key in (("head_count", "num_attention_heads"), ("head_count_kv", "num_key_value_heads")):
+                if f"{arch}.attention.{key}" in ref_reader.metadata:
+                    rope_heads[heads_key] = int(ref_reader.metadata[f"{arch}.attention.{key}"])
+
+        def _to_gguf_layout(hf_name: str, tensor: torch.Tensor) -> torch.Tensor:
+            which = permuted_projection(hf_name)
+            if which is None or not rope_heads:
+                return tensor
+            return permute_qk_rows(tensor, rope_heads["num_key_value_heads" if which == "k" else "num_attention_heads"],
+                                   to_gguf=True)
+
         planned = writer.plan_tensors(plan_specs)
 
         # Update file_type and quantization_version KV to reflect exported tensor types.
@@ -693,9 +710,9 @@ def export_waeq_to_gguf(
                     recons = decode_trajectory_all(blob, device=device, dtype=torch.float32)
                     del blob
                     for recon in recons:
-                        gname, _, gtype = plan_meta[idx]
+                        gname, hf_name, gtype = plan_meta[idx]
                         idx += 1
-                        raw = quantize_tensor(recon, gtype)
+                        raw = quantize_tensor(_to_gguf_layout(hf_name, recon), gtype)
                         done += 1
                         if progress_cb is not None:
                             progress_cb(gname, done, total_tensors)
@@ -704,9 +721,9 @@ def export_waeq_to_gguf(
                 else:
                     recon = decode_tensor(blob, device=device, dtype=torch.float32)
                     del blob
-                    gname, _, gtype = plan_meta[idx]
+                    gname, hf_name, gtype = plan_meta[idx]
                     idx += 1
-                    raw = quantize_tensor(recon, gtype)
+                    raw = quantize_tensor(_to_gguf_layout(hf_name, recon), gtype)
                     del recon
                     done += 1
                     if progress_cb is not None:

@@ -1,8 +1,8 @@
 {
   "reader_snr": {
     "glm45air_iq4_nl": {
-      "gguf_path": "/mnt/Warehouse1/Models/auRose94/published/glm45air_iq4_nl.gguf",
-      "hf_reference_path": "/mnt/Warehouse1/Models/auRose94/refs/GLM-4.5-Air-hf-f16",
+      "gguf_file": "glm45air_iq4_nl.gguf",
+      "hf_reference": "GLM-4.5-Air-hf-f16",
       "tensors": [
         {
           "tensor": "model.layers.0.self_attn.q_proj.weight",
@@ -140,9 +140,9 @@
         }
       ]
     },
-    "kk_training_q4_k_m": {
-      "gguf_path": "/mnt/Matrix/Work/KK-Training/pass1/merged-Q4_K_M.gguf",
-      "hf_reference_path": "/mnt/Matrix/Work/KK-Training/pass1/merged",
+    "qwen35_q4_k_m": {
+      "gguf_file": "merged-Q4_K_M.gguf",
+      "hf_reference": "merged",
       "tensors": [
         {
           "tensor": "model.layers.31.self_attn.q_proj.weight",
@@ -359,8 +359,8 @@
     }
   },
   "gguf_import_validation": {
-    "source_gguf": "/mnt/Warehouse1/tmp/waeq-gguf/ref/qwen2.5-1.5b-instruct-q8_0.gguf",
-    "output_waeq": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_from_gguf_layers01.waeq",
+    "source_gguf": "qwen2.5-1.5b-instruct-q8_0.gguf",
+    "output_waeq": "qwen25_from_gguf_layers01.waeq",
     "model_type": "qwen2",
     "trajectory_groups": 7,
     "standalone_tensors": 10,
@@ -381,12 +381,12 @@
     "elapsed_sec": 9.002
   },
   "waeq_export_validation": {
-    "source_waeq": "/home/rose/.cache/waeq/bench/qwen25-1.5b-instruct/v2_hybrid_pchip_6b.waeq",
-    "reference_gguf": "/mnt/Warehouse1/tmp/waeq-gguf/ref/qwen2.5-1.5b-instruct-q8_0.gguf",
+    "source_waeq": "v2_hybrid_pchip_6b.waeq",
+    "reference_gguf": "qwen2.5-1.5b-instruct-q8_0.gguf",
     "eval_text_source": "benchmarks.bench_full_model.EVAL_TEXTS (8 passages)",
     "exports": {
       "waeq_q8_0": {
-        "path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_q8_0.gguf",
+        "file": "qwen25_1.5b_waeq_q8_0.gguf",
         "type": "Q8_0",
         "tensor_count": 339,
         "total_params": 1777088000,
@@ -399,7 +399,7 @@
         "reused": false
       },
       "waeq_iq4_nl": {
-        "path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_iq4_nl.gguf",
+        "file": "qwen25_1.5b_waeq_iq4_nl.gguf",
         "type": "IQ4_NL",
         "tensor_count": 339,
         "total_params": 1777088000,
@@ -414,7 +414,7 @@
     },
     "llama_cpp_eval": {
       "ref_q8_0": {
-        "model_path": "/mnt/Warehouse1/tmp/waeq-gguf/ref/qwen2.5-1.5b-instruct-q8_0.gguf",
+        "model_file": "qwen2.5-1.5b-instruct-q8_0.gguf",
         "file_bytes": 1894532128,
         "prompt": "The capital of France is",
         "completion": "The capital of France is Paris. The capital of France is also the capital of which other country?\nA) Germany\nB) Italy\nC",
@@ -424,7 +424,7 @@
         "elapsed_sec": 5.173
       },
       "waeq_q8_0": {
-        "model_path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_q8_0.gguf",
+        "model_file": "qwen25_1.5b_waeq_q8_0.gguf",
         "file_bytes": 1894532128,
         "prompt": "The capital of France is",
         "completion": "The capital of France is Paris, and the capital of France is also the capital of which country?\nA. United Kingdom\nB. Germany",
@@ -435,7 +435,7 @@
         "ppl_ratio_vs_ref": 1.0322
       },
       "waeq_iq4_nl": {
-        "model_path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_iq4_nl.gguf",
+        "model_file": "qwen25_1.5b_waeq_iq4_nl.gguf",
         "file_bytes": 1006060576,
         "prompt": "The capital of France is",
         "completion": "The capital of France is Paris, and the capital of France is the capital of the European Union. Which of the following statements is correct?",
@@ -444,6 +444,184 @@
         "ctx": 256,
         "elapsed_sec": 3.262,
         "ppl_ratio_vs_ref": 1.1051
+      }
+    }
+  },
+  "rope_layout_validation": {
+    "model": "HuggingFaceTB/SmolLM2-360M-Instruct (llama architecture, 15 heads / 5 key-value heads, head dimension 64)",
+    "reference_gguf": "smollm2-360m-instruct-q8_0.gguf (official, made with llama.cpp's convert_hf_to_gguf.py)",
+    "note": "llama.cpp stores the query and key rows of split-half-RoPE architectures in its adjacent-pair layout; the reader un-permutes them on import and the writer permutes them on export. q and k match the HF weights only after that; v and o are not touched by RoPE and are the controls.",
+    "import_snr_vs_hf_weights": [
+      {
+        "layer": 0,
+        "projection": "q",
+        "ggml_name": "blk.0.attn_q.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          960,
+          960
+        ],
+        "snr_db_as_stored": -2.88,
+        "snr_db_imported": 42.33
+      },
+      {
+        "layer": 0,
+        "projection": "k",
+        "ggml_name": "blk.0.attn_k.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          320,
+          960
+        ],
+        "snr_db_as_stored": -2.81,
+        "snr_db_imported": 42.61
+      },
+      {
+        "layer": 0,
+        "projection": "v",
+        "ggml_name": "blk.0.attn_v.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          320,
+          960
+        ],
+        "snr_db_as_stored": 44.37,
+        "snr_db_imported": 44.37
+      },
+      {
+        "layer": 0,
+        "projection": "o",
+        "ggml_name": "blk.0.attn_output.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          960,
+          960
+        ],
+        "snr_db_as_stored": 43.42,
+        "snr_db_imported": 43.42
+      },
+      {
+        "layer": 1,
+        "projection": "q",
+        "ggml_name": "blk.1.attn_q.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          960,
+          960
+        ],
+        "snr_db_as_stored": -2.89,
+        "snr_db_imported": 45.05
+      },
+      {
+        "layer": 1,
+        "projection": "k",
+        "ggml_name": "blk.1.attn_k.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          320,
+          960
+        ],
+        "snr_db_as_stored": -2.87,
+        "snr_db_imported": 45.11
+      },
+      {
+        "layer": 1,
+        "projection": "v",
+        "ggml_name": "blk.1.attn_v.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          320,
+          960
+        ],
+        "snr_db_as_stored": 44.93,
+        "snr_db_imported": 44.93
+      },
+      {
+        "layer": 1,
+        "projection": "o",
+        "ggml_name": "blk.1.attn_output.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          960,
+          960
+        ],
+        "snr_db_as_stored": 45.07,
+        "snr_db_imported": 45.07
+      },
+      {
+        "layer": 31,
+        "projection": "q",
+        "ggml_name": "blk.31.attn_q.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          960,
+          960
+        ],
+        "snr_db_as_stored": -2.91,
+        "snr_db_imported": 44.89
+      },
+      {
+        "layer": 31,
+        "projection": "k",
+        "ggml_name": "blk.31.attn_k.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          320,
+          960
+        ],
+        "snr_db_as_stored": -2.88,
+        "snr_db_imported": 45.09
+      },
+      {
+        "layer": 31,
+        "projection": "v",
+        "ggml_name": "blk.31.attn_v.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          320,
+          960
+        ],
+        "snr_db_as_stored": 45.22,
+        "snr_db_imported": 45.22
+      },
+      {
+        "layer": 31,
+        "projection": "o",
+        "ggml_name": "blk.31.attn_output.weight",
+        "ggml_type": "Q8_0",
+        "shape": [
+          960,
+          960
+        ],
+        "snr_db_as_stored": 45.39,
+        "snr_db_imported": 45.39
+      }
+    ],
+    "export_q8_0_vs_official_gguf": {
+      "pipeline": "HF checkpoint -> .waeq (passthrough) -> export-gguf --type Q8_0 --like <official gguf>",
+      "tensors_total": 290,
+      "tensors_byte_identical": 288,
+      "tensors_differing": [
+        {
+          "tensor": "blk.0.attn_norm.weight",
+          "type": "F32"
+        },
+        {
+          "tensor": "blk.26.ffn_norm.weight",
+          "type": "F32"
+        }
+      ],
+      "differing_detail": "two F32 RMSNorm weights differ in the last bits (151.5 dB and 177.1 dB); every Q8_0 tensor, including all Q and K, is byte-identical"
+    },
+    "llama_perplexity_cpu": {
+      "text": "first 32k characters of WikiText-103 validation, -c 512, -ngl 0, -dev none",
+      "official_q8_0": {
+        "ppl": 9.9495,
+        "ppl_se": 0.44301
+      },
+      "exported_q8_0": {
+        "ppl": 9.9495,
+        "ppl_se": 0.44301
       }
     }
   }

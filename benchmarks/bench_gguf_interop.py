@@ -2,15 +2,21 @@
 """Real-file validation suite for waeq <-> GGUF interoperability.
 
 Validates:
-  1. Reader dequantization SNR against FP16 SafeTensors references on local GGUF models
-     (GLM-4.5-Air IQ4_NL and KK-Training Qwen3.5 Q4_K_M), plus llama-quantize cross-check
+  1. Reader dequantization SNR against FP16/BF16 SafeTensors references for two GGUF
+     models (a GLM-4.5-Air IQ4_NL and a Qwen3.5 Q4_K_M), plus llama-quantize cross-check
      across all 12 quantized dequantizer types.
-  2. GGUF -> .waeq import (filtered layers from Qwen2.5-1.5B-Instruct Q8_0 GGUF) and
-     archive checksum/manifest verification.
-  3. .waeq -> GGUF export (Q8_0 and IQ4_NL) of v2_hybrid_pchip_6b.waeq with --like
+  2. GGUF -> .waeq import (two layers of a Qwen2.5-1.5B-Instruct Q8_0 GGUF) and archive
+     checksum/manifest verification.
+  3. .waeq -> GGUF export (Q8_0 and IQ4_NL) of a Qwen2.5-1.5B-Instruct archive with --like
      reference metadata, validated via llama-completion and llama-perplexity on CPU.
 
-Writes structured JSON results to results/v2_gguf_interop.json.
+Input files come from the environment (sections whose inputs are unset are skipped):
+  WAEQ_GGUF_GLM45_IQ4_NL, WAEQ_GGUF_GLM45_HF       a GLM-4.5-Air IQ4_NL GGUF and its HF checkpoint
+  WAEQ_GGUF_QWEN35_Q4_K_M, WAEQ_GGUF_QWEN35_HF     a Qwen3.5 Q4_K_M GGUF and its HF checkpoint
+  WAEQ_GGUF_QWEN_REF                               a Qwen2.5-1.5B-Instruct Q8_0 GGUF (metadata template)
+  WAEQ_GGUF_QWEN_WAEQ                              a .waeq archive of that model
+  WAEQ_GGUF_SCRATCH                                scratch directory (default ./waeq-gguf-scratch)
+Results record file names only. Writes results/v2_gguf_interop.json.
 """
 from __future__ import annotations
 
@@ -37,15 +43,22 @@ from waeq.math_ops import compute_error_metrics
 from waeq.safetensors_io import SafeTensorsModelSource
 from waeq.types import CodecConfig
 
-DEFAULT_SCRATCH = Path("/mnt/Warehouse1/tmp/waeq-gguf")
+DEFAULT_SCRATCH = Path(os.environ.get("WAEQ_GGUF_SCRATCH", "waeq-gguf-scratch"))
 DEFAULT_OUT_JSON = Path("results/v2_gguf_interop.json")
 
-GLM45_GGUF = Path("/mnt/Warehouse1/Models/auRose94/published/glm45air_iq4_nl.gguf")
-GLM45_HF = Path("/mnt/Warehouse1/Models/auRose94/refs/GLM-4.5-Air-hf-f16")
-KK_GGUF = Path("/mnt/Matrix/Work/KK-Training/pass1/merged-Q4_K_M.gguf")
-KK_HF = Path("/mnt/Matrix/Work/KK-Training/pass1/merged")
-QWEN_WAEQ = Path("/home/rose/.cache/waeq/bench/qwen25-1.5b-instruct/v2_hybrid_pchip_6b.waeq")
-QWEN_REF_GGUF = DEFAULT_SCRATCH / "ref" / "qwen2.5-1.5b-instruct-q8_0.gguf"
+
+def _input(name: str) -> Path | None:
+    """An optional input file from the environment; None leaves the section it belongs to out."""
+    value = os.environ.get(name)
+    return Path(value) if value else None
+
+
+GLM45_GGUF = _input("WAEQ_GGUF_GLM45_IQ4_NL")
+GLM45_HF = _input("WAEQ_GGUF_GLM45_HF")
+QWEN35_GGUF = _input("WAEQ_GGUF_QWEN35_Q4_K_M")
+QWEN35_HF = _input("WAEQ_GGUF_QWEN35_HF")
+QWEN_WAEQ = _input("WAEQ_GGUF_QWEN_WAEQ")
+QWEN_REF_GGUF = _input("WAEQ_GGUF_QWEN_REF")
 
 _PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)")
 
@@ -77,9 +90,9 @@ def validate_reader_snr() -> dict[str, Any]:
             ],
         ),
         (
-            "kk_training_q4_k_m",
-            KK_GGUF,
-            KK_HF,
+            "qwen35_q4_k_m",
+            QWEN35_GGUF,
+            QWEN35_HF,
             [
                 ("model.layers.31.self_attn.q_proj.weight", "model.language_model.layers.31.self_attn.q_proj.weight"),
                 ("model.layers.31.self_attn.v_proj.weight", "model.language_model.layers.31.self_attn.v_proj.weight"),
@@ -93,6 +106,7 @@ def validate_reader_snr() -> dict[str, Any]:
     ]
 
     out: dict[str, Any] = {}
+    specs = [spec for spec in specs if spec[1] is not None and spec[2] is not None]
     for model_key, gguf_path, hf_path, tensor_pairs in specs:
         rows: list[dict[str, Any]] = []
         with GgufModelSource(gguf_path) as gsrc:
@@ -118,8 +132,8 @@ def validate_reader_snr() -> dict[str, Any]:
                 del gt, ht
         gc.collect()
         out[model_key] = {
-            "gguf_path": str(gguf_path),
-            "hf_reference_path": str(hf_path),
+            "gguf_file": gguf_path.name,
+            "hf_reference": hf_path.name,
             "tensors": rows,
         }
     return out
@@ -221,6 +235,8 @@ def validate_llama_quantize_oracle(scratch_dir: Path) -> dict[str, Any]:
 
 def validate_gguf_import(scratch_dir: Path) -> dict[str, Any]:
     """Encode layers 0-1 of Qwen2.5-1.5B-Instruct Q8_0 GGUF into a .waeq archive and inspect."""
+    if QWEN_REF_GGUF is None:
+        return {"skipped": "WAEQ_GGUF_QWEN_REF is not set"}
     out_waeq = scratch_dir / "qwen25_from_gguf_layers01.waeq"
     cfg = CodecConfig(
         codec="hybrid",
@@ -245,8 +261,8 @@ def validate_gguf_import(scratch_dir: Path) -> dict[str, Any]:
         trajs = [e for e in m.entries if e.kind == "trajectory"]
         standalones = [e for e in m.entries if e.kind == "tensor"]
         return {
-            "source_gguf": str(QWEN_REF_GGUF),
-            "output_waeq": str(out_waeq),
+            "source_gguf": QWEN_REF_GGUF.name,
+            "output_waeq": out_waeq.name,
             "model_type": m.model_config.get("model_type"),
             "trajectory_groups": len(trajs),
             "standalone_tensors": len(standalones),
@@ -324,6 +340,8 @@ def _run_llama_perplexity(model_path: Path, text_path: Path, ctx: int = 256, thr
 
 def validate_waeq_export(scratch_dir: Path, *, reuse_exports: bool = False) -> dict[str, Any]:
     """Export Qwen2.5-1.5B .waeq archive to Q8_0 and IQ4_NL, then run llama.cpp completion & PPL."""
+    if QWEN_WAEQ is None or QWEN_REF_GGUF is None:
+        return {"skipped": "WAEQ_GGUF_QWEN_WAEQ and WAEQ_GGUF_QWEN_REF are not both set"}
     q8_path = scratch_dir / "qwen25_1.5b_waeq_q8_0.gguf"
     iq4_path = scratch_dir / "qwen25_1.5b_waeq_iq4_nl.gguf"
     eval_txt = scratch_dir / "eval_texts.txt"
@@ -340,7 +358,7 @@ def validate_waeq_export(scratch_dir: Path, *, reuse_exports: bool = False) -> d
                 for info in r.tensors.values():
                     tcounts[info.ggml_type.name] = tcounts.get(info.ggml_type.name, 0) + 1
                 exports_info[label] = {
-                    "path": str(out_path),
+                    "file": out_path.name,
                     "type": qtype,
                     "tensor_count": len(r.tensors),
                     "file_bytes": out_path.stat().st_size,
@@ -356,7 +374,7 @@ def validate_waeq_export(scratch_dir: Path, *, reuse_exports: bool = False) -> d
                 device="cpu",
             )
             exports_info[label] = {
-                "path": str(out_path),
+                "file": out_path.name,
                 "type": qtype,
                 "tensor_count": rep.tensor_count,
                 "total_params": rep.total_params,
@@ -378,7 +396,7 @@ def validate_waeq_export(scratch_dir: Path, *, reuse_exports: bool = False) -> d
         sample = _run_llama_completion(mpath, prompt, n_predict=24, threads=6)
         ppl_info = _run_llama_perplexity(mpath, eval_txt, ctx=256, threads=6)
         eval_results[label] = {
-            "model_path": str(mpath),
+            "model_file": mpath.name,
             "file_bytes": mpath.stat().st_size,
             "prompt": prompt,
             "completion": sample,
@@ -390,8 +408,8 @@ def validate_waeq_export(scratch_dir: Path, *, reuse_exports: bool = False) -> d
         eval_results[label]["ppl_ratio_vs_ref"] = round(eval_results[label]["ppl"] / ref_ppl, 4)
 
     return {
-        "source_waeq": str(QWEN_WAEQ),
-        "reference_gguf": str(QWEN_REF_GGUF),
+        "source_waeq": QWEN_WAEQ.name,
+        "reference_gguf": QWEN_REF_GGUF.name,
         "eval_text_source": "benchmarks.bench_full_model.EVAL_TEXTS (8 passages)",
         "exports": exports_info,
         "llama_cpp_eval": eval_results,
@@ -406,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     args.scratch.mkdir(parents=True, exist_ok=True)
-    print("[1/4] Validating GGUF reader SNR against FP16 SafeTensors references...", file=sys.stderr)
+    print("[1/4] Validating GGUF reader SNR against SafeTensors references...", file=sys.stderr)
     reader_snr = validate_reader_snr()
     print("[2/4] Cross-checking 12 dequantizers & 4 quantizers against llama-quantize...", file=sys.stderr)
     oracle = validate_llama_quantize_oracle(args.scratch)

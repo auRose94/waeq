@@ -643,6 +643,44 @@ _HF_LAYER_SUFFIX_TO_GGUF: dict[str, str] = {
 
 _POST_ATTN_NORM_ARCHS = frozenset({"glm4", "glm4moe", "qwen35", "gemma2", "gemma3"})
 
+# Architectures for which llama.cpp rotates adjacent channel pairs of each head
+# (LLAMA_ROPE_TYPE_NORM) while HuggingFace rotates the two halves of the head. Their GGUF
+# files store the query and key rows in the pair layout, so Q and K change row order on the
+# way in and out. The NEOX-style models (Qwen, GLM-4, Gemma, Phi-3, DeepSeek) share the
+# HuggingFace layout and need nothing.
+SPLIT_HALF_ROPE_ARCHS = frozenset({"llama", "mistral"})
+
+
+def permuted_projection(hf_name: str) -> str | None:
+    """"q" or "k" for a query/key projection weight, else None (the tensors RoPE reorders)."""
+    if hf_name.endswith("self_attn.q_proj.weight"):
+        return "q"
+    if hf_name.endswith("self_attn.k_proj.weight"):
+        return "k"
+    return None
+
+
+def permute_qk_rows(weight: torch.Tensor, num_heads: int, *, to_gguf: bool) -> torch.Tensor:
+    """Swap the output rows of a query/key projection between the two RoPE layouts.
+
+    With head index h, half a and offset b inside the half, the HuggingFace layout puts
+    the channel at row h * d + a * d/2 + b and llama.cpp at h * d + 2b + a; this is the
+    same swap either way (`to_gguf` picks the direction). `num_heads` is the head count of
+    this projection (key heads, not query heads, for k_proj). Self-inverse as a pair.
+    """
+    if weight.ndim < 2:
+        raise NotImplementedError(f"RoPE row permutation expects a 2D weight, got shape {tuple(weight.shape)}")
+    rows = int(weight.shape[-2])
+    if num_heads <= 0 or rows % num_heads:
+        raise ValueError(f"{rows} output rows do not split into {num_heads} heads")
+    head_dim = rows // num_heads
+    if head_dim % 2:
+        raise ValueError(f"head dimension {head_dim} is odd; RoPE pairs need an even one")
+    shape = tuple(weight.shape)
+    inner = (2, head_dim // 2) if to_gguf else (head_dim // 2, 2)
+    permuted = weight.reshape(*shape[:-2], num_heads, *inner, shape[-1]).swapaxes(-3, -2)
+    return permuted.reshape(shape).contiguous()
+
 _GGUF_BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 _HF_LAYER_RE = re.compile(r"^(?:model\.language_model\.layers|model\.layers)\.(\d+)\.(.+)$")
 
@@ -1041,9 +1079,14 @@ class GgufModelSource:
         return self._hf_to_gguf[hf_name]
 
     def get_tensor(self, name: str, device: torch.device | str = "cpu") -> torch.Tensor:
-        """Lazily read and dequantize one tensor to float32."""
+        """Lazily read and dequantize one tensor to float32, in the HuggingFace layout."""
         gname = self._hf_to_gguf[name]
-        return self.reader.read_tensor(gname, device=device, dtype=torch.float32)
+        tensor = self.reader.read_tensor(gname, device=device, dtype=torch.float32)
+        which = permuted_projection(name)
+        if which is not None and self.reader.architecture in SPLIT_HALF_ROPE_ARCHS:
+            heads = self.model_config["num_key_value_heads" if which == "k" else "num_attention_heads"]
+            tensor = permute_qk_rows(tensor, int(heads), to_gguf=False)
+        return tensor
 
 
 def inspect_gguf(path: str | os.PathLike[str], *, sample_tensors: int = 12) -> dict[str, Any]:
