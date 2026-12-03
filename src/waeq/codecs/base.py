@@ -97,6 +97,31 @@ def unpad_from_pages(pages: torch.Tensor, orig_shape: tuple[int, ...]) -> torch.
     return pages.reshape(-1)[:numel].reshape(orig_shape)
 
 
+def indices_to_pages(indices: torch.Tensor, num_pages: int, page_size: int) -> torch.Tensor:
+    """Reshape level indices given in tensor order (any shape) to (num_pages, page_size) uint8.
+
+    Indices produced outside the codec (error compensation) cover the tensor's elements in
+    row-major order; trailing padding elements are set to level 0.
+    """
+    flat = indices.detach().reshape(-1).to(torch.uint8)
+    total = num_pages * page_size
+    if flat.numel() > total:
+        raise ValueError(f"got {flat.numel()} indices for {total} page slots")
+    if flat.numel() < total:
+        flat = torch.cat([flat, torch.zeros(total - flat.numel(), dtype=torch.uint8, device=flat.device)])
+    return flat.reshape(num_pages, page_size)
+
+
+def column_weights_to_pages(column_weights: torch.Tensor, tensor: torch.Tensor, page_size: int) -> torch.Tensor | None:
+    """Spread per-input-channel importance (cols,) of a 2D tensor over its pages (P, G)."""
+    if column_weights is None or tensor.ndim != 2:
+        return None
+    cols = int(tensor.shape[1])
+    pages, pad = pad_to_pages(tensor.detach().float().reshape(-1), page_size)
+    col_of_element = torch.arange(pages.numel(), device=tensor.device) % cols
+    return column_weights.to(tensor.device)[col_of_element].reshape(pages.shape).contiguous()
+
+
 def make_blob(
     *,
     name: str,

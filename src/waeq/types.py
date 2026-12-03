@@ -43,6 +43,24 @@ class CodecConfig:
         lloyd_iters: Number of Lloyd-Max centroid refinement steps before curve fitting.
         keep_1d_fp16: Store 1D tensors (norms, biases) losslessly in fp16.
         keep_embeddings_fp16: Optionally keep token embeddings and lm_head in fp16.
+        compensate: How the level of each weight is chosen, from the input statistics of its
+            layer (needs calibration data when encoding):
+            - "none": round to the nearest level of its page (default).
+            - "gptq": column-wise error feedback; each column's rounding error is pushed onto
+              the columns not yet quantized so the layer's output cancels it. Matrices of an
+              identity trajectory or of a per-tensor codec, spline_quantile/quantile_curve pages.
+            - "imatrix": importance-weighted Lloyd-Max codebooks, weighted by diag(H) of the
+              input second moments; no column loop.
+            Only the level indices change; decoding and the archive layout are the same.
+        gptq_blocksize: Columns processed per block in the lazy error-feedback update.
+        gptq_damp: Damping added to the Hessian diagonal, as a fraction of its mean.
+        gptq_act_order: Quantize columns by decreasing input energy instead of left to right.
+        calibration: Name of the calibration set the input statistics came from (recorded).
+        calibration_samples: Number of calibration sequences.
+        calibration_length: Tokens per calibration sequence.
+        calibration_seed: Seed for the calibration sequence offsets.
+        calibration_layers_per_pass: Decoder layers whose statistics are collected per forward
+            pass when the Hessian cache is on disk (0: all at once).
     """
 
     codec: str = "hybrid"
@@ -62,6 +80,15 @@ class CodecConfig:
     lloyd_iters: int = 10
     keep_1d_fp16: bool = True
     keep_embeddings_fp16: bool = False
+    compensate: str = "none"
+    gptq_blocksize: int = 128
+    gptq_damp: float = 0.01
+    gptq_act_order: bool = False
+    calibration: str = ""
+    calibration_samples: int = 8
+    calibration_length: int = 1024
+    calibration_seed: int = 0
+    calibration_layers_per_pass: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +109,15 @@ class CodecConfig:
             "lloyd_iters": self.lloyd_iters,
             "keep_1d_fp16": self.keep_1d_fp16,
             "keep_embeddings_fp16": self.keep_embeddings_fp16,
+            "compensate": self.compensate,
+            "gptq_blocksize": self.gptq_blocksize,
+            "gptq_damp": self.gptq_damp,
+            "gptq_act_order": self.gptq_act_order,
+            "calibration": self.calibration,
+            "calibration_samples": self.calibration_samples,
+            "calibration_length": self.calibration_length,
+            "calibration_seed": self.calibration_seed,
+            "calibration_layers_per_pass": self.calibration_layers_per_pass,
         }
 
     @classmethod

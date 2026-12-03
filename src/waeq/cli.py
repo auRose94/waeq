@@ -12,6 +12,7 @@ import torch
 from transformers import AutoTokenizer
 
 from waeq.codecs import ALL_CODECS
+from waeq.compensate import COMPENSATION_MODES
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.eval import benchmark_codecs_on_source, compare_source_vs_waeq
@@ -51,12 +52,25 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         lloyd_iters=args.lloyd_iters,
         keep_1d_fp16=not args.quantize_1d,
         keep_embeddings_fp16=args.keep_embeddings_fp16,
+        compensate=args.compensate,
+        gptq_blocksize=args.gptq_blocksize,
+        gptq_damp=args.gptq_damp,
+        gptq_act_order=args.act_order,
+        calibration_samples=args.calib_samples,
+        calibration_length=args.calib_length,
+        calibration_seed=args.calib_seed,
+        calibration_layers_per_pass=args.calib_layers_per_pass,
     )
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    calibration_texts = (
+        [Path(f).read_text(encoding="utf-8") for f in args.calib_text_file] if args.calib_text_file else None
+    )
+    calibration_dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.calib_dtype]
 
     def _progress(name: str, done: int, total: int) -> None:
         if not args.quiet:
-            print(f"[{done:4d}/{total:4d}] encoded {name}", file=sys.stderr)
+            what = name if name.startswith(("calibration", "hessians")) else f"encoded {name}"
+            print(f"[{done:4d}/{total:4d}] {what}", file=sys.stderr)
 
     report = encode_safetensors_model(
         args.source,
@@ -66,6 +80,9 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         bundle_tokenizer=not args.no_tokenizer,
         compute_metrics=not args.skip_metrics,
         progress_cb=_progress,
+        calibration_texts=calibration_texts,
+        hessian_cache=args.hessian_cache,
+        calibration_dtype=calibration_dtype,
     )
     m = report.manifest
     out_file_size = Path(args.output).stat().st_size
@@ -96,6 +113,15 @@ def _cmd_encode(args: argparse.Namespace) -> int:
                 f"  Global RMSE:  {m.summary_metrics['global_rmse']:.6f} | "
                 f"Weighted Cosine: {m.summary_metrics['weighted_cosine_sim']:.6f}"
             )
+        comp = m.summary_metrics.get("compensation")
+        if comp:
+            skipped = f" ({comp['skipped_tensors']} left to nearest rounding)" if comp["skipped_tensors"] else ""
+            print(f"  Compensation: {comp['mode']} on {comp['compensated_tensors']} tensors{skipped}")
+            if comp.get("output_error_vs_nearest") is not None:
+                print(
+                    f"  Output error: {comp['output_error_vs_nearest']:.3f}x nearest rounding "
+                    f"({comp['output_error_db']:.2f} dB lower)"
+                )
     return 0
 
 
@@ -142,7 +168,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_generate(args: argparse.Namespace) -> int:
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.float16 if args.dtype == "fp16" else torch.float32
+    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
 
     layer_x_fn = None
     if args.layer_drift != 0.0:
@@ -403,6 +429,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument("--x-spacing", choices=("uniform", "arc_length", "chebyshev_lobatto"), default="uniform")
     p_enc.add_argument("--extrapolate", choices=("clamp", "linear", "cubic"), default="linear")
     p_enc.add_argument("--lloyd-iters", type=int, default=10)
+    p_enc.add_argument("--compensate", choices=COMPENSATION_MODES, default="none",
+                       help="choose each weight's level from its layer's input statistics: "
+                            "gptq (column-wise error feedback) or imatrix (importance-weighted codebooks)")
+    p_enc.add_argument("--gptq-blocksize", type=int, default=128)
+    p_enc.add_argument("--gptq-damp", type=float, default=0.01)
+    p_enc.add_argument("--act-order", action="store_true",
+                       help="gptq: quantize input channels by decreasing calibration energy")
+    p_enc.add_argument("--calib-text-file", action="append",
+                       help="UTF-8 text file to calibrate on (repeatable); default: WikiText-103 validation")
+    p_enc.add_argument("--calib-samples", type=int, default=8, help="number of calibration sequences")
+    p_enc.add_argument("--calib-length", type=int, default=1024, help="tokens per calibration sequence")
+    p_enc.add_argument("--calib-seed", type=int, default=0)
+    p_enc.add_argument("--calib-dtype", choices=("fp32", "bf16", "fp16"), default="fp32",
+                       help="dtype the source model runs in while its inputs are measured")
+    p_enc.add_argument("--hessian-cache", default=None,
+                       help="directory for the per-layer input statistics (in memory when omitted)")
+    p_enc.add_argument("--calib-layers-per-pass", type=int, default=0,
+                       help="measure this many decoder layers per forward pass (0: all at once); needs --hessian-cache")
     p_enc.add_argument("--quantize-1d", action="store_true")
     p_enc.add_argument("--keep-embeddings-fp16", action="store_true")
     p_enc.add_argument("--no-tokenizer", action="store_true")
@@ -430,7 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--greedy", action="store_true")
     p_gen.add_argument("--seed", type=int, default=0)
     p_gen.add_argument("--residency", choices=("compact", "disk_stream"), default="compact")
-    p_gen.add_argument("--dtype", choices=("fp16", "fp32"), default="fp16")
+    p_gen.add_argument("--dtype", choices=("fp16", "bf16", "fp32"), default="fp16")
     p_gen.add_argument("--device", default=None)
     p_gen.add_argument("--tokenizer", default=None)
     p_gen.add_argument("--layer-drift", type=float, default=0.0, help="Experimental sinusoidal layer-X interpolation amplitude")

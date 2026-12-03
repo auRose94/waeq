@@ -328,8 +328,21 @@ def encode_hybrid_trajectory(
     config: CodecConfig,
     *,
     layer_indices: list[int] | None = None,
+    sub_kwargs: Callable[[int], dict] | None = None,
 ) -> EncodedBlob:
-    """Encode L layers into a cross-layer trajectory whose basis tensors use a per-page equation."""
+    """Encode L layers into a cross-layer trajectory whose basis tensors use a per-page equation.
+
+    `sub_kwargs(k)` supplies extra page-codec arguments for basis tensor k (level indices
+    chosen by error compensation). It requires an identity trajectory, where basis tensor k
+    is layer tensor k; a fitted basis mixes the layers and has no layer to compensate for.
+    """
+    if sub_kwargs is not None and not (
+        config.trajectory_mode == "spline" and config.trajectory_ratio >= 1.0
+    ):
+        raise ValueError(
+            "error compensation needs trajectory_mode='spline' with trajectory_ratio=1.0 "
+            "(the basis tensors must be the layer tensors)"
+        )
     sub_codec = config.hybrid_sub_codec
     if sub_codec not in _HYBRID_SUB_CODECS:
         raise ValueError(
@@ -350,7 +363,9 @@ def encode_hybrid_trajectory(
     sub_metas: list[dict] = []
     sub_array_keys: list[list[str]] = []
     for k, bt in enumerate(basis_tensors):
-        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config)
+        extra = sub_kwargs(k) if sub_kwargs is not None else {}
+        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config, **extra)
+        del extra
         sub_metas.append(sub_blob.meta)
         keys_k: list[str] = []
         for arr_name, raw in sub_blob.arrays.items():

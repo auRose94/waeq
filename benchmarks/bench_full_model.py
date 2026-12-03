@@ -15,7 +15,10 @@ and a config is skipped if already present.
 
 Config names: v1 = Chebyshev quantile curve, v2 = PCHIP curve or block DCT + Chebyshev
 curve, v3 = block DCT + PCHIP curve; "hybrid" means every real page is kept and the
-cross-layer spline is the identity, so these measure the page codec alone.
+cross-layer spline is the identity, so these measure the page codec alone. Configs with a
+"gptq_" / "gptqact_" / "imatrix_" prefix encode the same pages with error compensation
+(column-wise error feedback, the same with activation order, importance-weighted codebooks);
+their input statistics come from WikiText-103 validation blocks.
 
 Everything runs on CPU: the host ROCm stack segfaults on host-to-device copies on the
 machine this was written on. fp32 fits up to a few billion parameters; use --dtype bf16
@@ -38,6 +41,8 @@ from waeq.encoder import encode_safetensors_model
 from waeq.eval import evaluate_nll
 from waeq.runtime import EquationCausalLM
 from waeq.types import CodecConfig
+
+CALIB_SAMPLES = 32  # sequences of 1024 tokens: 32k calibration tokens
 
 CONFIGS: dict[str, CodecConfig] = {
     # v1 page codec: Chebyshev quantile curve. v2: PCHIP curve, or block DCT + Chebyshev curve.
@@ -78,6 +83,32 @@ CONFIGS: dict[str, CodecConfig] = {
     "v2_hybrid_dct16_5b": CodecConfig(
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="dct_block",
         bits=5, degree=7, dct_block_size=16, dct_curve="chebyshev", page_size=512,
+    ),
+    # Error compensation on the PCHIP and Chebyshev page codecs.
+    "gptq_hybrid_pchip_4b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=4, num_knots=8, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
+    ),
+    "gptqact_hybrid_pchip_4b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=4, num_knots=8, page_size=512, compensate="gptq", gptq_act_order=True,
+        calibration_samples=CALIB_SAMPLES,
+    ),
+    "imatrix_hybrid_pchip_4b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=4, num_knots=8, page_size=512, compensate="imatrix", calibration_samples=CALIB_SAMPLES,
+    ),
+    "gptq_hybrid_cheb_4b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="quantile_curve",
+        bits=4, degree=7, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
+    ),
+    "v2_hybrid_pchip_3b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=3, num_knots=8, page_size=512,
+    ),
+    "gptq_hybrid_pchip_3b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=3, num_knots=8, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
     ),
 }
 
@@ -217,6 +248,17 @@ PAIRS = (
     ("v2_hybrid_pchip_4b", "v2_hybrid_dct16_4b"),
     ("v2_hybrid_pchip_6b", "v3_hybrid_dct16_6b"),
     ("v2_hybrid_pchip_5b", "v2_hybrid_dct16_5b"),
+    # compensation against nearest rounding at matched bits
+    ("v2_hybrid_pchip_4b", "gptq_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_4b", "imatrix_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_4b", "gptqact_hybrid_pchip_4b"),
+    ("gptq_hybrid_pchip_4b", "gptqact_hybrid_pchip_4b"),
+    ("v1_hybrid_cheb_4b", "gptq_hybrid_cheb_4b"),
+    ("gptq_hybrid_pchip_4b", "gptq_hybrid_cheb_4b"),
+    ("v2_hybrid_pchip_5b", "gptq_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_6b", "gptq_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_3b", "gptq_hybrid_pchip_3b"),
+    ("gptq_hybrid_pchip_4b", "gptq_hybrid_pchip_3b"),
 )
 
 
@@ -261,6 +303,25 @@ def tok_decode(src_dir: Path, ids: torch.Tensor) -> str:
     return _tok(src_dir).decode(ids, skip_special_tokens=True)
 
 
+def encode_one(src_dir: Path, archive: Path, cfg: CodecConfig, hessian_cache: Path,
+                calib_dtype: torch.dtype) -> float:
+    """Encode one archive (collecting calibration statistics first if it compensates); seconds."""
+    if cfg.compensate == "none":
+        t0 = time.perf_counter()
+        encode_safetensors_model(src_dir, archive, cfg, device="cpu", compute_metrics=False)
+        return time.perf_counter() - t0
+    # The statistics are collected once and kept for every compensated archive; the first
+    # one pays for them, so its encode time includes the calibration passes.
+    t0 = time.perf_counter()
+    encode_safetensors_model(
+        src_dir, archive, cfg, device="cpu", compute_metrics=False,
+        hessian_cache=hessian_cache, calibration_dtype=calib_dtype, keep_hessians=True,
+    )
+    elapsed = time.perf_counter() - t0
+    print(f"[bench] encoded {archive.stem}: {archive.stat().st_size / 2**30:.2f} GiB in {elapsed:.0f}s", flush=True)
+    return elapsed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src_dir")
@@ -272,12 +333,20 @@ def main() -> int:
     ap.add_argument("--encode-only", action="store_true", help="Only write missing archives; skip the anchor and evaluation")
     ap.add_argument("--residency", choices=("compact", "disk_stream"), default="compact",
                     help="disk_stream keeps the archive payload on disk instead of in RAM (for 30B+ models)")
+    ap.add_argument("--hessian-cache", default=None,
+                    help="directory for the calibration input statistics of compensated configs "
+                         "(default: OUT_DIR/hessians)")
+    ap.add_argument("--calib-dtype", choices=("fp32", "bf16"), default=None,
+                    help="dtype the source model runs in during calibration (default: same as --dtype)")
     args = ap.parse_args()
 
     src_dir = Path(args.src_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dtype = torch.float32 if args.dtype == "fp32" else torch.bfloat16
+    calib_dtype = dtype if args.calib_dtype is None else (
+        torch.float32 if args.calib_dtype == "fp32" else torch.bfloat16)
+    hessian_cache = Path(args.hessian_cache) if args.hessian_cache else out_dir / "hessians"
     batches = [tok_encode(src_dir, t) for t in EVAL_TEXTS]
     n_eval_tokens = int(sum(b.shape[1] - 1 for b in batches))
 
@@ -290,10 +359,7 @@ def main() -> int:
             archive = out_dir / f"{name}.waeq"
             if archive.exists():
                 continue
-            t0 = time.perf_counter()
-            encode_safetensors_model(src_dir, archive, CONFIGS[name], device="cpu", compute_metrics=False)
-            print(f"[bench] encoded {name}: {archive.stat().st_size / 2**30:.2f} GiB in "
-                  f"{time.perf_counter() - t0:.0f}s", flush=True)
+            encode_one(src_dir, archive, CONFIGS[name], hessian_cache, calib_dtype)
         return 0
 
     print(f"[bench] source={src_dir.name} dtype={args.dtype} eval_tokens={n_eval_tokens}", flush=True)
@@ -318,9 +384,7 @@ def main() -> int:
         archive = out_dir / f"{name}.waeq"
         enc_sec = float("nan")
         if not archive.exists() and not args.skip_encode:
-            t0 = time.perf_counter()
-            encode_safetensors_model(src_dir, archive, cfg, device="cpu", compute_metrics=False)
-            enc_sec = time.perf_counter() - t0
+            enc_sec = encode_one(src_dir, archive, cfg, hessian_cache, calib_dtype)
         lm = EquationCausalLM.from_waeq(archive, device="cpu", dtype=dtype, tokenizer_path=str(src_dir),
                                         residency=args.residency)
         lm.set_weight_caching(True)
@@ -358,6 +422,7 @@ def main() -> int:
             "generation": gen.generated_text,
             "tokens_per_sec": gen.tokens_per_sec,
             "encode_sec": enc_sec,
+            "compensation": manifest.summary_metrics.get("compensation"),
         }
         results_path.write_text(json.dumps(results, indent=2))
         print(f"{name:22s} {archive.stat().st_size / 2**20:8.1f} {manifest.compression_ratio:5.2f}x "

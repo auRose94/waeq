@@ -513,10 +513,20 @@ def _lloyd_max_centroids(
     work: torch.Tensor,
     m_levels: int,
     lloyd_iters: int,
+    weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute tail-preserving Lloyd-Max centroids (P, M) and bin counts (P, M)."""
+    """Compute tail-preserving Lloyd-Max centroids (P, M) and bin counts (P, M).
+
+    `weights` (P, G), when given, is the importance of each element (e.g. its input channel's
+    share of the calibration energy) and centroids become weighted means. Two starting points
+    are refined and the better one is kept per page: the unweighted codebook (a Lloyd iteration
+    never raises the distortion it is measured on, so this one is never worse than ignoring
+    the weights), and mid-quantiles under importance^(1/3), which moves whole levels to where
+    the important values are (the optimal level density for squared error goes as the cube
+    root of density).
+    """
     p_count, g_size = work.shape
-    sorted_vals, _ = torch.sort(work, dim=-1)
+    sorted_vals, sort_order = torch.sort(work, dim=-1)
     lo_idx = max(0, int(0.002 * g_size))
     hi_idx = min(g_size - 1, int(0.998 * g_size))
     lo = sorted_vals[:, lo_idx : lo_idx + 1]
@@ -528,21 +538,44 @@ def _lloyd_max_centroids(
     grid = torch.linspace(0.0, 1.0, m_levels, device=work.device, dtype=torch.float32)[None, :]
     centroids = lo + (hi - lo) * grid
     counts = torch.ones((p_count, m_levels), device=work.device, dtype=torch.float32)
+    if lloyd_iters <= 0:
+        return centroids, counts
 
-    if lloyd_iters > 0:
-        ones = torch.ones_like(work)
+    def refine(start: torch.Tensor, mass: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run `lloyd_iters` steps under `mass`; return levels, bin mass and weighted distortion."""
+        cents = start
         for _ in range(lloyd_iters):
-            mids = (0.5 * (centroids[:, :-1] + centroids[:, 1:])).contiguous()
+            mids = (0.5 * (cents[:, :-1] + cents[:, 1:])).contiguous()
             idx = torch.searchsorted(mids, work)
             sums = torch.zeros((p_count, m_levels), device=work.device, dtype=torch.float32)
-            counts = torch.zeros((p_count, m_levels), device=work.device, dtype=torch.float32)
-            sums.scatter_add_(1, idx, work)
-            counts.scatter_add_(1, idx, ones)
-            non_empty = counts > 0
-            centroids = torch.where(non_empty, sums / counts.clamp(min=1.0), centroids)
-            centroids, order = torch.sort(centroids, dim=-1)
-            counts = torch.gather(counts, 1, order)
-    return centroids, counts
+            bins = torch.zeros((p_count, m_levels), device=work.device, dtype=torch.float32)
+            sums.scatter_add_(1, idx, work * mass)
+            bins.scatter_add_(1, idx, mass)
+            non_empty = bins > 0
+            cents = torch.where(non_empty, sums / bins.clamp(min=1.0), cents)
+            cents, order = torch.sort(cents, dim=-1)
+            bins = torch.gather(bins, 1, order)
+        mids = (0.5 * (cents[:, :-1] + cents[:, 1:])).contiguous()
+        idx = torch.searchsorted(mids, work)
+        distortion = (mass * (work - torch.gather(cents, 1, idx)) ** 2).sum(dim=1)
+        return cents, bins, distortion
+
+    ones = torch.ones_like(work)
+    if weights is None:
+        centroids, counts, _ = refine(centroids, ones)
+        return centroids, counts
+
+    mass = weights.to(device=work.device, dtype=torch.float32).clamp(min=0.0)
+    plain, _, _ = refine(centroids, ones)
+    cand_plain, counts_plain, dist_plain = refine(plain, mass)
+    cdf = torch.cumsum(torch.gather(mass ** (1.0 / 3.0), 1, sort_order), dim=-1)
+    total = cdf[:, -1:]
+    quantiles = torch.arange(1, 2 * m_levels, 2, device=work.device, dtype=torch.float32) / (2 * m_levels)
+    quantile_idx = torch.searchsorted(cdf, quantiles[None, :] * total).clamp_(max=g_size - 1)
+    from_density = torch.where(total > 0, torch.gather(sorted_vals, 1, quantile_idx), plain)
+    cand_density, counts_density, dist_density = refine(from_density, mass)
+    use_density = (dist_density < dist_plain)[:, None]
+    return torch.where(use_density, cand_density, cand_plain), torch.where(use_density, counts_density, counts_plain)
 
 
 def _assign_to_curve(work: torch.Tensor, curve_vals: torch.Tensor) -> torch.Tensor:
@@ -569,8 +602,12 @@ def fit_quantile_curve_pages(
     bits: int,
     degree: int,
     lloyd_iters: int = 10,
+    weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fit a smooth Chebyshev inverse-CDF curve Q_p(u) to each 1D page and quantize."""
+    """Fit a smooth Chebyshev inverse-CDF curve Q_p(u) to each 1D page and quantize.
+
+    `weights` (P, G) optionally makes the Lloyd-Max refinement importance-weighted.
+    """
     if pages.ndim != 2:
         raise ValueError(f"pages must be 2D (P, G), got shape {tuple(pages.shape)}")
     if not (1 <= bits <= 8):
@@ -580,7 +617,7 @@ def fit_quantile_curve_pages(
     eff_deg = min(max(0, int(degree)), m_levels - 1)
     work = pages.float().contiguous()
 
-    centroids, _ = _lloyd_max_centroids(work, m_levels, lloyd_iters)
+    centroids, _ = _lloyd_max_centroids(work, m_levels, lloyd_iters, weights)
     u_grid = normalize_coords(m_levels, device=work.device, dtype=torch.float32)
     coeffs = chebyshev_fit_lsq(centroids, eff_deg, x=u_grid)
 
@@ -607,11 +644,13 @@ def fit_spline_quantile_pages(
     bits: int,
     num_knots: int,
     lloyd_iters: int = 10,
+    weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fit a monotone PCHIP cubic Hermite spline Q_p(u) to each page's quantile curve.
 
     Uses K <= 2^bits knots spanning [-1, 1], guaranteed strictly monotonic with zero
-    Runge overshoot at extreme outlier tails.
+    Runge overshoot at extreme outlier tails. `weights` (P, G) optionally makes the
+    Lloyd-Max refinement importance-weighted.
     """
     if pages.ndim != 2:
         raise ValueError(f"pages must be 2D (P, G), got shape {tuple(pages.shape)}")
@@ -622,7 +661,7 @@ def fit_spline_quantile_pages(
     k_knots = max(2, min(int(num_knots), m_levels))
     work = pages.float().contiguous()
 
-    centroids, _ = _lloyd_max_centroids(work, m_levels, lloyd_iters)
+    centroids, _ = _lloyd_max_centroids(work, m_levels, lloyd_iters, weights)
     u_grid = normalize_coords(m_levels, device=work.device, dtype=torch.float32)
 
     if k_knots == m_levels:
