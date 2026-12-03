@@ -1,0 +1,142 @@
+{
+  "_meta": {
+    "model": "GLM-4.5-Air (110B total, 12B active MoE)",
+    "tool": "llama.cpp llama-quantize --imatrix (16 batches of 2,048 WikiText-103 validation tokens, rows 0-1500) and llama-perplexity -c 2048 -b 2048 --chunks 4 (8,192 tokens, rows 2000-3760), CPU, 28 threads",
+    "bits_per_param": "16 x file bytes / (F16 file bytes), so it counts the GGUF metadata as parameters and agrees with llama-quantize's reported BPW",
+    "error": "llama-perplexity logs no per-token values; _paired_by_chunk pairs the four chunk mean NLLs (3 degrees of freedom), _unpaired combines the printed errors of the two variants in log space"
+  },
+  "variants": {
+    "f16": {
+      "what": "the reference GGUF in F16",
+      "bytes": 220997401600,
+      "bits_per_param": 16.0,
+      "ppl": 4.0865,
+      "ppl_se_printed": 0.13243,
+      "ppl_se_note": "the +/- llama-perplexity prints after its final estimate; its construction was not checked against the source (not on this machine): it is 3.2% to 3.5% relative for every variant, which fits a token-level standard error and not a four-chunk one (13% for the F16)",
+      "nll": 1.4076888579740474,
+      "chunk_nll": [
+        1.302478,
+        1.14266,
+        1.427185,
+        1.758433
+      ],
+      "chunks": 4,
+      "tokens_per_chunk": 2047
+    },
+    "iq4xs": {
+      "what": "everything IQ4_XS (importance matrix); token embeddings and output q8_0",
+      "bytes": 60544531648,
+      "bits_per_param": 4.383366045730015,
+      "ppl": 4.2706,
+      "ppl_se_printed": 0.13963,
+      "ppl_se_note": "the +/- llama-perplexity prints after its final estimate; its construction was not checked against the source (not on this machine): it is 3.2% to 3.5% relative for every variant, which fits a token-level standard error and not a four-chunk one (13% for the F16)",
+      "nll": 1.4517543325916764,
+      "chunk_nll": [
+        1.312109,
+        1.213317,
+        1.512396,
+        1.769194
+      ],
+      "chunks": 4,
+      "tokens_per_chunk": 2047
+    },
+    "e_iq3s": {
+      "what": "expert gate/up IQ3_S, expert down IQ4_NL, rest IQ4_XS",
+      "bytes": 53646998720,
+      "bits_per_param": 3.883991274583384,
+      "ppl": 4.7063,
+      "ppl_se_printed": 0.15982,
+      "ppl_se_note": "the +/- llama-perplexity prints after its final estimate; its construction was not checked against the source (not on this machine): it is 3.2% to 3.5% relative for every variant, which fits a token-level standard error and not a four-chunk one (13% for the F16)",
+      "nll": 1.5489020366796171,
+      "chunk_nll": [
+        1.53777,
+        1.330207,
+        1.556037,
+        1.771594
+      ],
+      "chunks": 4,
+      "tokens_per_chunk": 2047
+    },
+    "e_iq2xs": {
+      "what": "expert gate/up IQ2_XS, expert down IQ4_NL, rest IQ4_XS; the multi-token-prediction block (blk.46, never run by the forward pass, so absent from the importance matrix) IQ4_NL",
+      "bytes": 44543229120,
+      "bits_per_param": 3.2248870835592665,
+      "ppl": 5.3379,
+      "ppl_se_printed": 0.1865,
+      "ppl_se_note": "the +/- llama-perplexity prints after its final estimate; its construction was not checked against the source (not on this machine): it is 3.2% to 3.5% relative for every variant, which fits a token-level standard error and not a four-chunk one (13% for the F16)",
+      "nll": 1.6748323171987634,
+      "chunk_nll": [
+        1.578814,
+        1.54789,
+        1.697527,
+        1.875098
+      ],
+      "chunks": 4,
+      "tokens_per_chunk": 2047
+    }
+  },
+  "_paired_by_chunk": {
+    "iq4xs - f16": {
+      "delta_nll": 0.044065474617629,
+      "se": 0.019780015616923854,
+      "n_chunks": 4,
+      "ppl_ratio": 1.045050776948489
+    },
+    "e_iq3s - f16": {
+      "delta_nll": 0.1412131787055697,
+      "se": 0.04791306535191414,
+      "n_chunks": 4,
+      "ppl_ratio": 1.151670133365961
+    },
+    "e_iq2xs - f16": {
+      "delta_nll": 0.26714345922471594,
+      "se": 0.05902433628416119,
+      "n_chunks": 4,
+      "ppl_ratio": 1.30622782332069
+    },
+    "e_iq3s - iq4xs": {
+      "delta_nll": 0.09714770408794071,
+      "se": 0.048943478671922516,
+      "n_chunks": 4,
+      "ppl_ratio": 1.1020231349224932
+    },
+    "e_iq2xs - iq4xs": {
+      "delta_nll": 0.22307798460708694,
+      "se": 0.04958513185095409,
+      "n_chunks": 4,
+      "ppl_ratio": 1.2499180443029085
+    },
+    "e_iq2xs - e_iq3s": {
+      "delta_nll": 0.12593028051914623,
+      "se": 0.03693385881339575,
+      "n_chunks": 4,
+      "ppl_ratio": 1.1342030894758093
+    }
+  },
+  "_unpaired": {
+    "iq4xs - f16": {
+      "delta_nll": 0.044065474617629094,
+      "se": 0.04603476296698811
+    },
+    "e_iq3s - f16": {
+      "delta_nll": 0.1412131787055698,
+      "se": 0.046940284308535626
+    },
+    "e_iq2xs - f16": {
+      "delta_nll": 0.26714345922471594,
+      "se": 0.04765413543670526
+    },
+    "e_iq3s - iq4xs": {
+      "delta_nll": 0.09714770408794088,
+      "se": 0.047140223100063626
+    },
+    "e_iq2xs - iq4xs": {
+      "delta_nll": 0.22307798460708683,
+      "se": 0.047851091598598516
+    },
+    "e_iq2xs - e_iq3s": {
+      "delta_nll": 0.125930280519146,
+      "se": 0.04872286790324274
+    }
+  }
+}

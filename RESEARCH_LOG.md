@@ -866,7 +866,7 @@ multiple of 256, which every IQ type below IQ4_NL needs. One importance matrix f
 2,048 tokens of the calibration text; perplexity over 4 chunks of 2,048 tokens; 28 threads, CPU
 only, started once the waeq benches release the cores. The pipeline script, its logs and the
 analysis script that writes results/v2_glm45-air_experts_llamacpp.json live in a scratch directory
-that does not survive a reboot. The results follow in an addendum.
+outside the repository (kept across reboots, aged out after 30 days). The results follow in an addendum.
 
 **G. Where the runtime's time goes (the Rust question).** Measured on
 Qwen2.5-1.5B-Instruct in fp32 on this CPU. With the weights memoized,
@@ -920,3 +920,45 @@ done with it.
 The static explainer is published as the Space auRose94/waeq
 (https://huggingface.co/spaces/auRose94/waeq). A Gradio Space that generates from the archive is
 written and waits on a PRO subscription, which Hugging Face requires for Gradio and Docker Spaces.
+
+**Addendum, 02:31: the nine follow-up runs on the 9B.** They were in the queue when H was written; mixk_pchip_3e6 had finished by the commit and its paired error is −0.085 ± 0.012 against uniform 3-bit. Same 1,040 tokens. The paired column is against uniform 3-bit unless named.
+
+| config | bits/param | PPL | vs source | dNLL | paired | top-1 | greedy output |
+|---|---|---|---|---|---|---|---|
+| 3 bits, uniform | 3.25 | 5.561 | 1.911x | +0.647 ± 0.042 | | 66.4% | line feeds only |
+| 72 tensors under 1M parameters at 8 bits (mixn_pchip_3e8) | 3.25 | 4.112 | 1.413x | +0.346 ± 0.031 | −0.302 ± 0.025 | 75.8% | fluent |
+| the same plus 18 k_proj and v_proj under 8.4M (mixn_pchip_3e8w) | 3.30 | 3.957 | 1.359x | +0.307 ± 0.031 | −0.340 ± 0.026 | 75.3% | fluent |
+| embedding alone at 6 bits (mixk_pchip_3e6i) | 3.58 | 5.394 | 1.853x | +0.617 ± 0.041 | −0.030 ± 0.008 | 68.1% | line feeds only |
+| head alone at 6 bits (mixk_pchip_3e6o) | 3.58 | 5.268 | 1.810x | +0.593 ± 0.042 | −0.054 ± 0.009 | 67.7% | line feeds only |
+| embedding and head at 6 bits (mixk_pchip_3e6) | 3.91 | 5.109 | 1.755x | +0.563 ± 0.041 | −0.085 ± 0.012 | 68.4% | line feeds only |
+| first and last 2 layers at 6 bits (mixe_pchip_3_2x6) | 3.60 | 4.605 | 1.582x | +0.459 ± 0.038 | −0.189 ± 0.023 | 71.5% | a loop of "1. 1. 1." |
+| first and last 8 layers at 4 bits (mixe_pchip_3_8x4) | 3.65 | 4.109 | 1.412x | +0.345 ± 0.032 | −0.303 ± 0.026 | 73.0% | fluent |
+| first and last 4 layers at 5 bits (mixe_pchip_3_4x5) | 3.67 | 4.385 | 1.507x | +0.410 ± 0.034 | −0.238 ± 0.022 | 70.9% | fluent |
+| 4 bits with embedding and head at 6 bits (mixk_pchip_4e6) | 4.69 | 3.173 | 1.090x | +0.086 ± 0.020 | +0.006 ± 0.005 against 4 bits | 82.9% | fluent |
+
+Where the 3-bit damage sits is located. The 72 smallest matrices of the model, the 24 conv1d kernels and the 48 in_proj halves of its linear-attention layers, are 0.1% of the archive at 8 bits, and keeping them there recovers −0.302 ± 0.025, 47% of the excess, at 3.25 bits/param; greedy output is fluent again. That is what 0.40 bits/param on the first and last eight layers buys (−0.303 ± 0.026), for nothing. The 18 k_proj and v_proj under 8.4M parameters add −0.039 ± 0.008 for 0.04 bits/param. +0.346 is still a damaged model, with 4 bits at +0.080: about half of this model's 3-bit excess is in tensors that cost nothing to keep, and the rest is spread.
+
+The edge grid at the 3-bit budget, against uniform 3-bit: two layers at 6 bits (3.60 bits/param) −0.189 ± 0.023, eight layers at 4 bits (3.65) −0.303 ± 0.026, four layers at 5 bits (3.67) −0.238 ± 0.022; against the two-layers-at-5 plan of section C (−0.171) the increments are −0.017 ± 0.009, −0.131 ± 0.020 and −0.066 ± 0.012. At this size wider beats deeper: for the same bytes, 4 bits across eight layers recovers more than 5 bits across four. Perplexity and coherence do not rank the plans alike: the two-layers-at-6 plan measures no better than the two-layers-at-5 one and its greedy output is a loop, where the 5-bit plan's is coherent.
+
+The embedding and the head: both at 6 bits −0.085 ± 0.012 for 0.66 bits/param; the head alone −0.054 ± 0.009, the embedding alone −0.030 ± 0.008, the head against the embedding −0.024 ± 0.012. On the 1.5B (E) the same exception bought 27% of the excess for 0.12 bits/param; here it buys 13% for 0.66, because the untied 248k-vocabulary tables are most of this model. At 4 bits it measures nothing (+0.006 ± 0.005), as on the 1.5B.
+
+None of these was registered: the small-tensor plan and the split of the embedding from the head were added after A was written, on the 9B's 3-bit result, and are reported as found. The combination the numbers point at, the 72 small tensors at 8 bits together with the first and last eight layers at 4 bits (about 3.65 bits/param), has not been run. The 9B follow-up archives and its 8-bit control were deleted after this bench to make room for the GLM outputs; each re-encodes in 3 to 5 minutes.
+
+**Addendum, 07:00: section F, the GLM-4.5-Air run.** The local ROCm build of llama.cpp, CPU only, 28 threads. One importance matrix from 16 batches of 2,048 WikiText-103 validation tokens (rows 0-1500); perplexity over 4 chunks of 2,048 tokens (rows 2000-3760), 8,192 tokens. Paired by chunk mean, 3 degrees of freedom.
+
+| variant | bits/param | PPL (llama.cpp's +/-) | against F16 | against IQ4_XS |
+|---|---|---|---|---|
+| F16 | 16 | 4.0865 (0.132) | | |
+| IQ4_XS throughout | 4.38 | 4.2706 (0.140) | +0.044 ± 0.020 (x1.045) | |
+| experts IQ3_S, down IQ4_NL, rest IQ4_XS | 3.88 | 4.7063 (0.160) | +0.141 ± 0.048 (x1.152) | +0.097 ± 0.049 (x1.102) |
+| experts IQ2_XS, down IQ4_NL, rest IQ4_XS | 3.22 | 5.3379 (0.187) | +0.267 ± 0.059 (x1.306) | +0.223 ± 0.050 (x1.250) |
+
+The registered predictions (A): IQ3_S experts against IQ4_XS "+0.05 to +0.15 nats, fluent output" measured +0.097 ± 0.049, inside the range; fluent output was not tested, no generation was run. IQ2_XS "+0.3 to +0.8" measured +0.223 ± 0.050, under the range: the registration was too pessimistic, by about 1.5 standard errors at its lower edge.
+
+What the log allows. llama-perplexity prints the running perplexity after each chunk and a final estimate; there are no per-token values in the log, so the chunk means were recovered from the running values and paired. The +/- it prints is 3.2% to 3.5% relative for every variant. The source is not on this machine and the construction of that error was not checked; it fits a token-level standard error and not a four-chunk one, which would be 0.13 in log space for the F16. Combined unpaired for a difference it gives 0.046 to 0.049, and by it everything but IQ4_XS against F16 is more than two standard errors; paired by chunk, IQ4_XS against F16 is 2.2.
+
+Two things about the tool. The first IQ2_XS quantization stopped on blk.46, the multi-token-prediction block: the forward pass never runs it ("model has unused tensor ... ignoring"), so the importance matrix holds nothing for it, and IQ2_XS, which requires the matrix for every tensor, refuses. The second attempt kept that block at IQ4_NL, but the rule came after the expert rule on the command line, and llama-quantize applies the first --tensor-type rule that matches a tensor, so the block's two expert tensors were still IQ2_XS. The third put the block rule first and ran. The IQ3_S file has that block quantized without a matrix, which that type allows; the block is unused at run time, so it touches no measurement.
+
+Time: the importance matrix 2 h 45 min on the 221 GB F16 copy, read through mmap once per batch; the F16 perplexity 39 min; each quantization 4 to 15 min; the perplexity of a quantized file 2 min. The F16 copy was deleted after the run, its first and last 200 MB compared with the original on Warehouse 1 first.
+
+For scale: an importance-matrix runtime costs x1.31 on this 110B MoE at 3.22 bits/param and x1.15 at 3.88, where waeq's uniform 3-bit costs x1.21 on the dense 32B at 3.25 and x1.91 on the hybrid 9B. waeq has no whole-model number for GLM-4.5-Air, so this is the reference a 3-bit class for waeq has to match, not a comparison with it.
