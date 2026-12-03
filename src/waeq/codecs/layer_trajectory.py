@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from concurrent.futures import Executor
 
 import torch
 
@@ -328,8 +329,14 @@ def encode_hybrid_trajectory(
     config: CodecConfig,
     *,
     layer_indices: list[int] | None = None,
+    executor: Executor | None = None,
 ) -> EncodedBlob:
-    """Encode L layers into a cross-layer trajectory whose basis tensors use a per-page equation."""
+    """Encode L layers into a cross-layer trajectory whose basis tensors use a per-page equation.
+
+    Args:
+        executor: Optional ThreadPoolExecutor over which the per-page sub-codec fits basis
+            tensors in chunks. Blob bytes are identical for any executor/worker count.
+    """
     sub_codec = config.hybrid_sub_codec
     if sub_codec not in _HYBRID_SUB_CODECS:
         raise ValueError(
@@ -350,7 +357,7 @@ def encode_hybrid_trajectory(
     sub_metas: list[dict] = []
     sub_array_keys: list[list[str]] = []
     for k, bt in enumerate(basis_tensors):
-        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config)
+        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config, executor=executor)
         sub_metas.append(sub_blob.meta)
         keys_k: list[str] = []
         for arr_name, raw in sub_blob.arrays.items():
