@@ -19,10 +19,11 @@ Key design goals:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,6 +177,9 @@ class EquationWeightStore:
         self.reader = reader
         self.residency = residency
         self.stats = SynthesisStats()
+        # Model parameter name -> stored tensor name, for checkpoints named differently from
+        # the module tree (filled in by stored_name_map; empty means the names coincide).
+        self.stored_names: dict[str, str] = {}
         self._cached_blobs: dict[str, EncodedBlob] = {}
         # Worker threads for chunked parallel synthesis of per-page codec tensors.
         # 1 (the default) keeps the sequential whole-tensor decode; 0 or None means auto
@@ -213,10 +217,10 @@ class EquationWeightStore:
         return sum(blob.payload_bytes for blob in self._cached_blobs.values())
 
     def resolve_name(self, tensor_name: str) -> str:
-        """Follow tied-weight aliases to the canonical stored tensor name."""
+        """Apply the checkpoint renaming and tied-weight aliases to the canonical stored tensor name."""
         tied = self.reader.manifest.tied_weights
         seen: set[str] = set()
-        curr = tensor_name
+        curr = self.stored_names.get(tensor_name, tensor_name)
         while curr in tied and curr not in seen:
             seen.add(curr)
             curr = tied[curr]
@@ -515,6 +519,68 @@ def _set_submodule(root: nn.Module, path: str, new_module: nn.Module) -> None:
     setattr(parent, parts[-1], new_module)
 
 
+def _legacy_checkpoint_key_renamer(model: Any) -> Callable[[str], str]:
+    """Checkpoint key -> model key for the `{pattern: replacement}` class attribute of transformers 4.x."""
+    patterns = dict(getattr(model, "_checkpoint_conversion_mapping", None) or {})
+    fix = getattr(type(model), "_fix_state_dict_key_on_load", None)
+
+    def rename(key: str) -> str:
+        for pattern, replacement in patterns.items():
+            key = re.sub(pattern, replacement, key, count=1)
+        return fix(key)[0] if callable(fix) else key
+
+    return rename
+
+
+def _checkpoint_key_renamer(model: nn.Module) -> Callable[[str], str]:
+    """Checkpoint key -> key of `model`, by the renaming transformers applies when it loads the architecture.
+
+    Checkpoints are not always named like the module tree that loads them (Qwen3.5 text
+    checkpoints say `model.language_model.layers...`, the model says `model.layers...`).
+    transformers 5 registers per-architecture transforms, 4.x kept a dict on the class; with
+    neither, or for an architecture without a mapping, keys come back unchanged.
+    """
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import WeightRenaming, rename_source_key
+    except ImportError:
+        return _legacy_checkpoint_key_renamer(model)
+    renamings = [t for t in get_model_conversion_mapping(model) if isinstance(t, WeightRenaming)]
+    if not renamings:
+        return lambda key: key
+    state = dict(model.state_dict())
+    return lambda key: rename_source_key(key, renamings, [], model.base_model_prefix, state)[0]
+
+
+def stored_name_map(model: nn.Module, stored_names: Iterable[str]) -> dict[str, str]:
+    """Map each of `model`'s state-dict names to the name the archive stores that tensor under."""
+    rename = _checkpoint_key_renamer(model)
+    state_keys = set(model.state_dict())
+    renamed = ((rename(stored), stored) for stored in stored_names)
+    return {key: stored for key, stored in renamed if key in state_keys}
+
+
+def _reject_unstored_weights(model: nn.Module, store: EquationWeightStore, waeq_path: str | os.PathLike[str]) -> None:
+    """Refuse an archive that leaves a Linear or Embedding weight of `model` without a stored tensor."""
+    missing = [
+        name
+        for mod_name, mod in model.named_modules()
+        if isinstance(mod, (nn.Linear, nn.Embedding))
+        for name in [f"{mod_name}.weight" if mod_name else "weight"]
+        if not store.has_tensor(name)
+    ]
+    if not missing:
+        return
+    stored = store.reader.tensor_names
+    named_like = f" named like {stored[0]!r}" if stored else ""
+    raise ValueError(
+        f"{waeq_path} stores {len(stored)} tensors{named_like}, but {type(model).__name__} looks for "
+        f"{len(missing)} of them under other names, starting with {', '.join(missing[:3])}. "
+        "A checkpoint named differently from the module tree of this transformers version needs a "
+        "renaming it does not provide; try another transformers version."
+    )
+
+
 def _build_hf_config(model_config: dict[str, Any]) -> Any:
     if not model_config or "model_type" not in model_config:
         raise ValueError(
@@ -541,11 +607,8 @@ def _materialize_remaining_meta_tensors(
                 val = store.synthesize_tensor(full_name, device=device, dtype=dtype)
                 setattr(mod, param_name, nn.Parameter(val, requires_grad=False))
             elif param.is_meta:
-                setattr(
-                    mod,
-                    param_name,
-                    nn.Parameter(torch.zeros(param.shape, device=device, dtype=dtype), requires_grad=False),
-                )
+                # a zeroed norm or bias does not fail loudly, it just quietly ruins the model
+                raise ValueError(f"The archive stores no tensor for the parameter {full_name!r}.")
 
     # 2. Rebuild any rotary embedding or non-persistent buffers left on meta device
     for mod_name, mod in list(model.named_modules()):
@@ -676,79 +739,81 @@ class EquationCausalLM:
             reader.close()
             raise ValueError(f"SHA-256 checksum verification failed for {waeq_path}")
 
-        store = EquationWeightStore(reader, residency=residency, workers=workers)
-        hf_config = _build_hf_config(reader.manifest.model_config)
+        try:
+            store = EquationWeightStore(reader, residency=residency, workers=workers)
+            hf_config = _build_hf_config(reader.manifest.model_config)
 
-        # Build architecture skeleton on meta device (zero F16 weight allocation)
-        with torch.device("meta"):
-            model = AutoModelForCausalLM.from_config(hf_config)
+            # Build architecture skeleton on meta device (zero F16 weight allocation)
+            with torch.device("meta"):
+                model = AutoModelForCausalLM.from_config(hf_config)
+            store.stored_names = stored_name_map(model, reader.tensor_names)
+            _reject_unstored_weights(model, store, waeq_path)
 
-        eq_linears: list[EquationLinear] = []
-        # Replace nn.Linear and nn.Embedding modules with live equation synthesizers
-        for mod_name, mod in list(model.named_modules()):
-            if isinstance(mod, nn.Linear):
-                w_name = f"{mod_name}.weight" if mod_name else "weight"
-                if not store.has_tensor(w_name):
-                    continue
-                b_name = f"{mod_name}.bias" if mod_name else "bias"
-                bias_tensor = (
-                    store.synthesize_tensor(b_name, device=dev, dtype=eff_dtype)
-                    if mod.bias is not None and store.has_tensor(b_name)
-                    else None
-                )
-                _, layer_idx = store.lookup(w_name)
-                eq_mod = EquationLinear(
-                    store=store,
-                    weight_name=w_name,
-                    in_features=mod.in_features,
-                    out_features=mod.out_features,
-                    bias=bias_tensor,
-                    layer_idx=layer_idx,
-                    compute_dtype=eff_dtype,
-                )
-                _set_submodule(model, mod_name, eq_mod)
-                eq_linears.append(eq_mod)
-            elif isinstance(mod, nn.Embedding):
-                w_name = f"{mod_name}.weight" if mod_name else "weight"
-                if not store.has_tensor(w_name):
-                    continue
-                eq_emb = EquationEmbedding(
-                    store=store,
-                    weight_name=w_name,
-                    num_embeddings=mod.num_embeddings,
-                    embedding_dim=mod.embedding_dim,
-                    padding_idx=mod.padding_idx,
-                    compute_dtype=eff_dtype,
-                )
-                _set_submodule(model, mod_name, eq_emb)
+            eq_linears: list[EquationLinear] = []
+            # Replace nn.Linear and nn.Embedding modules with live equation synthesizers
+            for mod_name, mod in list(model.named_modules()):
+                if isinstance(mod, nn.Linear):
+                    w_name = f"{mod_name}.weight" if mod_name else "weight"
+                    b_name = f"{mod_name}.bias" if mod_name else "bias"
+                    bias_tensor = (
+                        store.synthesize_tensor(b_name, device=dev, dtype=eff_dtype)
+                        if mod.bias is not None and store.has_tensor(b_name)
+                        else None
+                    )
+                    _, layer_idx = store.lookup(w_name)
+                    eq_mod = EquationLinear(
+                        store=store,
+                        weight_name=w_name,
+                        in_features=mod.in_features,
+                        out_features=mod.out_features,
+                        bias=bias_tensor,
+                        layer_idx=layer_idx,
+                        compute_dtype=eff_dtype,
+                    )
+                    _set_submodule(model, mod_name, eq_mod)
+                    eq_linears.append(eq_mod)
+                elif isinstance(mod, nn.Embedding):
+                    w_name = f"{mod_name}.weight" if mod_name else "weight"
+                    eq_emb = EquationEmbedding(
+                        store=store,
+                        weight_name=w_name,
+                        num_embeddings=mod.num_embeddings,
+                        embedding_dim=mod.embedding_dim,
+                        padding_idx=mod.padding_idx,
+                        compute_dtype=eff_dtype,
+                    )
+                    _set_submodule(model, mod_name, eq_emb)
 
-        _materialize_remaining_meta_tensors(model, hf_config, store, dev, eff_dtype)
-        # Reset stats so initialization of 1D norms/biases isn't counted as inference traffic
-        store.stats.reset()
+            _materialize_remaining_meta_tensors(model, hf_config, store, dev, eff_dtype)
+            # Reset stats so initialization of 1D norms/biases isn't counted as inference traffic
+            store.stats.reset()
 
-        # Load tokenizer (external override or bundled inside .waeq)
-        tokenizer = None
-        temp_tok_dir: Path | None = None
-        if tokenizer_path is not None:
-            tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path))
-        elif reader.manifest.tokenizer_files:
-            temp_tok_dir = Path(tempfile.mkdtemp(prefix="waeq_tok_"))
-            extract_tokenizer_files(reader.manifest.tokenizer_files, temp_tok_dir)
-            try:
-                tokenizer = AutoTokenizer.from_pretrained(str(temp_tok_dir))
-            except Exception:
-                tokenizer = None
+            # Load tokenizer (external override or bundled inside .waeq)
+            tokenizer = None
+            temp_tok_dir: Path | None = None
+            if tokenizer_path is not None:
+                tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path))
+            elif reader.manifest.tokenizer_files:
+                temp_tok_dir = Path(tempfile.mkdtemp(prefix="waeq_tok_"))
+                extract_tokenizer_files(reader.manifest.tokenizer_files, temp_tok_dir)
+                try:
+                    tokenizer = AutoTokenizer.from_pretrained(str(temp_tok_dir))
+                except Exception:
+                    tokenizer = None
 
-        return cls(
-            model=model,
-            store=store,
-            reader=reader,
-            tokenizer=tokenizer,
-            device=dev,
-            dtype=eff_dtype,
-            equation_linears=tuple(eq_linears),
-            temp_tok_dir=temp_tok_dir,
-        )
+            return cls(
+                model=model,
+                store=store,
+                reader=reader,
+                tokenizer=tokenizer,
+                device=dev,
+                dtype=eff_dtype,
+                equation_linears=tuple(eq_linears),
+                temp_tok_dir=temp_tok_dir,
+            )
+        except BaseException:
+            reader.close()
+            raise
 
     def close(self) -> None:
         self.reader.close()

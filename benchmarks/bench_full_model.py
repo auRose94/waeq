@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import statistics
 import sys
 import time
@@ -56,6 +57,7 @@ from waeq.bitplan import (
 from waeq.encoder import encode_safetensors_model
 from waeq.eval import evaluate_nll
 from waeq.runtime import EquationCausalLM
+from waeq.safetensors_io import is_embedding_or_head
 from waeq.sources import open_model_source
 from waeq.types import CodecConfig
 
@@ -84,6 +86,11 @@ CONFIGS: dict[str, CodecConfig] = {
     "v2_hybrid_pchip_6b": CodecConfig(
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
         bits=6, num_knots=8, page_size=512,
+    ),
+    # a near-lossless control for a checkpoint the runtime has not been checked on
+    "v2_hybrid_pchip_8b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=8, num_knots=8, page_size=512,
     ),
     "v2_hybrid_dct16_6b": CodecConfig(
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="dct_block",
@@ -157,6 +164,26 @@ PLANNED_CONFIGS: dict[str, dict] = {
                            budget=4.25),
     "mixs_pchip_525": dict(base="v2_hybrid_pchip_5b", planner="sensitivity", widths=(3, 4, 5, 6), budget=5.25),
     "mixe_pchip_450": dict(base="v2_hybrid_pchip_4b", planner="edge", first=2, last=2, fine=6),
+    # the first/last-layer allocation at the 3-bit budget: "NxF" is N layers at each end at
+    # F bits, the rest at 3 (its bits/param depends on depth: 3.48 for 32 layers, 3.38 for 64)
+    "mixe_pchip_3_2x5": dict(base="v2_hybrid_pchip_3b", planner="edge", first=2, last=2, fine=5),
+    "mixe_pchip_3_2x6": dict(base="v2_hybrid_pchip_3b", planner="edge", first=2, last=2, fine=6),
+    "mixe_pchip_3_4x5": dict(base="v2_hybrid_pchip_3b", planner="edge", first=4, last=4, fine=5),
+    "mixe_pchip_3_8x4": dict(base="v2_hybrid_pchip_3b", planner="edge", first=8, last=8, fine=4),
+    # "mixk" keeps the token embedding and lm_head at `fine` bits: how much of a low-bit
+    # archive's loss is the embedding and the output head rather than the matrices
+    "mixk_pchip_3e6": dict(base="v2_hybrid_pchip_3b", planner="embed", fine=6),
+    "mixk_pchip_3e8": dict(base="v2_hybrid_pchip_3b", planner="embed", fine=8),
+    "mixk_pchip_4e6": dict(base="v2_hybrid_pchip_4b", planner="embed", fine=6),
+    "mixk_pchip_4e8": dict(base="v2_hybrid_pchip_4b", planner="embed", fine=8),
+    # the same with only the input embedding ("i") or only the lm_head ("o"); needs untied weights
+    "mixk_pchip_3e6i": dict(base="v2_hybrid_pchip_3b", planner="embed", fine=6, part="input"),
+    "mixk_pchip_3e6o": dict(base="v2_hybrid_pchip_3b", planner="embed", fine=6, part="output"),
+    # "mixn" keeps every matrix of at most max_params weights at `fine` bits (the 3-bit 9B: the
+    # 72 gate projections and convolutions of its linear-attention layers, 0.07% of the model;
+    # "w" adds the k and v projections of its 9 attention layers, 0.8% more)
+    "mixn_pchip_3e8": dict(base="v2_hybrid_pchip_3b", planner="small", fine=8, max_params=1_000_000),
+    "mixn_pchip_3e8w": dict(base="v2_hybrid_pchip_3b", planner="small", fine=8, max_params=8_400_000),
 }
 
 EVAL_TEXTS = [
@@ -333,6 +360,30 @@ PAIRS = (
     ("v2_hybrid_pchip_5b", "mixs_pchip_425_gptq"),
     ("gptq_hybrid_pchip_5b", "mixs_pchip_425_gptq"),
     ("gptq_hybrid_pchip_5b", "mixs_pchip_525"),
+    # what a bit buys on a 9B model, and the first/last-layer allocation at 3 bits
+    ("v2_hybrid_pchip_3b", "mixe_pchip_3_2x5"),
+    ("mixe_pchip_3_2x5", "v2_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_3b", "mixe_pchip_3_2x6"),
+    ("v2_hybrid_pchip_3b", "mixe_pchip_3_4x5"),
+    ("v2_hybrid_pchip_3b", "mixe_pchip_3_8x4"),
+    ("mixe_pchip_3_2x5", "mixe_pchip_3_2x6"),
+    ("mixe_pchip_3_2x5", "mixe_pchip_3_4x5"),
+    ("mixe_pchip_3_2x5", "mixe_pchip_3_8x4"),
+    ("v2_hybrid_pchip_3b", "v2_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_4b", "v2_hybrid_pchip_8b"),
+    # the embedding and lm_head kept fine
+    ("v2_hybrid_pchip_3b", "mixk_pchip_3e6"),
+    ("v2_hybrid_pchip_3b", "mixk_pchip_3e8"),
+    ("v2_hybrid_pchip_4b", "mixk_pchip_4e6"),
+    ("v2_hybrid_pchip_4b", "mixk_pchip_4e8"),
+    ("v2_hybrid_pchip_5b", "mixk_pchip_4e8"),
+    ("v2_hybrid_pchip_6b", "mixk_pchip_4e8"),
+    ("v2_hybrid_pchip_3b", "mixk_pchip_3e6i"),
+    ("v2_hybrid_pchip_3b", "mixk_pchip_3e6o"),
+    ("mixk_pchip_3e6i", "mixk_pchip_3e6o"),
+    ("v2_hybrid_pchip_3b", "mixn_pchip_3e8"),
+    ("v2_hybrid_pchip_3b", "mixn_pchip_3e8w"),
+    ("mixn_pchip_3e8", "mixn_pchip_3e8w"),
 )
 
 
@@ -483,6 +534,26 @@ def planned_config(name: str, src_dir: Path, out_dir: Path, hessian_cache: Path,
     if spec["planner"] == "edge":
         plan = edge_layer_plan(matrix_names(src_dir), base_bits=cfg.bits, fine_bits=spec["fine"],
                                first=spec["first"], last=spec["last"])
+        return cfg, plan, describe_plan(plan)
+    if spec["planner"] == "embed":
+        # everything at the base width except the token embedding and/or the lm_head (a tied
+        # lm_head is the embedding's tensor under another name, so it follows either part)
+        part = spec.get("part", "both")
+
+        def raised(name: str) -> bool:
+            if not is_embedding_or_head(name):
+                return False
+            is_head = any(t in name.lower() for t in ("lm_head", "embed_out", "output.weight"))
+            return part == "both" or (part == "output") == is_head
+
+        plan = {n: spec["fine"] for n in matrix_names(src_dir) if raised(n)}
+        return cfg, plan, describe_plan(plan)
+    if spec["planner"] == "small":
+        # every matrix of at most max_params weights at the fine width: on a hybrid model these
+        # are the gate projections and the depthwise convolutions of its linear-attention layers
+        shapes = open_model_source(src_dir).tensor_shapes
+        plan = {n: spec["fine"] for n, shape in shapes.items()
+                if len(shape) >= 2 and math.prod(shape) <= spec["max_params"]}
         return cfg, plan, describe_plan(plan)
     # Plan without compensation, on the same calibration blocks as the compensated archives.
     plan_cfg = replace(cfg, compensate="none", calibration_samples=CALIB_SAMPLES)

@@ -135,6 +135,18 @@ def test_bit_packing_roundtrip(bits: int, length: int) -> None:
     np.testing.assert_array_equal(unpacked, arr)
 
 
+@pytest.mark.parametrize("bits", [3, 5, 6, 7])
+def test_unpack_bits_matches_a_bit_by_bit_reference(bits: int) -> None:
+    # random byte streams, not only what pack_bits writes, so the partial group at the end
+    # and lengths that straddle groups are exercised
+    rng = np.random.default_rng(bits)
+    for length in (0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 61, 63, 65, 1000, 4099):
+        data = rng.integers(0, 256, (length * bits + 7) // 8 + int(rng.integers(0, bits)), dtype=np.uint8).tobytes()
+        stream = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="little")[: length * bits]
+        expected = (stream.reshape(length, bits) * (1 << np.arange(bits))).sum(1).astype(np.uint8)
+        np.testing.assert_array_equal(unpack_bits(data, length, bits), expected)
+
+
 def test_compute_error_metrics_zero_error() -> None:
     t = torch.tensor([1.0, -2.0, 3.0])
     rmse, rel_l2, max_abs, cos, snr = compute_error_metrics(t, t.clone())

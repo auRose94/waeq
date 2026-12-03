@@ -261,6 +261,11 @@ class WaeqReader:
     def get_entry(self, name: str) -> BlobIndexEntry:
         return self._entry_by_name[name]
 
+    @property
+    def tensor_names(self) -> list[str]:
+        """Every stored tensor: the standalone entries and the members of each trajectory."""
+        return [n for e in self.manifest.entries for n in (e.member_names if e.kind == "trajectory" else (e.name,))]
+
     def lookup_member(self, tensor_name: str) -> tuple[BlobIndexEntry, int | None]:
         """Resolve a model tensor name to either its direct tensor entry or (trajectory_entry, layer_idx)."""
         if tensor_name in self._entry_by_name:

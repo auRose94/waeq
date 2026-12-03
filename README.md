@@ -132,6 +132,9 @@ bf16 on CPU, with the archive payload streamed from disk and the memoized weight
 
 | Config | Archive (GiB) | vs BF16 | bits/param | PPL | PPL ratio | dNLL vs source | Logit cosine | Top-1 agreement |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v2_hybrid_pchip_3b` | 12.4 | 4.92x | 3.25 | 3.6249 | 1.214x | +0.194 +/- 0.027 | 0.9044 | 72.5% |
+| `mixe_pchip_3_2x5` (first and last 2 layers at 5 bits) | 12.9 | 4.75x | 3.37 | 3.5162 | 1.178x | +0.164 +/- 0.023 | 0.9198 | 72.4% |
+| `mixe_pchip_3_4x5` (first and last 4 layers at 5 bits) | 13.3 | 4.59x | 3.49 | 3.4711 | 1.163x | +0.151 +/- 0.022 | 0.9232 | 73.1% |
 | `v1_hybrid_cheb_4b` | 16.2 | 3.76x | 4.25 | 3.3322 | 1.116x | +0.110 +/- 0.018 | 0.9741 | 82.5% |
 | `v2_hybrid_pchip_4b` | 16.2 | 3.76x | 4.25 | 3.1899 | 1.069x | +0.066 +/- 0.015 | 0.9741 | 83.5% |
 | `v2_hybrid_dct16_4b` | 16.2 | 3.76x | 4.25 | 3.1421 | 1.052x | +0.051 +/- 0.013 | 0.9773 | 85.9% |
@@ -140,8 +143,44 @@ bf16 on CPU, with the archive payload streamed from disk and the memoized weight
 Paired: block-DCT 4-bit vs Chebyshev 4-bit −0.059 +/- 0.018 (3.3 sigma); PCHIP 4-bit vs Chebyshev 4-bit −0.044 +/- 0.012 (3.6 sigma); block-DCT 4-bit vs PCHIP 4-bit −0.015 +/- 0.015 (no difference measured); 6-bit PCHIP vs block-DCT 4-bit −0.046 +/- 0.013.
 
 - **At 32B the 6-bit PCHIP hybrid is indistinguishable from the source on this set** (+0.005 +/- 0.004, perplexity 0.5% higher, logit cosine 0.998) at 23.9 GiB instead of 61 GiB.
+- **Three bits costs +0.194 +/- 0.027 (perplexity x1.21) and the output stays fluent**, where the same encoder costs +0.703 (x2.02) on the 1.5B and +0.647 (x1.91) on the hybrid Qwen3.5-9B. From 1.5B to 32B the 3-bit excess falls 3.6x and the 4-bit excess 3.1x, so in this dense family 3 bits becomes usable with size about as fast as 4 bits does; x1.21 is also what the AWQ paper reports for round-to-nearest INT3-g128 on LLaMA-7B. The edge plans buy little here: the first and last 2 layers at 5 bits recover −0.030 +/- 0.012 and the first and last 4 layers −0.043 +/- 0.014, so the cheap part of the excess is small.
 - **4-bit costs about half of what it costs on the 1.5B, and here the second-version codecs matter**: PCHIP and block-DCT both beat the first-version Chebyshev curve by 3.3-3.6 sigma (perplexity x1.05-1.07 against x1.12) and are indistinguishable from each other. On this model nothing separated the three at 4 bits. The tensor-level numbers do not explain it (the three are within 0.7 dB of SNR, and PCHIP has the same worst-case error as the Chebyshev curve), so whatever the 32B model senses at 4 bits is a property of how the curve shapes the 16 levels that the tensor metrics do not capture; it is measured, not understood.
 - Encoding took 12-24 minutes per archive on CPU (12 once the machine was otherwise idle); evaluating one archive (synthesis from disk, 1,006 scored tokens, 48 generated tokens) about 3 minutes.
+
+### Three bits on a 9B hybrid model: Qwen3.5-9B
+
+Qwen3.5-9B has 32 layers, 24 of them gated-delta-net linear attention and 8 full attention, and a 248k vocabulary. It was also the checkpoint the runtime had not been checked on, so the first row is a control. Same eight passages as the 1.5B (1,040 tokens under this tokenizer), fp32 on CPU (`results/v2_full_model_qwen35-9b.json`). Source: NLL 1.0683, perplexity 2.910.
+
+| Config | Archive (MiB) | vs FP16 | bits/param | PPL | PPL ratio | dNLL vs source | Logit cosine | Top-1 agreement | Greedy continuation |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `v2_hybrid_pchip_8b` (control) | 9071 | 1.94x | 8.25 | 2.913 | 1.001x | +0.001 +/- 0.001 | 0.9998 | 99.2% | fluent |
+| `v2_hybrid_pchip_4b` | 4686 | 3.76x | 4.25 | 3.154 | 1.084x | +0.080 +/- 0.020 | 0.9564 | 82.8% | fluent |
+| `v2_hybrid_pchip_3b` | 3589 | 4.92x | 3.25 | 5.561 | 1.911x | +0.647 +/- 0.042 | 0.8475 | 66.4% | newlines only |
+| `mixe_pchip_3_2x5` (first and last 2 layers at 5 bits) | 3846 | 4.59x | 3.48 | 4.685 | 1.610x | +0.476 +/- 0.038 | 0.8723 | 69.9% | fluent |
+| `mixk_pchip_3e6` (embedding and lm_head at 6 bits) | 4317 | 4.09x | 3.91 | 5.109 | 1.755x | +0.563 +/- 0.041 | 0.8675 | 68.4% | newlines only |
+
+- **The control is clean.** 8.25 bits/param measures +0.001 +/- 0.001 with cosine 0.9998, so loader, synthesis and this hybrid architecture agree to the noise floor. Getting there took a loader fix: the first 3-bit run of this model scored a perplexity of 248,319 (the uniform distribution over its vocabulary) because the checkpoint names its tensors `model.language_model....`, the module tree says `model.layers....`, and the loader used to skip every unmatched linear and zero-fill the rest (see Limitations).
+- **4 bits costs about what it costs at 32B**: +0.080 +/- 0.020 (perplexity x1.084) against +0.206 on the 1.5B and +0.066 at 32B.
+- **3 bits on this model is as bad as on the 1.5B, and nothing like the 32B**: +0.647 +/- 0.042, perplexity x1.91 against x2.02 at 1.5B, where the 32B costs +0.194 (x1.21, next section), and greedy decoding collapses into newlines. Its 4-bit cost (+0.080) is as small as the 32B's (+0.066), so what breaks at 3 bits is specific to this hybrid architecture rather than to its size: the ratio of the 3-bit to the 4-bit excess is 8.1 here against 3.4 at 1.5B and 2.9 at 32B.
+- **The embedding and the output head are not where the damage is.** With both at 6 bits (3.91 bits/param, since the untied 248k-vocabulary tables are a large share of this model) the 3-bit archive still measures +0.563 +/- 0.041 and greedy decoding still collapses into newlines: 0.66 bits/param there does less than 0.23 on the first and last two layers.
+- **That is where plain 3-bit rounding sits in the literature too.** In the AWQ paper (Lin et al. 2023, Tables 1 and 4), INT3-g128 round-to-nearest multiplies WikiText-2 perplexity by 8.1 on OPT-1.3B, 2.2 on OPT-6.7B, 4.5 on OPT-13B and 1.23 on LLaMA-7B; GPTQ at 3 bits is worse than rounding on LLaMA-7B (8.81), as it is here; and keeping 1% of salient weights in FP16 brings OPT-6.7B from 23.5 to 11.4 against 10.9 for FP16. The page codec is not the weak point: at 3 bits it reconstructs real matrices of the 1.5B at 13.8-14.4 dB against 10.5-11.1 dB for per-128 uniform rounding (Gaussian bound 14.62 dB). A 3-bit class needs exceptions inside the matrices, salient channels kept finer, which this encoder does not have.
+- **A quarter of a bit on the first and last two layers buys more at 3 bits than at 4.** At 3.48 bits/param the plan is -0.171 +/- 0.022 against uniform 3-bit (perplexity x1.61 against x1.91): 26% of the excess for 7% more bytes, and greedy decoding is coherent again. The same allocation at 4-bit size bought -0.070.
+
+### The embedding and the output head at low widths
+
+The encoder gives the token embedding and the lm_head the same page width as every matrix, and in these models they are not small: the tied embedding of the 1.5B is 15% of its parameters. A bit plan can set their width on their own (`waeq plan-bits` takes any `{tensor: bits}`; the benchmark's `mixk_*` plans raise only these two). Same evaluation as above (`results/v2_mixed_precision_qwen25-1.5b.json`).
+
+| Model | Matrices | Embedding and lm_head | bits/param | dNLL vs source | vs uniform (paired) | PPL ratio | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-1.5B | 3 | 3 | 3.25 | +0.703 +/- 0.049 | | 2.02x | 59% |
+| | 3 | 6 | 3.70 | +0.516 +/- 0.046 | **-0.187 +/- 0.020** | 1.68x | 72% |
+| | 3 | 8 | 4.01 | +0.519 +/- 0.046 | -0.185 +/- 0.020 | 1.68x | 71% |
+| | 4 | 4 | 4.25 | +0.206 +/- 0.028 | | 1.23x | 81% |
+| | 4 | 6 | 4.55 | +0.167 +/- 0.026 | **-0.039 +/- 0.010** | 1.18x | 85% |
+| | 4 | 8 | 4.86 | +0.168 +/- 0.026 | -0.038 +/- 0.009 | 1.18x | 85% |
+
+- **Six bits is enough for them and three is not, and it is a threshold rather than a slope.** Raising the embedding and the head from 3 to 6 bits, matrices untouched, removes 27% of the 3-bit excess for +0.45 bits/param; 8 bits instead of 6 changes nothing (-0.002). At 4 bits the same move removes 19%.
+- **It is not a route to a smaller 5- or 6-bit archive.** 4-bit matrices with an 8-bit embedding (4.86 bits/param) are +0.107 +/- 0.023 behind uniform 5-bit, and buy less per byte at 4-bit size than the first/last-layer plan (-0.039 at +0.31 bits/param against -0.070 at +0.24).
 
 ### Per tensor: five real weight matrices from four models
 
@@ -256,6 +295,8 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 - **Compensation beyond plain GPTQ.** Activation order, importance-weighted codebooks, and GPTQ at 3 bits change nothing measurable in perplexity (see Error compensation).
 - **Planning mixed precision from per-layer output error.** The GPTQ objective measured per matrix reproduces the uniform rate-distortion curve within 10% and mis-ranks matrices by 4-30x: its plans are no better than uniform at 4.25 bits/param and worse at 3.25 and 5.25. Weighting it by the loss gradient does not fix the ranking, although the one plan built that way did beat uniform at 4.25. Plans built on marginals measured with the rest of the model quantized fit every plan they did not build, and their own plans measure no better than uniform (see Mixed precision).
 - **Rearranging bits at a fixed size.** Of four measured plans at 4.25 bits/param one beats uniform (2.4 standard errors) and three measure no different; at 5.25 none does. The gain at 4-bit size is in adding a quarter of a bit to the first and last layers, not in moving bits between matrices.
+- **A finer embedding than 6 bits.** With the matrices at 3 or 4 bits, keeping the token embedding and lm_head at 8 bits instead of 6 measures the same as 6 (-0.002 at both widths, inside the standard error): their loss is a threshold, not a slope.
+- **Scaling the hybrid 9B out of 3 bits.** Its 4-bit cost (+0.080) is as small as the 32B's, its 3-bit cost (+0.647, greedy output collapses) is the 1.5B's; the dense 32B sits at +0.194 at the same width. Giving its first and last two layers 5 bits removes a quarter of that excess and brings coherent output back, but +0.476 is still a broken model. The 3-bit damage is specific to this hybrid architecture rather than to its size, It is not its embedding and output head (both at 6 bits: +0.563, output still collapses); the 24 linear-attention layers are the candidate left.
 - **GGUF as a smaller target.** Re-encoding a `.waeq` archive as IQ4_NL for llama.cpp is a second lossy step on top of the first (PPL x1.105 against x1.032 for the Q8_0 export of the same 6-bit archive), so it buys ROCm-native kernels, not quality per byte. Importing an IQ4_NL GGUF as a `.waeq` source re-quantizes dequantized weights and inherits the GGUF's error.
 
 ## Limitations
@@ -264,9 +305,10 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 - **Mixed precision has one validated allocation.** First and last layers at +2 bits, measured on one 1.5B model; any plan is per checkpoint, and the probes that explain the others run on WikiText, where a 4-bit archive costs half the nats it costs on the evaluation passages. There is no proxy that predicts which matrices to demote.
 - **Small evaluation set.** 8 passages, 1,006 tokens, paired statistics. Paired comparisons resolve roughly 0.015 nats between configs of the same size; this is not a substitute for lm-eval-harness suites.
 - **No entropy coding.** b-bit coordinates are stored raw. A lossless range coder over them would recover only 4-6% (a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits and 5.71 at 6), and none of that is credited here.
-- **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size); with it off, every forward re-synthesizes. There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
+- **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size) and the Python layer costs 2% (4.42 against 4.52 tokens/s for the 1.5B model in fp32 on CPU); with it off, every forward re-synthesizes the whole model, which is 5.2 s against 0.23 s of matmul per token for the 1.5B (24 ms per matrix, 3 ns per weight). There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
 - **CPU-only validation.** The GPU synthesis path exists and has a parity test, but this round of measurements is CPU because of the host ROCm problem.
-- **Dense causal LMs only at run time.** MoE and multimodal checkpoints (GLM-5.3-Flash, Qwen3.5) encode, because grouping is by (role, shape), but `EquationCausalLM` only replaces a standard CausalLM.
+- **Dense causal LMs at run time.** `EquationCausalLM` builds the architecture from the archive's config with transformers and replaces every `nn.Linear` and `nn.Embedding`, so any dense text causal LM transformers can build from a config runs, hybrid attention included (Qwen3.5 below). MoE and multimodal checkpoints (GLM-5.3-Flash) encode, because grouping is by (role, shape), but do not run.
+- **The loader checks names and refuses gaps.** Archives keep checkpoint names, and checkpoints are not always named like the module tree that loads them (a Qwen3.5 text checkpoint says `model.language_model.layers...`, the model says `model.layers...`); `from_waeq` applies the renaming transformers registers for the architecture, and raises `ValueError` when a linear or embedding weight, a norm or a bias has no stored tensor, instead of zero-filling it (`tests/test_runtime_names.py`).
 - **Encoder memory.** The encoder holds the finished payload in RAM until the archive is finalized and loads a whole layer group at once, so a 32B model needs tens of GB (59-70 GB observed during these encodes, before `--workers` existed; `--workers` cut the 1.5B peak 3.5x but has not been measured on the 32B) and the 321B MoE would not fit either way.
 - **BF16 sources become FP16.** Lossless paths round BF16 weights to FP16 (exact in the normal range; values below 6e-5 lose mantissa bits, above 65504 clip).
 

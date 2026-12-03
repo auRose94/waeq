@@ -687,3 +687,236 @@ path used by the early runs is on a USB drive that re-enumerated mid-session
 (`/dev/sdb` became `/dev/sde`, nothing lost), which is noted here only so
 that a reader of the bench logs does not take the I/O errors for a result.
 
+
+## Session 27 — 2026-12-03 — three bits at 9B and 32B, the loader that zero-filled a model, and where the runtime's time goes
+
+**A. What was registered before what.** The direction was Rose's ("We
+should do the 3-bit work you stated"): the two open offers of Session 26
+G, a WAEQ 3-bit encode and evaluation of Qwen3.5-9B and a llama.cpp
+experts-at-IQ3/IQ4 test on GLM-4.5-Air, plus her question whether a Rust
+runtime, an analytical compiler and a real test suite would be worth it.
+The expectation carried in from Session 26 G was that model size is one
+of the two things that will decide the 3-bit class. It was not written as
+a number before the 9B ran. The three experiments added after the 9B
+result (the first/last-layer plan at the 3-bit budget, Qwen2.5-32B at 3
+bits, and the embedding exception) and the GLM-4.5-Air run had produced
+no number when this paragraph was written, so their predictions are
+registered here, at 00:38, before any of them exists:
+
+| Pending experiment | Prediction |
+|---|---|
+| Qwen2.5-32B, uniform 3-bit | excess NLL between +0.45 and +0.70, perplexity ratio x1.6-2.0: size does not bring it near the x1.2-1.3 of published 3-bit results |
+| Qwen3.5-9B, first/last 2 layers at 5 bits, rest 3 (3.50 b/p) | a real but small gain against uniform 3-bit, -0.05 to -0.15 nats, that does not restore generation |
+| Qwen2.5-1.5B, matrices at 3 / 4 bits, embedding and lm_head at 8 bits | the embedding and output head carry between 15% and 35% of the excess NLL at each width; the matrices carry the rest |
+| GLM-4.5-Air, experts at IQ3_S against IQ4_XS | +0.05 to +0.15 nats on WikiText, fluent output |
+| GLM-4.5-Air, experts at IQ2_XS against IQ4_XS | +0.3 to +0.8 nats, visibly degraded output |
+
+**B. The loader zero-filled a model, and nothing objected.** The first
+3-bit run of Qwen3.5-9B scored perplexity 248,319.5 and a logit cosine of
+0.0000. That number is ln(248,320) = 12.42 nats per token, the uniform
+distribution over a 248,320-word vocabulary: the model had no weights.
+The encoder had done its job; the archive held all 442 tensors. The
+loader had not. Qwen3.5 text checkpoints name their tensors
+`model.language_model.layers.N...`; the module tree of transformers 5.15
+says `model.layers.N...`, and transformers bridges the two with a
+renaming it registers per architecture (`PrefixChange(prefix_to_remove=
+"language_model")`). `from_waeq` looked names up raw, hit
+`if not store.has_tensor(name): continue` for all 249 linears and the
+embedding, and `_materialize_remaining_meta_tensors` then replaced the
+177 remaining meta parameters with zeros. Every step was quiet; the
+benchmark printed "BENCH EXIT 0"; and an 8-bit control launched on the
+same code produced the identical table row, which is what made it
+certain that the number was the runtime and not the codec.
+
+The fix is two changes in `runtime.py`. `stored_name_map` runs every
+stored name through transformers' own conversion mapping
+(`get_model_conversion_mapping`, or the `{pattern: replacement}` class
+attribute of 4.x) and gives the store a model-name -> stored-name table,
+applied before tied-weight aliases. And the gaps are refused: a Linear
+or Embedding weight, a norm or a bias without a stored tensor raises
+`ValueError` naming the first missing tensors and the first stored
+names, instead of being zero-filled. `tests/test_runtime_names.py` encodes
+a tiny Qwen3.5 text model saved under `model.language_model.` and
+requires logit cosine above 0.999 (0.99994 measured; with the mapping
+disabled the same test fails on the new error), and checks that an
+archive missing a `down_proj`, or missing one layer-norm weight, is
+refused. With the renaming in place all 274 matrices and 427 parameters
+of the 9B are covered; the 15 stored tensors the model does not use are
+the multi-token-prediction head. A coverage audit of the 30 local archives
+(1.5B and 9B, no synthesis) finds no stored-gap in any of them, so no
+published archive was ever affected: the bug needed a checkpoint whose
+names differ from the module tree.
+
+The lesson is the one the session's own docstring already states for
+planners: a silent default is a wrong answer waiting for a benchmark.
+Zero-filling was defensible when the runtime saw one architecture whose
+names always matched; it became a trap the moment a second naming
+convention arrived, and it took a near-lossless control to see it.
+
+**C. Three bits on the hybrid 9B (Qwen3.5-9B; 1,040 tokens; source perplexity 2.910).**
+
+| config | bits/param | smaller than fp16 | PPL | vs source | dNLL | logit cos | top-1 agree |
+|---|---|---|---|---|---|---|---|
+| 8-bit control | 8.25 | 1.94x | 2.913 | 1.001x | +0.001 ± 0.001 | 0.9998 | 99.2% |
+| 4 bits | 4.25 | 3.76x | 3.154 | 1.084x | +0.080 ± 0.020 | 0.9564 | 82.8% |
+| 3 bits | 3.25 | 4.92x | 5.561 | 1.911x | +0.647 ± 0.042 | 0.8475 | 66.4% |
+| first and last 2 of 32 layers at 5 bits | 3.48 | 4.59x | 4.685 | 1.610x | +0.476 ± 0.038 | 0.8723 | 69.9% |
+
+The first 3-bit and 8-bit runs of this model were of the zero-filled model that B describes
+(perplexity 248,319, the natural log of the vocabulary). Every number here is from the rerun after
+the loader fix; the bad records stay beside the good ones in the bench directory as
+results_before_loader_fix.json and are not exported.
+
+Three bits cost this model 8.1 times what four bits cost (+0.647 against +0.080), where the 1.5B
+costs 3.4 times (+0.703 against +0.206) and the 32B 2.9 times (+0.194 against +0.066). Its greedy
+continuation at 3 bits is ten line feeds and nothing else. Against uniform nearest rounding the
+ratios are 2.02 (1.5B), 1.91 (9B) and 1.21 (32B): size rescues the dense family and does not
+rescue this hybrid.
+
+The registration said the first and last two layers at 5 bits (3.48 bits/param) would recover
+−0.05 to −0.15 and would not restore generation. It recovered −0.171 ± 0.022 against uniform
+3-bit, a quarter of the excess, and generation came back coherent (it lists two questions about
+cubic splines where the source lists one). Both halves of the prediction were wrong in the
+pessimistic direction. The plan is still +0.396 ± 0.035 behind 4 bits, which is 0.77 bits/param
+larger.
+
+The page codec is not where the 3-bit loss comes from: at 3 bits it rebuilds a page at 13.8 to
+14.4 dB against 10.5 to 11.1 dB for uniform per-128 rounding at the same width (the Gaussian bound
+is 14.62 dB), and the model collapses all the same. What the codec has no slot for is a salient-
+weight exception inside a matrix. The AWQ paper's table is the same story in another codebase: RTN
+at INT3-g128 costs OPT-1.3B a factor of 8.1 in perplexity and OPT-6.7B a factor of 2.2, and
+keeping 1% of the 6.7B's weights in FP16 brings that to 1.05.
+
+What makes the 9B the odd one out is not the 3-bit number by itself (OPT-13B at ×4.5 in that table
+is worse) but that its 4-bit cost is already as small as the 32B's. The candidates are its 24
+linear-attention layers and its untied 248k-vocabulary embedding and head; the runs that would
+tell them apart were still in the queue when this was written (H).
+
+One of those runs finished before the commit. With the embedding and the head both at 6 bits
+(mixk_pchip_3e6; 3.91 bits/param, because the untied 248k-vocabulary tables are a large share of
+this model) the 3-bit archive measures +0.563 ± 0.041, perplexity ×1.76, and its greedy
+continuation is still only line feeds. The paired comparison against uniform 3-bit was not
+exported yet at this point; unpaired the difference is −0.085. Spending 0.66 bits/param on the
+embedding and head does not do what 0.23 on four edge layers did, so the tables are not where this
+model's 3-bit damage sits, and the 24 linear-attention layers are the candidate left.
+
+**D. Three bits at 32B (Qwen2.5-32B; 1,006 tokens; source perplexity 2.985).**
+
+| config | bits/param | smaller than fp16 | archive | PPL | vs source | dNLL | logit cos | top-1 agree |
+|---|---|---|---|---|---|---|---|---|
+| 3 bits | 3.25 | 4.92x | 12.4 GiB | 3.625 | 1.214x | +0.194 ± 0.027 | 0.9044 | 72.5% |
+| first and last 2 of 64 layers at 5 bits | 3.37 | 4.75x | 12.9 GiB | 3.516 | 1.178x | +0.164 ± 0.023 | 0.9198 | 72.4% |
+| first and last 4 of 64 layers at 5 bits | 3.49 | 4.59x | 13.3 GiB | 3.471 | 1.163x | +0.151 ± 0.022 | 0.9232 | 73.1% |
+| 4 bits (Session 26) | 4.25 | 3.76x | 16.2 GiB | 3.190 | 1.069x | +0.066 ± 0.015 | 0.9741 | 83.5% |
+
+The registration said +0.45 to +0.70, a perplexity ratio of 1.6 to 2.0, by extrapolating from the
+1.5B's ×2.02. Measured: +0.194 ± 0.027, ×1.21, with a greedy continuation that reads like the
+source's. Wrong by more than two standard errors at its nearest edge. The 32B is usable at 3.25
+bits/param, 4.92x smaller than fp16.
+
+The first and last two of its 64 layers at 5 bits (3.37 bits/param) recover −0.030 ± 0.012, 15% of
+the excess for 0.12 bits/param. A quarter of a bit on the edge layers buys more at 3 bits than the
+same quarter bit bought at 4 on the 1.5B; at 32B it moves a model that already works, where at 9B
+it is what brings generation back.
+
+The first and last four layers (eight of 64, 3.49 bits/param) recover −0.043 ± 0.014 in total, so
+the second quarter bit, spent on six more layers, bought −0.013 ± 0.005: less than half of the
+first. The cheap part of the 3-bit excess sits in the edge layers and is small; the remaining
+0.151 nats will not come out two layers at a time.
+
+**E. The embedding and the output head are a separate problem (1.5B).** The
+encoder page-codes the token embedding and the lm_head at the width of
+everything else, and `keep_embeddings_fp16` aside there was no
+measurement of what that costs. In the 1.5B the tied embedding is 233M
+of 1.54B parameters, 15% of the model. A plan that raises only it
+(`planner="embed"` in the benchmark; the tied lm_head is the same
+tensor), matrices left alone, same 1,006 tokens:
+
+| Matrices | Embedding and head | b/p | dNLL vs source | vs uniform (paired) | PPL ratio | Top-1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 | 3 | 3.25 | +0.703 ± 0.049 | | ×2.02 | 59% |
+| 3 | 6 | 3.70 | +0.516 ± 0.046 | **-0.187 ± 0.020** | ×1.68 | 72% |
+| 3 | 8 | 4.01 | +0.519 ± 0.046 | -0.185 ± 0.020 | ×1.68 | 71% |
+| 4 | 4 | 4.25 | +0.206 ± 0.028 | | ×1.23 | 81% |
+| 4 | 6 | 4.55 | +0.167 ± 0.026 | **-0.039 ± 0.010** | ×1.18 | 85% |
+| 4 | 8 | 4.86 | +0.168 ± 0.026 | -0.038 ± 0.009 | ×1.18 | 85% |
+
+Registered prediction: the embedding and head carry 15-35% of the
+excess at each width. Measured: 27% at 3 bits (0.187 of 0.703) and 19%
+at 4 (0.039 of 0.206), so it holds. What was not predicted is the
+shape: the gain is complete at 6 bits. Going from 3 to 6 bits on 15% of
+the parameters removes a quarter of the 3-bit loss, and going on to 8
+removes nothing more (-0.002 at both widths, inside the standard error).
+That is a threshold, not a slope: at 3 bits the embedding and the head
+are broken in a way that costs a fixed 0.19 nats, and above 6 bits they
+contribute nothing measurable. The 1.5B's greedy output is fluent at
+every width in the table, so on this model the effect is in the
+distribution, not in coherence. It does not make a smaller archive:
+4-bit matrices with an 8-bit embedding (4.86 b/p) are +0.107 ± 0.023
+behind uniform 5-bit (5.25 b/p), and at 4-bit size the first/last-layer
+plan buys twice as much per byte. The 1.5B ties the embedding to the
+lm_head, so which of the two carries the loss cannot be seen here; the
+9B (untied) would split them; that run was still in the queue when this was written (section H).
+
+**F. llama.cpp's 3-bit class on GLM-4.5-Air: in flight.** The question is what low-bit experts
+cost in a runtime built for them. The pipeline measures the F16 copy on the eval tokens, IQ4_XS
+throughout (4.25 bits/weight nominal), the experts at IQ3_S, and the experts at IQ2_XS; in both
+low-bit variants the expert down projections stay IQ4_NL because their rows of 1408 are not a
+multiple of 256, which every IQ type below IQ4_NL needs. One importance matrix from 16 batches of
+2,048 tokens of the calibration text; perplexity over 4 chunks of 2,048 tokens; 28 threads, CPU
+only, started once the waeq benches release the cores. The pipeline script, its logs and the
+analysis script that writes results/v2_glm45-air_experts_llamacpp.json live in a scratch directory
+that does not survive a reboot. The results follow in an addendum.
+
+**G. Where the runtime's time goes (the Rust question).** Measured on
+Qwen2.5-1.5B-Instruct in fp32 on this CPU. With the weights memoized,
+the plain transformers model generates 4.52 tokens/s and the waeq model
+4.42: the Python layer around the matmul costs 2%, so a port of the
+runtime has nothing to give back on that path. Without the memo every
+token re-synthesizes the model, 197 matrices and 1.54 billion weights:
+5.2 s per token against 0.23 s of matmul, a factor of 23. That is the
+path a native synthesizer would attack. Per matrix it is 24 ms on
+average, 3.1 ns per weight, with the 13.8M-weight MLP matrices at 31-48
+ms and the tied 233M-weight embedding at 440 ms.
+
+The bit unpacker was the largest piece of it: 49 ms of an 80 ms decode of
+one 13.8M-weight matrix when timed alone. The general path of
+`unpack_bits` (widths 3, 5, 6 and 7) now reads each field with eight
+column-wise shifts instead of one shift per weight, and is 12.4 ms for
+the same stream; the output is bit-identical, checked against a
+bit-by-bit reference on random byte streams at seventeen lengths
+(`test_unpack_bits_matches_a_bit_by_bit_reference`) and by the
+byte-identity tests the thread pool already had. The matrix is now 36
+ms, of which the unpacker is 12-17 ms, the integer conversions 1-4 ms
+and the rest is the curve evaluation and the gather. At about 60 MB of
+traffic per matrix (10 MB packed in, 55 MB of fp32 out) a native
+implementation should reach 4-6 ms, so the honest expectation for a
+native synthesizer is 6-8x on the uncached path, not a multiple of the
+cached one.
+
+What none of this changes is the arithmetic of the cached path: a
+materialized fp32 1.5B model moves 6 GB of weights per token. The only
+way to go faster than a materialized model is to never materialize it,
+which means a kernel that decodes pages inside the matrix product. At
+6.25 bits/param that kernel would read 2.56x fewer weight bytes per
+token than fp16; whether the machine is bandwidth-bound enough to return
+that is a property of the device, not of the language the kernel is
+written in.
+
+**H. State of the tree when this was committed.** Measured and exported: the 9B control, 4-bit,
+3-bit, 2x5 and embedding-and-head-at-6-bits records (results/v2_full_model_qwen35-9b.json); the
+32B 3-bit, 2x5 and 4x5 records (v2_full_model_qwen25-32b.json); the 1.5B 8-bit control and the
+four embedding plans (v2_full_model_qwen25-1.5b.json, v2_mixed_precision_qwen25-1.5b.json).
+
+In the queue on the machine, each waiting on the one before it: the 9B with the embedding alone
+and the head alone (mixk_pchip_3e6i, 3e6o), 4 bits with both at 6 (mixk_pchip_4e6), the edge grid
+(mixe_pchip_3_2x6, 3_4x5, 3_8x4), and its small tensors at 8 bits (mixn_pchip_3e8: 24 conv1d
+kernels and 48 in_proj halves; mixn_pchip_3e8w: those plus 9 k_proj and 9 v_proj); then the GLM
+pipeline of F. Their records go into an addendum to this session. A watcher deletes the 9B follow-
+up archives and its 8-bit control archive once their bench finishes, so that the 58 GB IQ4_XS file
+fits beside the 221 GB F16 copy on the scratch disk; the F16 copy is to go when the pipeline is
+done with it.
+
+The static explainer is published as the Space auRose94/waeq
+(https://huggingface.co/spaces/auRose94/waeq). A Gradio Space that generates from the archive is
+written and waits on a PRO subscription, which Hugging Face requires for Gradio and Docker Spaces.
