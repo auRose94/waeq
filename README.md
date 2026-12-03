@@ -33,7 +33,7 @@ The spatial codecs from the first draft (`chebyshev`, `spline`, low-pass `dct`) 
 
 ## Results
 
-Everything below ran on CPU (the dev machine's ROCm stack segfaults on host-to-device copies). Quality is teacher-forced perplexity on 8 fixed passages (1,006 tokens), reported as the paired per-token NLL difference against the source model with its standard error, plus mean logit cosine and top-1 agreement. The passages are few; treat differences under two standard errors as "no difference measured".
+Everything below ran on CPU (the dev machine's ROCm stack segfaults on host-to-device copies). Quality is teacher-forced perplexity on 8 fixed passages (1,006 tokens; 1,040 under Qwen3.5's tokenizer and 978 under Flint's), reported as the paired per-token NLL difference against the source model with its standard error, plus mean logit cosine and top-1 agreement. The passages are few; treat differences under two standard errors as "no difference measured".
 
 ### Full model: Qwen2.5-1.5B-Instruct
 
@@ -125,6 +125,17 @@ The page codec takes a width per matrix. `waeq plan-bits` writes a plan (`{tenso
 
 The honest reading (`results/v2_threading_qwen25-1.5b.json` has every run): the page fit already used every core through torch's own intra-op threads, so the pool buys **1.1-1.2x at a full core count and parity at 12-16 workers**, not a multiple. What it does buy is memory: chunking holds one chunk's worth of pages instead of the whole tensor's intermediate arrays, **3.5x less peak RSS**, and the prefetch keeps a group encoding while the next one loads. A compensated archive always takes the whole-tensor path (its column loop wants all of torch's threads), so for `--compensate` the workers only preload.
 
+**Loading a stacked-expert model: `workers=N` decodes the experts of each layer in N forked processes.** Qwen3-MoE and Flint keep every expert of a layer in one stacked parameter (`mlp.experts.gate_up_proj`, `[experts, 2 * intermediate, hidden]`), where the checkpoint and the archive hold one tensor per expert. The loader reads the assembly that transformers declares for the architecture, allocates the stacked parameter once, and fills it piece by piece: with one worker in this process, with more, each process takes a contiguous range of experts and writes straight into the parameter, which lives in shared memory for the duration (`src/waeq/merged_params.py`, `src/waeq/piece_workers.py`). The patterns stay in order, because the second one starts where the first one's pieces end along the joined axis. Measured on Flint-1.1's 4-bit archive, layers 10 and 11 (four parameters, 1,536 pieces, 1.61B values), while the machine's other cores ran another benchmark; the digest of the built parameters was the same in every run:
+
+| Processes | 1 (this process, one torch thread) | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|
+| Expert stage, two runs each | 11.3 s, 6.3 s | 3.0 s, 4.2 s | 2.9 s, 3.3 s | 2.6 s, 2.9 s |
+| Per piece | 4.1-7.4 ms | 2.0-2.7 ms | 1.9-2.1 ms | 1.7-1.9 ms |
+
+The whole 4-bit archive on an otherwise idle machine, bitwise identical in every load: 203.5 s in one process, 186.2 s with the four threads of the first version, 47.8 s with 8 processes and 38.9 s with 16, at 72 GiB of peak resident memory throughout.
+
+Two things were learned getting here, both by measuring a first version that was wrong. **Threads are slower than one thread for this.** Four threads took 12.4 s against 8.0-9.0 s for one, while burning 2.2 cores: the page decode is about seventy small tensor operations per piece with Python between them, and every operation hands the interpreter lock to a waiting thread. The evidence that separates the lock from the memory system: on the same pieces the single `gather`, the one operation long enough to run without the lock, scales more than 5x where the full decode stops near 2x; batching pieces into bigger operations does not help (1.25x sequential, and far worse with threads). **And the default path wants one torch thread, not sixteen.** Left alone, torch spreads each of those small operations over its intra-op thread pool, which on an idle machine costs nothing and gains nothing (5.6 ms a piece either way) and on a busy one costs 5x (26 ms against 5.5 ms): the loader pins this stage to one torch thread. A forked child needs the same pinning by hand, because its OpenMP runtime starts over from the environment. The processes are Linux only, with a watchdog: a child that stops answering ends the pool and the remaining parameters load in this process; elsewhere, or with one worker, they always do.
+
 
 ### Full model: Qwen2.5-32B
 
@@ -210,6 +221,42 @@ Reconstruction SNR in dB against the source tensor as read (higher is better). E
 - **At 6 bits the curve is what matters.** The first-version Chebyshev curve collapses on heavy-tailed tensors (29.33 dB, max error 0.21) because one polynomial cannot carry the steep tails of a 64-level codebook. PCHIP fixes that (31.13 dB). Block DCT with the PCHIP curve (v3) is best, or within 0.05 dB of best, on four of the five tensors and has the smallest maximum error everywhere (0.002-0.004): 8-51x below v1 and 2-5x below v2 PCHIP. Its one loss is GLM-5.3-Flash `o_proj`, where plain PCHIP keeps 32.20 dB because that tensor is already close to Gaussian and its pages differ from one another.
 - **The page equation is at the ceiling for scalar quantization.** 31.9 dB is the optimum for 64-level quantization of independent Gaussian values. Every frequency role of the 16x16 block DCT has the same variance and a kurtosis of 3.1-3.7 on the tensors checked: the weights are white, and the transform only Gaussianizes them. There is no transform-coding gain to collect, which is why grouping coefficients by frequency role (level to -0.21 dB), a Walsh-Hadamard transform (level), non-uniform spline knots (level to -0.08 dB), and 16 knots instead of 8 (+0.15 dB for 0.25 extra bits/param) all failed to beat the simple configuration at equal rate. Entropy-coding the raw coordinates would save only 4-6% (a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits, 5.71 at 6).
 
+
+### A 40B mixture-of-experts model: Flint-1.1
+
+Flint-1.1 (RecursiveSI) has 49 layers of hidden size 2048; 47 of them route each token to 6 of 256 experts (intermediate size 512) beside a shared expert, and the first two are dense. That puts 37.8B of its 39.8B parameters, 95% of the model, in 36,096 expert tensors. Same eight passages (978 tokens under this tokenizer), bf16 on CPU, the payload streamed from disk (`results/v2_full_model_flint-1.1.json`). Source: NLL 2.2793, perplexity 9.769.
+
+| Config | Archive (GiB) | vs BF16 | bits/param | PPL | PPL ratio | dNLL vs source | Logit cosine | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v2_hybrid_pchip_4b` | 19.7 | 3.76x | 4.25 | 10.4914 | 1.074x | +0.071 +/- 0.061 | 0.9968 | 70.7% |
+| `v2_hybrid_pchip_6b` | 29.0 | 2.56x | 6.25 | 9.7832 | 1.001x | +0.001 +/- 0.031 | 0.9990 | 85.1% |
+
+Paired: 6-bit against 4-bit −0.070 +/- 0.062 (1.1 sigma).
+
+- **Six bits is indistinguishable from the source here as well**: +0.001 +/- 0.031, perplexity x1.001, logit cosine 0.999, at 29.0 GiB against 74.1 GiB for the BF16 checkpoint. The expert matrices are stored and synthesized like every other matrix; nothing in the codec knows that they are experts.
+- **Four bits costs +0.071 +/- 0.061, the order of the dense 9B (+0.080) and 32B (+0.066), and is measured three to four times less precisely**: 978 tokens, and the per-token differences spread more on this model. Its logit cosine is the highest of the three at 4 bits (0.997 against 0.956 and 0.974) and its top-1 agreement the lowest (70.7% against 83%). The two rank agreement differently, and on this many tokens neither is a verdict on output quality. No prediction was registered for either width.
+- **Running it needed the stacked-expert loader.** transformers keeps a layer's experts as two 3-D parameters and the archive keeps one tensor per expert, so until this session the strict loader refused the archive (see Threading). The architecture (`flint`) is in transformers 5.25.1 and not in 5.15.
+- **Cost to run.** With weight caching in bf16 a full load of the 4-bit archive takes 3 min 24 s in one process (203.5 s, of which the 36,096 expert pieces are 202 s; the dense weights are synthesized when a layer first runs) and 39 s with `workers=16`, the same weights, and peaks at 72 GiB of resident memory. The model ran at 6.5 tokens/s on 32 cores; encoding took 20 minutes at 4 bits and 31 at 6. (The 4-bit record's own generation timing, 1.4 tokens/s, was taken while another job held half the cores.)
+- **Greedy continuations** of the source and of both archives are coherent drafts of an answer that thinks out loud; the 6-bit one opens with the source's first eight words, the 4-bit one starts differently.
+- **Published**: both archives, with a card and `metrics.json`, in [`auRose94/flint-v1.1-waeq`](https://huggingface.co/auRose94/flint-v1.1-waeq) (there named `flint-v1.1-waeq-pchip-4bit.waeq` and `flint-v1.1-waeq-pchip-6bit.waeq`).
+
+### Qwen3.8-27B: the text model of a vision-language checkpoint
+
+Qwen3.8-27B is a vision-language model. Its checkpoint (51.8 GiB of BF16, 27.78B parameters) holds a 26.9B text model (64 layers of hidden size 5120, 48 linear-attention and 16 full-attention layers, a 248,320-entry vocabulary), a 27-block vision tower (333 tensors, 0.46B parameters) and a one-layer prediction head (15 tensors). transformers builds the text model from the wrapper's config, so the archive stores all three and runs the first. Same eight passages (1,040 tokens under this tokenizer), bf16 on CPU, the payload streamed from disk (`results/v2_full_model_qwen38-27b.json`). Source: NLL 0.9512, perplexity 2.589.
+
+| Config | Archive (GiB) | vs BF16 | bits/param | PPL | PPL ratio | dNLL vs source | Logit cosine | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v2_hybrid_pchip_4b` | 13.8 | 3.76x | 4.25 | 2.6610 | 1.028x | +0.027 +/- 0.012 | 0.9737 | 88.1% |
+| `v2_hybrid_pchip_6b` | 20.2 | 2.56x | 6.25 | 2.6179 | 1.011x | +0.011 +/- 0.005 | 0.9962 | 94.7% |
+
+Paired: 6-bit against 4-bit −0.016 +/- 0.012 (1.4 sigma).
+
+- **Four bits costs less here than anywhere else measured with this encoder**: +0.027 +/- 0.012, perplexity x1.028, against +0.080 on the hybrid Qwen3.5-9B of the same family and +0.066 on the dense 32B. No prediction was registered.
+- **Six bits is a small loss that this set resolves**: +0.011 +/- 0.005 (2.3 sigma), perplexity x1.011, logit cosine 0.996, top-1 agreement 94.7%. At 6 bits the 32B measured +0.005 +/- 0.004 and the 1.5B +0.010 +/- 0.008; this archive stands two standard errors from its source, the smallest loss the set has resolved.
+- **The archive is not a vision-language file.** The vision tower and the prediction head are stored because the checkpoint has them, about 0.5 GiB of the 4-bit archive and 0.7 GiB of the 6-bit, and never read; waeq has no image input.
+- **It runs on two transformers versions.** Under 5.15 the archive reproduces the benchmark's per-token NLL exactly. Under 5.25.1 the source and the archive both move: on the first passage the source gives 2.881 against 2.883 and the archive 2.789 against 2.785, with single tokens up to 0.18 nats apart. The two versions compute this architecture differently, source included; the archive's excess over its source is the same on both.
+- **Greedy continuations** of the source and of both archives give the same two-sentence answer, the 6-bit one nearly word for word.
+- **Published**: both archives, with a card and `metrics.json`, in [`auRose94/Qwen3.8-27B-waeq`](https://huggingface.co/auRose94/Qwen3.8-27B-waeq) (there named `Qwen3.8-27B-waeq-pchip-4bit.waeq` and `Qwen3.8-27B-waeq-pchip-6bit.waeq`).
 
 ### GLM-5.3-Flash (321B MoE): census and a subset encode
 
@@ -319,7 +366,7 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 - **No entropy coding.** b-bit coordinates are stored raw. A lossless range coder over them would recover only 4-6% (a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits and 5.71 at 6), and none of that is credited here.
 - **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size) and the Python layer costs 2% (4.42 against 4.52 tokens/s for the 1.5B model in fp32 on CPU); with it off, every forward re-synthesizes the whole model, which is 5.2 s against 0.23 s of matmul per token for the 1.5B (24 ms per matrix, 3 ns per weight). There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
 - **CPU-only validation.** The GPU synthesis path exists and has a parity test, but this round of measurements is CPU because of the host ROCm problem.
-- **Dense causal LMs at run time.** `EquationCausalLM` builds the architecture from the archive's config with transformers and replaces every `nn.Linear` and `nn.Embedding`, so any dense text causal LM transformers can build from a config runs, hybrid attention included (Qwen3.5 below). MoE and multimodal checkpoints (GLM-5.3-Flash) encode, because grouping is by (role, shape), but do not run.
+- **Text causal LMs at run time, dense or mixture-of-experts.** `EquationCausalLM` builds the architecture from the archive's config with transformers and replaces every `nn.Linear` and `nn.Embedding`, so any dense text causal LM transformers can build from a config runs, hybrid attention included (Qwen3.5 below). A text MoE whose experts transformers stacks into one parameter per layer (Qwen3-MoE, Flint-1.1) runs too: the archive holds one tensor per expert and the loader assembles each stacked parameter from them (Threading). A multimodal checkpoint (GLM-5.3-Flash, Qwen3.8-27B's vision tower) encodes, because grouping is by (role, shape), but only its text model is run.
 - **The loader checks names and refuses gaps.** Archives keep checkpoint names, and checkpoints are not always named like the module tree that loads them (a Qwen3.5 text checkpoint says `model.language_model.layers...`, the model says `model.layers...`); `from_waeq` applies the renaming transformers registers for the architecture, and raises `ValueError` when a linear or embedding weight, a norm or a bias has no stored tensor, instead of zero-filling it (`tests/test_runtime_names.py`).
 - **Encoder memory.** The encoder holds the finished payload in RAM until the archive is finalized and loads a whole layer group at once, so a 32B model needs tens of GB (59-70 GB observed during these encodes, before `--workers` existed; `--workers` cut the 1.5B peak 3.5x but has not been measured on the 32B) and the 321B MoE would not fit either way.
 - **BF16 sources become FP16.** Lossless paths round BF16 weights to FP16 (exact in the normal range; values below 6e-5 lose mantissa bits, above 65504 clip).
@@ -412,6 +459,9 @@ plan = edge_layer_plan(matrices, base_bits=4, fine_bits=6, first=2, last=2)
 encode_safetensors_model("/path/to/hf-model", "model-mixed.waeq", CodecConfig(**{**cfg.to_dict(), "bits": 4}),
                          bit_plan=plan)
 
+# workers=N decodes the experts of a stacked MoE layer in N forked processes when the archive is
+# loaded (Linux; identical weights for any N; the 40B Flint-1.1 archive loads in 39 s with 16
+# against 204 s in one process). Default: 1, in this process.
 with EquationCausalLM.from_waeq("model.waeq", verify_checksum=True) as lm:
     lm.set_weight_caching(True)                       # materialize once, reuse
 
@@ -467,10 +517,12 @@ src/waeq/
   gguf.py              GGUF reader, dequantizers, HF<->GGUF tensor names, RoPE row layout
   gguf_writer.py       GGUF writer and quantizers (F32/F16/BF16/Q8_0/Q4_0/Q4_1/IQ4_NL)
   runtime.py           EquationCausalLM, EquationLinear, EquationEmbedding, EquationWeightStore
+  merged_params.py     parameters transformers assembles from several stored tensors: a MoE layer's stacked experts
+  piece_workers.py     forked processes that decode the pieces of a stacked parameter several at a time
   eval.py              paired perplexity, logit parity, codec benchmark harness
   verify.py            locate each archive page on x against a source checkpoint (waeq verify)
   cli.py               the waeq command (encode, inspect, verify, generate, eval, bench, gguf-info, export-gguf, plan-bits)
-tests/                 pure-function unit tests, container tests, end-to-end SafeTensors and CLI tests
+tests/                 pure-function unit tests, container tests, stacked-expert loader tests, end-to-end SafeTensors and CLI tests
 benchmarks/            full-model, per-tensor, X-axis, virtual-depth, MoE-subset and GGUF-interop experiments; probe_bit_sensitivity.py
 results/               their JSON/PNG outputs (the v2_ prefix names this benchmark round; it holds v1, v2 and v3 configs)
 .github/workflows/ci.yml       pytest on Python 3.11 and 3.12
