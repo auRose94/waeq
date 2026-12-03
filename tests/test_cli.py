@@ -1,0 +1,88 @@
+"""CLI integration tests for waeq subcommands."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from waeq.cli import main as cli_main
+
+
+def test_cli_encode_inspect_generate_eval_bench(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "out.waeq"
+
+    # 1. encode
+    rc = cli_main([
+        "encode",
+        str(src_dir),
+        str(waeq_path),
+        "--codec", "hybrid",
+        "--bits", "4",
+        "--page-size", "256",
+        "--device", "cpu",
+        "--quiet",
+        "--json",
+    ])
+    assert rc == 0
+    enc_out = json.loads(capsys.readouterr().out)
+    assert enc_out["compression_ratio"] > 3.0
+
+    # 2. inspect --verify
+    rc = cli_main(["inspect", str(waeq_path), "--verify", "--json"])
+    assert rc == 0
+    ins_out = json.loads(capsys.readouterr().out)
+    assert ins_out["checksum_verified"] is True
+    assert ins_out["trajectory_groups"] > 0
+
+    # 3. generate
+    rc = cli_main([
+        "generate",
+        str(waeq_path),
+        "--prompt", "once upon a time",
+        "--max-new-tokens", "6",
+        "--greedy",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc == 0
+    gen_out = json.loads(capsys.readouterr().out)
+    assert gen_out["generated_tokens"] > 0
+    assert gen_out["synthesis_stats"]["fp16_bytes_per_equation_byte"] > 3.0
+
+    # 4. eval
+    rc = cli_main([
+        "eval",
+        str(src_dir),
+        str(waeq_path),
+        "--text", "once upon a time the fox ran fast through the forest",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc == 0
+    eval_out = json.loads(capsys.readouterr().out)
+    assert eval_out["mean_logit_cos"] > 0.97
+
+    # 5. bench
+    rc = cli_main([
+        "bench",
+        str(src_dir),
+        "--max-tensors", "2",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc == 0
+    bench_out = json.loads(capsys.readouterr().out)
+    assert len(bench_out) >= 5
+
+
+def test_cli_verify_reports_match_against_the_source(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "out.waeq"
+    assert cli_main(["encode", str(src_dir), str(waeq_path), "--codec", "hybrid", "--bits", "6",
+                     "--hybrid-sub-codec", "spline_quantile", "--page-size", "256", "--device", "cpu",
+                     "--quiet", "--no-tokenizer"]) == 0
+    capsys.readouterr()  # drop the encode report so the verify JSON is the only stdout left
+    assert cli_main(["verify", str(src_dir), str(waeq_path), "--json", "--device", "cpu"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert rows and all(row["misplaced"] == [] and not row["skipped_reason"] for row in rows)
+    assert any(row["kind"] == "trajectory" and row["max_abs_dx"] < 0.01 for row in rows)

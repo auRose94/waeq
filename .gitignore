@@ -1,0 +1,12 @@
+# archives written by `waeq encode` (regenerable from the source checkpoint)
+*.waeq
+
+# Python packaging and test caches
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

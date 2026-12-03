@@ -1,0 +1,101 @@
+{
+  "source": "GLM-5.3-Flash (HF FP8 release)",
+  "total_params": 321323031390,
+  "total_on_disk_bytes": 328326771576,
+  "census": {
+    "embeddings / lm_head": {
+      "params": 1268776960,
+      "tensors": 2,
+      "on_disk_bytes": 2537553920
+    },
+    "dense language-model weights": {
+      "params": 7837063006,
+      "tensors": 1269,
+      "on_disk_bytes": 12932311928
+    },
+    "routed experts": {
+      "params": 311653564416,
+      "tensors": 37152,
+      "on_disk_bytes": 311729651712
+    },
+    "vision tower": {
+      "params": 563627008,
+      "tensors": 347,
+      "on_disk_bytes": 1127254016
+    }
+  },
+  "sampled_expert_indices": [
+    0,
+    36,
+    72,
+    108,
+    144,
+    180,
+    216,
+    252
+  ],
+  "selected_tensors": 2650,
+  "selected_params": 18326510430,
+  "selected_on_disk_bytes": 25256276856,
+  "configs": {
+    "v2_hybrid_pchip_6b": {
+      "codec": {
+        "codec": "hybrid",
+        "bits": 6,
+        "degree": 7,
+        "page_size": 512,
+        "num_knots": 8,
+        "dct_keep_ratio": 0.25,
+        "dct_block_size": 16,
+        "trajectory_ratio": 1.0,
+        "trajectory_mode": "spline",
+        "hybrid_sub_codec": "spline_quantile",
+        "x_spacing": "uniform",
+        "extrapolate": "linear",
+        "lloyd_iters": 10,
+        "keep_1d_fp16": true,
+        "keep_embeddings_fp16": false
+      },
+      "encoded_params": 18326510430,
+      "archive_bytes": 14347084304,
+      "payload_bytes": 14318998064,
+      "bits_per_param": 6.250616283418665,
+      "ratio_vs_fp16": 2.559747595200178,
+      "ratio_vs_on_disk": 1.7638298952981826,
+      "projected_full_model_archive_bytes": 251058371530.47263,
+      "encode_sec": 1831.4164292930036
+    },
+    "v2_hybrid_dct16_4b": {
+      "codec": {
+        "codec": "hybrid",
+        "bits": 4,
+        "degree": 7,
+        "page_size": 512,
+        "num_knots": 8,
+        "dct_keep_ratio": 0.25,
+        "dct_block_size": 16,
+        "trajectory_ratio": 1.0,
+        "trajectory_mode": "spline",
+        "hybrid_sub_codec": "dct_block",
+        "x_spacing": "uniform",
+        "extrapolate": "linear",
+        "lloyd_iters": 10,
+        "keep_1d_fp16": true,
+        "keep_embeddings_fp16": false
+      },
+      "encoded_params": 18326510430,
+      "archive_bytes": 9777274712,
+      "payload_bytes": 9749192304,
+      "bits_per_param": 4.255776828322248,
+      "ratio_vs_fp16": 3.7595956379854787,
+      "ratio_vs_on_disk": 2.5906019769081374,
+      "projected_full_model_archive_bytes": 170934888924.47806,
+      "encode_sec": 1341.8507983460004
+    }
+  },
+  "_meta": {
+    "note": "blockwise FP8 experts are dequantized to FP16 on read; ratio_vs_on_disk compares against the bytes actually on disk",
+    "command": "python -m benchmarks.bench_moe_subset SRC_DIR OUT_DIR",
+    "dtype": "encode only (no forward pass; the runtime does not support multimodal MoE)"
+  }
+}
