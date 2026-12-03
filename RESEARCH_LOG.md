@@ -352,3 +352,119 @@ nothing committed
 or pushed. `scripts/export_standalone.py` assembles a clean copy (this package
 plus the TinyStories pilot session) in a fresh directory without touching git; the GitHub repo is Rose's
 call.
+
+## Session 25 — 2026-12-02 — published; GPTQ-style compensation; GGUF in and out; the RoPE row layout
+
+**A. What was registered before what.** No prediction was pre-registered for
+compensation. The direction was Rose's ("GPTQ-style error compensation for 4-bit
+is an acceptable next step"), and it follows from Session 24's conclusion that the
+page equation sits at the scalar-quantization ceiling, so 4-bit gains had to come
+from somewhere other than a better curve. The expectation carried in from the
+GPTQ paper was: a modest gain at 4 bits, a larger one at 3 bits, none to find at
+6. The first held, the second did not (section C). The GGUF work was asked for
+as an experiment ("could an IQ4_NL model be turned into a WAEQ? or a WAEQ
+materializing IQ4_NL weights?"), with no prediction attached. Everything below
+is Qwen2.5-1.5B-Instruct on CPU in fp32 over the same 1,006 tokens as before.
+
+**B. What was built.** `waeq/compensate.py`. Forward pre-hooks on every
+`nn.Linear` accumulate H = sum(x x^T) over calibration tokens in fp32. For each
+matrix, GPTQ (`gptq_indices`): dead input channels are zeroed, columns are
+quantized left to right (or by decreasing diag(H) with `gptq_act_order`), the
+error of each column scaled by the Cholesky factor of H^-1 is subtracted from
+the columns still to come, with the lazy block update (blocksize 128) and 1%
+damping of the reference implementation. The levels themselves are the page
+codec's own curves (`PageQuantizer` fits exactly what `spline_quantile` or
+`quantile_curve` would store, fp16 knots included, so its reconstruction levels
+are the decoder's). The chosen indices are handed to the page codec through
+`encode_tensor(..., indices=)` and `encode_trajectory(..., sub_kwargs=)`, so the
+archive layout, the bytes on disk and the decoder are unchanged: nearest and
+compensated archives of the same config have the same payload size and differ
+only in `packed_idx`. Nearest-rounding payloads were checked byte-identical to
+0.3.0 on eight configs after the refactor. A second mode, `imatrix`, fits each
+page's codebook with per-input-channel importance (diag H): weighted Lloyd-Max
+started from two points (the unweighted codebook, which a Lloyd step under the
+weighted objective can only improve on, and importance^(1/3) mid-quantiles,
+which move whole levels), keeping the better per page. Calibration is 32 whole
+blocks of 1,024 tokens from WikiText-103 validation (seed 0), disjoint from the
+evaluation passages; the per-layer H is cached on disk, reused by every archive
+of the model, and deleted after use.
+
+**C. Compensation results (paired against the source; `results/v2_compensation_qwen25-1.5b.json`).**
+
+| Bits | Nearest dNLL | GPTQ dNLL | GPTQ − nearest (paired) | PPL ratio | Logit cos / top-1 |
+|---|---:|---:|---:|---|---|
+| 3 | +0.703 ± 0.049 | +0.678 ± 0.045 | −0.026 ± 0.041 | 2.02x → 1.97x | 0.800 / 59% → 0.825 / 65% |
+| 4 | +0.206 ± 0.028 | +0.139 ± 0.019 | −0.067 ± 0.027 (2.5σ) | 1.23x → 1.15x | 0.925 / 81% → 0.948 / 83% |
+| 5 | +0.061 ± 0.015 | +0.031 ± 0.009 | −0.030 ± 0.015 (2.0σ) | 1.06x → 1.03x | 0.979 / 88% → 0.986 / 90% |
+
+- **GPTQ at 5 bits is indistinguishable from nearest rounding at 6 bits on this
+  set**: paired +0.020 ± 0.012 (under two standard errors), at 5.25 against 6.25
+  bits per parameter (981 against 1165 MiB). Since 6-bit is the quality target,
+  this is the useful outcome of the session: 16% smaller for no measured loss.
+- **At 4 bits about a third of the excess error goes** (0.206 → 0.139 nats). It
+  does not reach 5-bit nearest (+0.079 ± 0.021 behind).
+- **At 3 bits the paper's expectation failed**: no NLL change (−0.026 ± 0.041),
+  although logit cosine and top-1 agreement both move (0.800 → 0.825, 59% →
+  65%). At this size the model is already twice its source perplexity; better
+  agreement per token does not become better likelihood.
+- **Nulls.** Activation order: +0.027 ± 0.021 *behind* plain GPTQ. Importance-
+  weighted codebooks (`imatrix`): −0.026 ± 0.022, under two standard errors.
+  GPTQ on the Chebyshev curve against GPTQ on PCHIP: +0.012 ± 0.020, no
+  difference. None is the default.
+- **Cost.** 450-540 s to encode the 1.5B against 47-112 s for nearest rounding
+  (the Python column loop: one iteration per input channel), plus about five
+  minutes once for the calibration passes.
+
+**D. The layer-level objective does not rank variants the way the model does.**
+GPTQ optimizes tr(dW H dW^T) per layer on calibration text. It cuts that to
+0.22-0.28x of nearest rounding at 3, 4 and 5 bits alike (5.6-6.6 dB), yet the NLL
+gain goes from nothing (3 bits) to half the excess (5 bits). And activation order
+has the best layer objective of all (0.218x) with a worse NLL than plain GPTQ.
+So the surrogate is useful for proving the implementation does what it says (it
+drops, monotonically in what it measures) and useless for choosing between
+variants; only the end-to-end paired NLL can do that. An untested combination
+(GPTQ on importance-weighted codebooks) was left untested for this reason.
+
+**E. GGUF in and out (asked for by Rose; `results/v2_gguf_interop.json`).** A
+from-scratch reader and writer for llama.cpp's format, with no dependency on
+llama.cpp. Reader: mmap, all KV value types, dequantizers for F32/F16/BF16,
+Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS and Q2_K-Q6_K; IQ1/IQ2/IQ3 and
+MXFP4/NVFP4 are recognized and refused by name. Writer: F32/F16/BF16, Q8_0,
+Q4_0, Q4_1, IQ4_NL, single file. Against `llama-quantize` on a synthetic
+checkpoint: dequant SNR agrees on all 12 quantized types, and our Q8_0, Q4_0 and
+Q4_1 bytes are 100% identical to the C++ quantizer's (IQ4_NL 99.98%, same SNR).
+`waeq encode model.gguf out.waeq` imports a quantized GGUF as a source (layers
+0-1 of a Qwen2.5-1.5B Q8_0 file: 7 trajectory groups, 6.251 bits/param, cosine
+0.9997). `waeq export-gguf` writes a GGUF from an archive with `--like` for the
+metadata; the 6-bit PCHIP archive exported to Q8_0 and IQ4_NL runs in
+llama.cpp with PPL 4.8185 and 5.1586 against 4.6681 for the reference Q8_0 of
+the HF model.
+
+**F. The RoPE row layout, caught in review.** The first version copied Q and K
+rows as they are. That is right for NEOX-style models (Qwen, GLM-4, Gemma,
+Phi-3, DeepSeek: the layout HuggingFace uses is the layout llama.cpp uses) and
+wrong for Llama and Mistral: llama.cpp rotates adjacent channel pairs where
+HuggingFace rotates the two halves of each head, and their GGUF files store the
+query and key rows permuted. Measured on SmolLM2-360M-Instruct's official Q8_0
+GGUF (llama architecture, 15 heads / 5 key-value heads): Q and K match the HF
+weights at −2.9 dB as stored and at 42-45 dB after un-permuting the rows, with
+V and O unchanged at 43-45 dB as controls. The fix is one swap
+(`permute_qk_rows`: reshape each head into (2, d/2), swap the two axes, in one
+direction on import and the other on export), verified both ways: an F16 round
+trip on the test checkpoint is exact, and a Q8_0 export of the HF model is
+byte-identical to the official GGUF for 288 of 290 tensors (two F32 norm
+weights differ in their last bits, 151 and 177 dB), with the same
+`llama-perplexity` (9.9495 ± 0.443).
+
+**G. What GGUF can and cannot do for the "lightweight weights for ROCm" goal.**
+The two directions Rose asked about are both possible and both lossy. A WAEQ
+exported to IQ4_NL is a second quantization of an already 6-bit-quantized model
+(PPL x1.105, against x1.032 for the Q8_0 export of the same archive): it buys
+llama.cpp's GPU kernels, not quality per byte. A WAEQ made from an IQ4_NL GGUF
+inherits that GGUF's error and adds its own. Where the exchange is useful: a
+6-bit archive exported to Q8_0 loses almost nothing and runs anywhere llama.cpp
+runs. The sizes are the hard part for GLM-5.3-Flash (321B): IQ4_NL is about
+181 GB, a 4-bit WAEQ 159 GiB, and neither is resident in 124 GB of unified
+memory, so the lever for that model is expert streaming (keeping attention,
+shared experts and the KV cache on the GPU and paging routed experts), which is
+a llama.cpp runtime property, not a format property.
