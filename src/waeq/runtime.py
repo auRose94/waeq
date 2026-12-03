@@ -22,9 +22,12 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
-from collections.abc import Callable, Iterable
+import warnings
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Executor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,8 @@ from waeq.codecs.layer_trajectory import (
 from waeq.codecs.quantile_curve import decode_quantile_curve
 from waeq.codecs.spline_quantile import decode_spline_quantile
 from waeq.container import WaeqReader, extract_tokenizer_files
+from waeq.merged_params import assemble, merge_declarations, plan_merges
+from waeq.piece_workers import FORK_AVAILABLE, PieceWorkers, WorkersStalled
 from waeq.types import BlobIndexEntry, EncodedBlob, ModelManifest
 
 # Decoders whose per-page independence allows chunked parallel synthesis. Blobs in any
@@ -177,6 +182,7 @@ class EquationWeightStore:
         self.reader = reader
         self.residency = residency
         self.stats = SynthesisStats()
+        self._stats_lock = threading.Lock()
         # Model parameter name -> stored tensor name, for checkpoints named differently from
         # the module tree (filled in by stored_name_map; empty means the names coincide).
         self.stored_names: dict[str, str] = {}
@@ -268,8 +274,70 @@ class EquationWeightStore:
         extrapolate: str | None = None,
     ) -> torch.Tensor:
         """Evaluate cross-layer equation W(x) at integer, fractional, or extrapolated x."""
-        t0 = time.perf_counter()
         entry = self.reader.get_entry(group_name)
+        return self._synthesize_entry(entry, x, device=device, dtype=dtype, extrapolate=extrapolate, pooled=self._workers > 1)
+
+    def synthesize_tensor(
+        self,
+        tensor_name: str,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float16,
+        x_override: float | None = None,
+        extrapolate: str | None = None,
+    ) -> torch.Tensor:
+        """Synthesize any model tensor (standalone or member of a cross-layer trajectory)."""
+        entry, member_idx = self.lookup(tensor_name)
+        if entry.kind == "trajectory":
+            if x_override is not None:
+                x = float(x_override)
+            else:
+                x_coords = entry.meta.get("x_coords")
+                if x_coords is not None and member_idx is not None:
+                    x = float(x_coords[member_idx])
+                else:
+                    x = float(member_idx or 0)
+            return self._synthesize_entry(entry, x, device=device, dtype=dtype, extrapolate=extrapolate, pooled=self._workers > 1)
+        return self._synthesize_standalone(entry, device=device, dtype=dtype, pooled=self._workers > 1)
+
+    def synthesize_tensor_sequential(
+        self,
+        tensor_name: str,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float16,
+    ) -> torch.Tensor:
+        """Synthesize a tensor on the calling thread only, for a caller that spreads pieces over its own threads."""
+        entry, member_idx = self.lookup(tensor_name)
+        if entry.kind == "trajectory":
+            x_coords = entry.meta.get("x_coords")
+            if x_coords is not None and member_idx is not None:
+                x = float(x_coords[member_idx])
+            else:
+                x = float(member_idx or 0)
+            return self._synthesize_entry(entry, x, device=device, dtype=dtype, extrapolate=None, pooled=False)
+        return self._synthesize_standalone(entry, device=device, dtype=dtype, pooled=False)
+
+    def _account(self, weight: torch.Tensor, equation_bytes: int, started: float) -> None:
+        """Count one synthesis; the lock keeps the totals right when pieces are decoded on a pool."""
+        with self._stats_lock:
+            self.stats.synthesis_calls += 1
+            self.stats.equation_bytes_read += equation_bytes
+            self.stats.synthesized_fp16_bytes += weight.numel() * 2
+            self.stats.synthesis_time_sec += time.perf_counter() - started
+
+    def _synthesize_entry(
+        self,
+        entry: BlobIndexEntry,
+        x: float,
+        *,
+        device: torch.device | str,
+        dtype: torch.dtype,
+        extrapolate: str | None,
+        pooled: bool,
+    ) -> torch.Tensor:
+        """One member of a trajectory at depth `x`; `pooled` spreads a page-coded tensor over the workers."""
+        t0 = time.perf_counter()
         eq_bytes = 0
         if self.cache_decoded_basis:
             cache_key = (entry.name, str(device))
@@ -280,7 +348,7 @@ class EquationWeightStore:
                 else:
                     blob = self.reader.read_blob(entry)
                 eq_bytes = blob.payload_bytes
-                if self._workers > 1:
+                if pooled:
                     basis = self._decode_all_basis_parallel(blob, device)
                 else:
                     basis = [
@@ -297,14 +365,11 @@ class EquationWeightStore:
                 blob = self._cached_blobs[entry.name]
             else:
                 blob = self.reader.read_blob(entry, array_filter=active_arrays)
-            if self._workers > 1 and str(blob.meta.get("sub_codec", "quantile_curve")) in _PAGE_DECODERS:
+            if pooled and str(blob.meta.get("sub_codec", "quantile_curve")) in _PAGE_DECODERS:
                 weight = self._synthesize_trajectory_parallel(blob, x, device, dtype, extrapolate)
             else:
                 weight = decode_trajectory_at(blob, x, device=device, dtype=dtype, extrapolate=extrapolate)
-        self.stats.synthesis_calls += 1
-        self.stats.equation_bytes_read += eq_bytes
-        self.stats.synthesized_fp16_bytes += weight.numel() * 2
-        self.stats.synthesis_time_sec += time.perf_counter() - t0
+        self._account(weight, eq_bytes, t0)
         return weight
 
     def _decode_basis_parallel(
@@ -351,48 +416,26 @@ class EquationWeightStore:
                 decoded[k] = self._decode_basis_parallel(blob, k, device, executor)
         return combine_basis(decoded.__getitem__, weights, layer_shape, device, dtype)
 
-    def synthesize_tensor(
+    def _synthesize_standalone(
         self,
-        tensor_name: str,
+        entry: BlobIndexEntry,
         *,
-        device: torch.device | str = "cpu",
-        dtype: torch.dtype = torch.float16,
-        x_override: float | None = None,
-        extrapolate: str | None = None,
+        device: torch.device | str,
+        dtype: torch.dtype,
+        pooled: bool,
     ) -> torch.Tensor:
-        """Synthesize any model tensor (standalone or member of a cross-layer trajectory)."""
-        entry, member_idx = self.lookup(tensor_name)
-        if entry.kind == "trajectory":
-            if x_override is not None:
-                x = float(x_override)
-            else:
-                x_coords = entry.meta.get("x_coords")
-                if x_coords is not None and member_idx is not None:
-                    x = float(x_coords[member_idx])
-                else:
-                    x = float(member_idx or 0)
-            return self.synthesize_trajectory_at(
-                entry.name,
-                x,
-                device=device,
-                dtype=dtype,
-                extrapolate=extrapolate,
-            )
-
+        """A tensor stored on its own; `pooled` spreads a page-coded tensor over the workers."""
         t0 = time.perf_counter()
         if self.residency == "compact":
             blob = self._cached_blobs[entry.name]
         else:
             blob = self.reader.read_blob(entry)
-        if self._workers > 1 and blob.codec in _PAGE_DECODERS:
+        if pooled and blob.codec in _PAGE_DECODERS:
             with torch_thread_pool(self._workers) as executor:
                 weight = _decode_page_blob(blob, device, dtype, executor)
         else:
             weight = decode_tensor(blob, device=device, dtype=dtype)
-        self.stats.synthesis_calls += 1
-        self.stats.equation_bytes_read += blob.payload_bytes
-        self.stats.synthesized_fp16_bytes += weight.numel() * 2
-        self.stats.synthesis_time_sec += time.perf_counter() - t0
+        self._account(weight, blob.payload_bytes, t0)
         return weight
 
 
@@ -591,6 +634,59 @@ def _build_hf_config(model_config: dict[str, Any]) -> Any:
     return AutoConfig.for_model(model_type, **cfg_copy)
 
 
+def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore, device: torch.device, dtype: torch.dtype) -> int:
+    """Fill the parameters transformers assembles from several stored tensors: a layer's stacked experts.
+
+    Returns how many were filled; 0 for an architecture that keeps one tensor per parameter.
+    With more than one worker the pieces are decoded by forked processes, several experts at a
+    time; otherwise in this process, on one torch thread, because the decode's operations are too
+    small for torch's intra-op threads to pay for themselves.
+    """
+    declarations = merge_declarations(model)
+    if not declarations:
+        return 0
+    rename = _checkpoint_key_renamer(model)
+    stored_by_model_name = {rename(stored): stored for stored in store.reader.tensor_names}
+    plans = plan_merges(((name, param.shape) for name, param in model.named_parameters()), declarations, stored_by_model_name.get)
+
+    def piece(name: str) -> torch.Tensor:
+        return store.synthesize_tensor_sequential(name, device=device, dtype=dtype)
+
+    def build(plan, workers) -> None:
+        # the skeleton is on the meta device, so the parameter is replaced rather than filled
+        value = assemble(plan, model.get_parameter(plan.target).shape, piece, device=device, dtype=dtype, workers=workers)
+        owner, _, leaf = plan.target.rpartition(".")
+        setattr(model.get_submodule(owner) if owner else model, leaf, nn.Parameter(value, requires_grad=False))
+
+    filled = 0
+    if store.workers > 1 and FORK_AVAILABLE and device.type == "cpu":
+        try:
+            # one pool for the whole model, so its processes start once
+            with PieceWorkers(piece, store.workers) as workers:
+                for plan in plans:
+                    build(plan, workers)
+                    filled += 1
+            return filled
+        except WorkersStalled as stalled:
+            warnings.warn(f"{stalled}; the remaining stacked parameters load in this process", stacklevel=2)
+            workers.abort()
+    with _one_torch_thread():
+        for plan in plans[filled:]:
+            build(plan, None)
+    return len(plans)
+
+
+@contextmanager
+def _one_torch_thread() -> Iterator[None]:
+    """Pin torch's intra-op threads to one: for loops of small operations, where a thread team costs more than it gives."""
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 def _materialize_remaining_meta_tensors(
     model: nn.Module,
     hf_config: Any,
@@ -726,7 +822,9 @@ class EquationCausalLM:
 
         Args:
             workers: Worker threads for chunked parallel weight synthesis (1 = sequential
-                default; 0 or None = auto). Identical outputs for any worker count.
+                default; 0 or None = auto) and, for a stacked-expert model, how many processes
+                decode the experts of a layer at once. The processes need Linux; elsewhere the
+                experts load in this process whatever the count. Identical outputs for any count.
         """
         dev = torch.device(
             device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -784,6 +882,7 @@ class EquationCausalLM:
                     )
                     _set_submodule(model, mod_name, eq_emb)
 
+            _materialize_merged_parameters(model, store, dev, eff_dtype)
             _materialize_remaining_meta_tensors(model, hf_config, store, dev, eff_dtype)
             # Reset stats so initialization of 1D norms/biases isn't counted as inference traffic
             store.stats.reset()

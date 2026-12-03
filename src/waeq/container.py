@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import struct
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ def encode_tokenizer_files(model_dir: str | os.PathLike[str] | None) -> dict[str
     root = Path(model_dir)
     if not root.is_dir():
         return {}
+    # chat_template.jinja is how transformers 5 ships a chat template separately from tokenizer_config.json
     candidates = (
         "tokenizer.json",
         "tokenizer_config.json",
@@ -46,6 +48,7 @@ def encode_tokenizer_files(model_dir: str | os.PathLike[str] | None) -> dict[str
         "merges.txt",
         "tokenizer.model",
         "added_tokens.json",
+        "chat_template.jinja",
         "generation_config.json",
     )
     bundled: dict[str, str] = {}
@@ -205,6 +208,7 @@ class WaeqReader:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
         self._file = self.path.open("rb")
+        self._read_lock = threading.Lock()
         magic = self._file.read(len(MAGIC))
         if magic != MAGIC:
             self._file.close()
@@ -281,7 +285,7 @@ class WaeqReader:
         *,
         array_filter: set[str] | None = None,
     ) -> EncodedBlob:
-        """Read an EncodedBlob (or a selective subset of its arrays) via O(1) seek."""
+        """Read an EncodedBlob (or a selective subset of its arrays) via O(1) positional reads."""
         entry = (
             self._entry_by_name[entry_or_name]
             if isinstance(entry_or_name, str)
@@ -290,11 +294,24 @@ class WaeqReader:
         arrays: dict[str, bytes] = {}
         shapes: dict[str, tuple[int, ...]] = {}
         dtypes: dict[str, str] = {}
+        fd = self._file.fileno()
+        pread = getattr(os, "pread", None)
         for arr_name, info in entry.arrays.items():
             if array_filter is not None and arr_name not in array_filter:
                 continue
-            self._file.seek(self._payload_start + int(info["offset"]))
-            arrays[arr_name] = self._file.read(int(info["length"]))
+            length = int(info["length"])
+            offset = self._payload_start + int(info["offset"])
+            if pread is not None:
+                # a positional read leaves the file offset alone, so threads share one open archive
+                data = pread(fd, length, offset)
+            else:
+                # no positional reads on this platform (Windows): serialize the seek with the read
+                with self._read_lock:
+                    self._file.seek(offset)
+                    data = self._file.read(length)
+            if len(data) != length:
+                raise ValueError(f"{self.path} ends inside the array {arr_name!r} of {entry.name!r}")
+            arrays[arr_name] = data
             shapes[arr_name] = tuple(int(d) for d in info["shape"])
             dtypes[arr_name] = str(info["dtype"])
         return EncodedBlob(

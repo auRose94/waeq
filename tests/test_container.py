@@ -1,13 +1,19 @@
 """Unit tests for the standalone .waeq binary container format."""
 from __future__ import annotations
 
+import base64
+import os
+import random
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 import torch
 
 from waeq.codecs import decode_tensor, decode_trajectory_at, encode_tensor, encode_trajectory
-from waeq.container import MAGIC, WaeqReader, WaeqWriter, extract_tokenizer_files
+from waeq.container import MAGIC, WaeqReader, WaeqWriter, encode_tokenizer_files, extract_tokenizer_files
 from waeq.types import CodecConfig
 
 
@@ -74,6 +80,62 @@ def test_waeq_container_roundtrip_and_checksum(tmp_path: Path) -> None:
     corrupt_path.write_bytes(bytes(raw))
     with WaeqReader(corrupt_path) as bad_reader:
         assert bad_reader.verify_checksum() is False
+
+
+@pytest.mark.parametrize("positional_reads", [True, False])
+def test_reader_serves_many_threads_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, positional_reads: bool) -> None:
+    """Threads share one reader, so a read may not depend on where another thread left the file offset.
+
+    The second run takes the path of a platform without positional reads (Windows): seek and read under a lock.
+    """
+    if not positional_reads:
+        monkeypatch.delattr(os, "pread")
+    torch.manual_seed(1)
+    cfg = CodecConfig(codec="hybrid", trajectory_mode="spline", trajectory_ratio=1.0, bits=4, page_size=128)
+    names = [f"model.layers.{i}.mlp.down_proj.weight" for i in range(24)]
+    writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama", "hidden_size": 128})
+    for index, name in enumerate(names):
+        # different sizes, so a thread that reads another's arrays cannot decode it by accident
+        writer.add_blob(encode_tensor(name, torch.randn(64 + 8 * index, 128, dtype=torch.float16) * 0.05, cfg), kind="tensor")
+    out_path = tmp_path / "many.waeq"
+    writer.finalize(out_path)
+
+    with WaeqReader(out_path) as reader:
+        expected = {name: decode_tensor(reader.read_blob(name), device="cpu", dtype=torch.float32) for name in names}
+        start = threading.Barrier(9)
+
+        def hammer(order: list[str]) -> None:
+            start.wait()
+            for name in order * 4:
+                decoded = decode_tensor(reader.read_blob(name), device="cpu", dtype=torch.float32)
+                assert decoded.shape == expected[name].shape and torch.equal(decoded, expected[name]), name
+
+        with ThreadPoolExecutor(8) as executor:
+            futures = []
+            for seed in range(8):
+                order = list(names)
+                random.Random(seed).shuffle(order)
+                futures.append(executor.submit(hammer, order))
+            # hand threads to each other as often as possible: the old seek-then-read failed about
+            # once per few hundred reads at the default interval, which a green run could hide
+            switch_interval = sys.getswitchinterval()
+            sys.setswitchinterval(1e-6)
+            try:
+                start.wait()
+                for future in futures:
+                    future.result()
+            finally:
+                sys.setswitchinterval(switch_interval)
+
+
+def test_tokenizer_files_bundled_include_a_separate_chat_template(tmp_path: Path) -> None:
+    """transformers 5 ships chat templates as their own file; an archive should carry it with the tokenizer."""
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "chat_template.jinja").write_text("{{ messages }}")
+    (tmp_path / "unrelated.txt").write_text("not tokenizer material")
+    bundled = encode_tokenizer_files(tmp_path)
+    assert set(bundled) == {"tokenizer.json", "chat_template.jinja"}
+    assert base64.b64decode(bundled["chat_template.jinja"]) == b"{{ messages }}"
 
 
 def test_waeq_invalid_magic_rejected(tmp_path: Path) -> None:

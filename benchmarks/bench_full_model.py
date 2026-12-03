@@ -599,6 +599,9 @@ def main() -> int:
                          "(default: OUT_DIR/hessians)")
     ap.add_argument("--calib-dtype", choices=("fp32", "bf16"), default=None,
                     help="dtype the source model runs in during calibration (default: same as --dtype)")
+    ap.add_argument("--load-workers", type=int, default=1,
+                    help="processes that decode the experts of a stacked MoE layer when the archive is loaded, several "
+                         "at a time (1 = in this process; 0 = one per core). Identical weights for any count")
     args = ap.parse_args()
 
     src_dir = Path(args.src_dir)
@@ -653,8 +656,10 @@ def main() -> int:
         enc_sec = float("nan")
         if not archive.exists() and not args.skip_encode:
             enc_sec = encode_one(src_dir, archive, cfg, hessian_cache, calib_dtype, bit_plan=bit_plan)
+        load_started = time.perf_counter()
         lm = EquationCausalLM.from_waeq(archive, device="cpu", dtype=dtype, tokenizer_path=str(src_dir),
-                                        residency=args.residency)
+                                        residency=args.residency, workers=args.load_workers)
+        print(f"[bench] {name}: loaded in {time.perf_counter() - load_started:.1f}s with {lm.store.workers} worker(s)", flush=True)
         lm.set_weight_caching(True)
         eq_logits: list[torch.Tensor] = []
 
