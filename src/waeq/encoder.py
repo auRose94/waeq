@@ -19,10 +19,10 @@ from waeq.codecs.passthrough import encode_passthrough
 from waeq.container import WaeqWriter, encode_tokenizer_files
 from waeq.math_ops import compute_error_metrics
 from waeq.safetensors_io import (
-    SafeTensorsModelSource,
     group_layer_tensors,
     is_embedding_or_head,
 )
+from waeq.sources import open_model_source
 from waeq.types import CodecConfig, ModelManifest, TensorMetrics
 
 
@@ -75,7 +75,7 @@ def encode_safetensors_model(
         EncodeReport containing the finalized ModelManifest and per-item metrics.
     """
     t0 = time.perf_counter()
-    source = SafeTensorsModelSource(source_path)
+    source = open_model_source(source_path)
     tok_files = encode_tokenizer_files(source.model_dir) if bundle_tokenizer else {}
 
     writer = WaeqWriter(
