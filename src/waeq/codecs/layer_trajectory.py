@@ -330,6 +330,7 @@ def encode_hybrid_trajectory(
     *,
     layer_indices: list[int] | None = None,
     sub_kwargs: Callable[[int], dict] | None = None,
+    sub_configs: Sequence[CodecConfig] | None = None,
     executor: Executor | None = None,
 ) -> EncodedBlob:
     """Encode L layers into a cross-layer trajectory whose basis tensors use a per-page equation.
@@ -339,16 +340,22 @@ def encode_hybrid_trajectory(
             chosen by error compensation). It requires an identity trajectory, where basis
             tensor k is layer tensor k; a fitted basis mixes the layers and has no layer to
             compensate for.
+        sub_configs: A page-codec configuration per basis tensor (mixed precision: the same
+            page codec at different bit widths). Each basis keeps its own configuration in
+            the blob, so the decoders read the width per basis. Needs an identity trajectory
+            for the same reason `sub_kwargs` does.
         executor: Optional ThreadPoolExecutor over which the per-page sub-codec fits basis
             tensors in chunks. Blob bytes are identical for any executor/worker count.
     """
-    if sub_kwargs is not None and not (
+    if (sub_kwargs is not None or sub_configs is not None) and not (
         config.trajectory_mode == "spline" and config.trajectory_ratio >= 1.0
     ):
         raise ValueError(
-            "error compensation needs trajectory_mode='spline' with trajectory_ratio=1.0 "
+            "per-layer page configurations need trajectory_mode='spline' with trajectory_ratio=1.0 "
             "(the basis tensors must be the layer tensors)"
         )
+    if sub_configs is not None and len(sub_configs) != len(tensors):
+        raise ValueError(f"got {len(sub_configs)} page configurations for {len(tensors)} layer tensors")
     sub_codec = config.hybrid_sub_codec
     if sub_codec not in _HYBRID_SUB_CODECS:
         raise ValueError(
@@ -370,7 +377,8 @@ def encode_hybrid_trajectory(
     sub_array_keys: list[list[str]] = []
     for k, bt in enumerate(basis_tensors):
         extra = sub_kwargs(k) if sub_kwargs is not None else {}
-        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, config, executor=executor, **extra)
+        basis_config = config if sub_configs is None else sub_configs[k]
+        sub_blob = sub_encoder(f"{group_name}.basis_{k}", bt, basis_config, executor=executor, **extra)
         del extra
         sub_metas.append(sub_blob.meta)
         keys_k: list[str] = []

@@ -492,8 +492,12 @@ class Compensator:
         diag = torch.diagonal(hessian).clone().to(torch.float32)
         return diag / diag.mean().clamp_min(1e-20)
 
-    def page_kwargs(self, tensor_name: str, weight: torch.Tensor) -> dict:
-        """Keyword arguments for the page codec of `weight` under the configured mode."""
+    def page_kwargs(self, tensor_name: str, weight: torch.Tensor, config: CodecConfig | None = None) -> dict:
+        """Keyword arguments for the page codec of `weight` under the configured mode.
+
+        `config` overrides the width for this tensor (mixed precision); the levels are then
+        that width's.
+        """
         if weight.ndim != 2:
             return {}
         hessian = self._hessian(tensor_name)
@@ -502,7 +506,7 @@ class Compensator:
         if self.config.compensate == "imatrix":
             self.used.append(tensor_name)
             return {"column_weights": self.column_weights(hessian)}
-        quantizer = PageQuantizer(weight, self.config)
+        quantizer = PageQuantizer(weight, config or self.config)
         result = gptq_indices(
             weight, hessian, quantizer,
             blocksize=self.config.gptq_blocksize, percdamp=self.config.gptq_damp, act_order=self.config.gptq_act_order,
@@ -511,10 +515,15 @@ class Compensator:
         self.used.append(tensor_name)
         return {"indices": result.indices}
 
-    def trajectory_kwargs(self, member_names: Sequence[str], tensors: Sequence[torch.Tensor]) -> Callable[[int], dict]:
+    def trajectory_kwargs(
+        self,
+        member_names: Sequence[str],
+        tensors: Sequence[torch.Tensor],
+        sub_configs: Sequence[CodecConfig] | None = None,
+    ) -> Callable[[int], dict]:
         """`sub_kwargs(k)` for an identity trajectory: the page-codec arguments of layer k."""
-        names, members = tuple(member_names), tuple(tensors)
-        return lambda k: self.page_kwargs(names[k], members[k])
+        names, members, configs = tuple(member_names), tuple(tensors), tuple(sub_configs or ())
+        return lambda k: self.page_kwargs(names[k], members[k], configs[k] if configs else None)
 
     def summary(self) -> dict[str, Any]:
         """What was compensated and how much output error it removed, for the archive manifest."""

@@ -11,6 +11,19 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 
+from collections.abc import Callable
+
+from waeq.bitplan import (
+    CURVE_BITS,
+    budget_for_average,
+    describe_plan,
+    edge_layer_plan,
+    expected_error,
+    load_bit_plan,
+    measure_sensitivities,
+    plan_bit_widths,
+    sensitivities_to_json,
+)
 from waeq.codecs import ALL_CODECS
 from waeq.compensate import COMPENSATION_MODES
 from waeq.container import WaeqReader
@@ -20,6 +33,7 @@ from waeq.gguf import inspect_gguf
 from waeq.gguf_writer import WRITABLE_GGML_TYPES, export_waeq_to_gguf
 from waeq.runtime import EquationCausalLM
 from waeq.safetensors_io import SafeTensorsModelSource
+from waeq.sources import open_model_source
 from waeq.types import CodecConfig
 from waeq.verify import verify_archive_against_source
 
@@ -33,8 +47,9 @@ def _fmt_bytes(n: int | float) -> str:
     return f"{val:.2f} TB"
 
 
-def _cmd_encode(args: argparse.Namespace) -> int:
-    cfg = CodecConfig(
+def _codec_config(args: argparse.Namespace) -> CodecConfig:
+    """The codec configuration named by an encode/plan-bits argument namespace."""
+    return CodecConfig(
         codec=args.codec,
         bits=args.bits,
         degree=args.degree,
@@ -50,27 +65,43 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         x_spacing=args.x_spacing,
         extrapolate=args.extrapolate,
         lloyd_iters=args.lloyd_iters,
-        keep_1d_fp16=not args.quantize_1d,
-        keep_embeddings_fp16=args.keep_embeddings_fp16,
-        compensate=args.compensate,
-        gptq_blocksize=args.gptq_blocksize,
-        gptq_damp=args.gptq_damp,
-        gptq_act_order=args.act_order,
-        calibration_samples=args.calib_samples,
-        calibration_length=args.calib_length,
-        calibration_seed=args.calib_seed,
-        calibration_layers_per_pass=args.calib_layers_per_pass,
+        keep_1d_fp16=not getattr(args, "quantize_1d", False),
+        keep_embeddings_fp16=getattr(args, "keep_embeddings_fp16", False),
+        compensate=getattr(args, "compensate", "none"),
+        gptq_blocksize=getattr(args, "gptq_blocksize", 128),
+        gptq_damp=getattr(args, "gptq_damp", 0.01),
+        gptq_act_order=getattr(args, "act_order", False),
+        calibration_samples=getattr(args, "calib_samples", 8),
+        calibration_length=getattr(args, "calib_length", 1024),
+        calibration_seed=getattr(args, "calib_seed", 0),
+        calibration_layers_per_pass=getattr(args, "calib_layers_per_pass", 0),
     )
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    calibration_texts = (
-        [Path(f).read_text(encoding="utf-8") for f in args.calib_text_file] if args.calib_text_file else None
-    )
-    calibration_dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.calib_dtype]
 
+
+def _calibration_texts(args: argparse.Namespace) -> list[str] | None:
+    files = getattr(args, "calib_text_file", None)
+    return [Path(f).read_text(encoding="utf-8") for f in files] if files else None
+
+
+def _calibration_dtype(args: argparse.Namespace) -> torch.dtype:
+    return {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[getattr(args, "calib_dtype", "fp32")]
+
+
+def _progress_printer(args: argparse.Namespace) -> Callable[[str, int, int], None]:
     def _progress(name: str, done: int, total: int) -> None:
         if not args.quiet:
-            what = name if name.startswith(("calibration", "hessians")) else f"encoded {name}"
+            stage = name.split(":")[0].split(" ")[0]
+            what = name if stage in ("calibration", "hessians", "sensitivity") else f"encoded {name}"
             print(f"[{done:4d}/{total:4d}] {what}", file=sys.stderr)
+    return _progress
+
+
+def _cmd_encode(args: argparse.Namespace) -> int:
+    cfg = _codec_config(args)
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    calibration_texts = _calibration_texts(args)
+    calibration_dtype = _calibration_dtype(args)
+    bit_plan = load_bit_plan(args.bit_plan)[0] if args.bit_plan else None
 
     report = encode_safetensors_model(
         args.source,
@@ -79,11 +110,12 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         device=device,
         bundle_tokenizer=not args.no_tokenizer,
         compute_metrics=not args.skip_metrics,
-        progress_cb=_progress,
+        progress_cb=_progress_printer(args),
         calibration_texts=calibration_texts,
         hessian_cache=args.hessian_cache,
         calibration_dtype=calibration_dtype,
         workers=args.workers,
+        bit_plan=bit_plan,
     )
     m = report.manifest
     out_file_size = Path(args.output).stat().st_size
@@ -124,6 +156,106 @@ def _cmd_encode(args: argparse.Namespace) -> int:
                     f"({comp['output_error_db']:.2f} dB lower)"
                 )
     return 0
+
+
+def _cmd_plan_bits(args: argparse.Namespace) -> int:
+    cfg = _codec_config(args)
+    if args.first_layers or args.last_layers:
+        return _write_edge_plan(args, cfg)
+    progress_cb = _progress_printer(args)
+    sensitivities, how = measure_sensitivities(
+        args.source, cfg, bit_widths=_parse_widths(args.widths), calibration_texts=_calibration_texts(args),
+        hessian_cache=args.hessian_cache, calibration_dtype=_calibration_dtype(args), progress_cb=progress_cb,
+    )
+    if not sensitivities:
+        raise SystemExit("no matrix of this checkpoint could be profiled (no linear layer with calibration data)")
+    widths = list(sensitivities[0].bit_widths)
+    base = cfg.bits
+    if base not in widths:
+        raise SystemExit(f"--bits {base} is not among the measured widths {widths}; the plan is compared against --bits")
+    budget_bits = args.budget_bits if args.budget_bits is not None else base + CURVE_BITS
+    budget = budget_for_average(sensitivities, budget_bits)
+    plan = plan_bit_widths(sensitivities, budget_bytes=budget)
+    description = describe_plan(plan, sensitivities)
+    uniform = {b: expected_error({s.name: b for s in sensitivities}, sensitivities) for b in widths}
+    document = {
+        "source": str(args.source),
+        "planner": "minimum summed output error under the budget",
+        "codec": cfg.to_dict(),
+        "budget_bits_per_param": budget_bits,
+        "curve_bits": CURVE_BITS,
+        "measured": how,
+        "description": description,
+        "uniform_expected_output_error": {str(b): e for b, e in uniform.items()},
+        "bits": dict(sorted(plan.items())),
+        "sensitivities": sensitivities_to_json(sensitivities),
+    }
+    plan_path = Path(args.plan)
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps({k: v for k, v in document.items() if k != "sensitivities"}, indent=2))
+    else:
+        print(f"Planned {len(plan)} matrices for an average of {description['average_bits']:.3f} bits "
+              f"(budget {budget_bits:.3f} bits/param including the curve) -> {plan_path}")
+        print("  tensors per width: " + ", ".join(f"{b} bits: {n}" for b, n in description["tensors_per_width"].items()))
+        plan_error = description["expected_output_error"]
+        print(f"  summed output error of nearest rounding, relative to uniform {base} bits: "
+              f"{plan_error / uniform[base]:.3f}x (equivalent uniform width "
+              f"{description['equivalent_uniform_width']:.2f} bits, by that proxy)")
+        print("  note: that proxy tracks uniform encodings, not allocations. On Qwen2.5-1.5B-Instruct the plan "
+              "it makes here\n        measured no better than uniform 4-bit; --first-layers/--last-layers writes the "
+              "heuristic that did (README, Mixed precision).")
+        ranked = sorted(sensitivities, key=lambda s: -s.output_error[base])
+        print(f"  largest output error at {base} bits (share of the uniform {base}-bit total):")
+        for s in ranked[:10]:
+            print(f"    {100 * s.output_error[base] / uniform[base]:5.1f}%  {plan[s.name]} bits  {s.name}")
+    return 0
+
+
+def _write_edge_plan(args: argparse.Namespace, cfg: CodecConfig) -> int:
+    """The first/last-layer heuristic: no profiling pass, and the plan that has beaten uniform at 4-bit size."""
+    fine = args.fine_bits or cfg.bits + 2
+    if fine <= cfg.bits:
+        raise SystemExit(f"--fine-bits {fine} must be above --bits {cfg.bits}")
+    source = open_model_source(args.source)
+    try:
+        params = {name: math.prod(shape) for name, shape in source.tensor_shapes.items() if len(shape) == 2}
+    finally:
+        getattr(source, "close", lambda: None)()
+    plan = edge_layer_plan(list(params), base_bits=cfg.bits, fine_bits=fine,
+                           first=args.first_layers, last=args.last_layers)
+    if not plan:
+        raise SystemExit("no decoder-layer matrices found (names like model.layers.N....); nothing to plan")
+    description = describe_plan(plan, params=params)
+    document = {
+        "source": str(args.source),
+        "planner": {"kind": "first and last decoder layers at the fine width", "base_bits": cfg.bits,
+                    "fine_bits": fine, "first": args.first_layers, "last": args.last_layers},
+        "codec": cfg.to_dict(),
+        "curve_bits": CURVE_BITS,
+        "description": description,
+        "bits": dict(sorted(plan.items())),
+    }
+    plan_path = Path(args.plan)
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(document, indent=2))
+    else:
+        print(f"Planned {len(plan)} matrices: the first {args.first_layers} and last {args.last_layers} decoder layers' "
+              f"matrices at {fine} bits, the rest at {cfg.bits} -> {plan_path}")
+        print("  tensors per width: " + ", ".join(f"{b} bits: {n}" for b, n in description["tensors_per_width"].items()))
+        print(f"  average {description['average_bits']:.3f} bits, {description['average_bits'] + CURVE_BITS:.3f} "
+              f"bits/param including the curve")
+    return 0
+
+
+def _parse_widths(spec: str) -> list[int]:
+    widths = sorted({int(w) for w in spec.split(",") if w.strip()})
+    if not widths:
+        raise SystemExit("--widths needs a comma-separated list such as 3,4,5,6")
+    return widths
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -403,6 +535,48 @@ def _cmd_export_gguf(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_codec_arguments(parser: argparse.ArgumentParser, *, default_sub_codec: str = "quantile_curve") -> None:
+    parser.add_argument("--codec", choices=ALL_CODECS, default="hybrid")
+    parser.add_argument("--bits", type=int, default=4)
+    parser.add_argument("--degree", type=int, default=7)
+    parser.add_argument("--page-size", type=int, default=512)
+    parser.add_argument("--num-knots", type=int, default=8)
+    parser.add_argument("--dct-keep-ratio", type=float, default=0.25)
+    parser.add_argument("--dct-block-size", type=int, default=16)
+    parser.add_argument("--dct-page-layout", choices=("block_row", "role_major"), default="block_row",
+                       help="dct_block: cut pages along block rows, or group same-frequency coefficients")
+    parser.add_argument("--dct-curve", choices=("auto", "pchip", "chebyshev"), default="auto",
+                       help="dct_block: per-page quantile curve (auto: pchip at 6+ bits, chebyshev below)")
+    parser.add_argument("--trajectory-ratio", type=float, default=1.0)
+    parser.add_argument("--trajectory-mode", choices=("spline", "chebyshev"), default="spline")
+    parser.add_argument("--hybrid-sub-codec", choices=("quantile_curve", "spline_quantile", "dct_block"),
+                        default=default_sub_codec)
+    parser.add_argument("--x-spacing", choices=("uniform", "arc_length", "chebyshev_lobatto"), default="uniform")
+    parser.add_argument("--extrapolate", choices=("clamp", "linear", "cubic"), default="linear")
+    parser.add_argument("--lloyd-iters", type=int, default=10)
+    parser.add_argument("--compensate", choices=COMPENSATION_MODES, default="none",
+                        help="choose each weight's level from its layer's input statistics: "
+                             "gptq (column-wise error feedback) or imatrix (importance-weighted codebooks)")
+    parser.add_argument("--gptq-blocksize", type=int, default=128)
+    parser.add_argument("--gptq-damp", type=float, default=0.01)
+    parser.add_argument("--act-order", action="store_true",
+                        help="gptq: quantize input channels by decreasing calibration energy")
+
+
+def _add_calibration_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--calib-text-file", action="append",
+                        help="UTF-8 text file to calibrate on (repeatable); default: WikiText-103 validation")
+    parser.add_argument("--calib-samples", type=int, default=8, help="number of calibration sequences")
+    parser.add_argument("--calib-length", type=int, default=1024, help="tokens per calibration sequence")
+    parser.add_argument("--calib-seed", type=int, default=0)
+    parser.add_argument("--calib-dtype", choices=("fp32", "bf16", "fp16"), default="fp32",
+                        help="dtype the source model runs in while its inputs are measured")
+    parser.add_argument("--hessian-cache", default=None,
+                        help="directory for the per-layer input statistics (in memory when omitted)")
+    parser.add_argument("--calib-layers-per-pass", type=int, default=0,
+                        help="measure this many decoder layers per forward pass (0: all at once); needs --hessian-cache")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="waeq",
@@ -414,41 +588,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc = sub.add_parser("encode", help="Encode an F16 SafeTensors model into a .waeq archive")
     p_enc.add_argument("source", help="Path to HuggingFace SafeTensors model directory or file")
     p_enc.add_argument("output", help="Output .waeq archive path")
-    p_enc.add_argument("--codec", choices=ALL_CODECS, default="hybrid")
-    p_enc.add_argument("--bits", type=int, default=4)
-    p_enc.add_argument("--degree", type=int, default=7)
-    p_enc.add_argument("--page-size", type=int, default=512)
-    p_enc.add_argument("--num-knots", type=int, default=8)
-    p_enc.add_argument("--dct-keep-ratio", type=float, default=0.25)
-    p_enc.add_argument("--dct-block-size", type=int, default=16)
-    p_enc.add_argument("--dct-page-layout", choices=("block_row", "role_major"), default="block_row",
-                       help="dct_block: cut pages along block rows, or group same-frequency coefficients")
-    p_enc.add_argument("--dct-curve", choices=("auto", "pchip", "chebyshev"), default="auto",
-                       help="dct_block: per-page quantile curve (auto: pchip at 6+ bits, chebyshev below)")
-    p_enc.add_argument("--trajectory-ratio", type=float, default=1.0)
-    p_enc.add_argument("--trajectory-mode", choices=("spline", "chebyshev"), default="spline")
-    p_enc.add_argument("--hybrid-sub-codec", choices=("quantile_curve", "spline_quantile", "dct_block"), default="quantile_curve")
-    p_enc.add_argument("--x-spacing", choices=("uniform", "arc_length", "chebyshev_lobatto"), default="uniform")
-    p_enc.add_argument("--extrapolate", choices=("clamp", "linear", "cubic"), default="linear")
-    p_enc.add_argument("--lloyd-iters", type=int, default=10)
-    p_enc.add_argument("--compensate", choices=COMPENSATION_MODES, default="none",
-                       help="choose each weight's level from its layer's input statistics: "
-                            "gptq (column-wise error feedback) or imatrix (importance-weighted codebooks)")
-    p_enc.add_argument("--gptq-blocksize", type=int, default=128)
-    p_enc.add_argument("--gptq-damp", type=float, default=0.01)
-    p_enc.add_argument("--act-order", action="store_true",
-                       help="gptq: quantize input channels by decreasing calibration energy")
-    p_enc.add_argument("--calib-text-file", action="append",
-                       help="UTF-8 text file to calibrate on (repeatable); default: WikiText-103 validation")
-    p_enc.add_argument("--calib-samples", type=int, default=8, help="number of calibration sequences")
-    p_enc.add_argument("--calib-length", type=int, default=1024, help="tokens per calibration sequence")
-    p_enc.add_argument("--calib-seed", type=int, default=0)
-    p_enc.add_argument("--calib-dtype", choices=("fp32", "bf16", "fp16"), default="fp32",
-                       help="dtype the source model runs in while its inputs are measured")
-    p_enc.add_argument("--hessian-cache", default=None,
-                       help="directory for the per-layer input statistics (in memory when omitted)")
-    p_enc.add_argument("--calib-layers-per-pass", type=int, default=0,
-                       help="measure this many decoder layers per forward pass (0: all at once); needs --hessian-cache")
+    _add_codec_arguments(p_enc)
+    _add_calibration_arguments(p_enc)
     p_enc.add_argument("--quantize-1d", action="store_true")
     p_enc.add_argument("--keep-embeddings-fp16", action="store_true")
     p_enc.add_argument("--no-tokenizer", action="store_true")
@@ -456,10 +597,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument("--workers", type=int, default=1,
                        help="encoder worker threads for chunked page-codec fitting "
                             "(1 = sequential; 0 = auto: CPU count capped at 32)")
+    p_enc.add_argument("--bit-plan", default=None,
+                       help="mixed precision: JSON plan from `waeq plan-bits` giving each matrix its bit width")
     p_enc.add_argument("--device", default=None)
     p_enc.add_argument("--quiet", action="store_true")
     p_enc.add_argument("--json", action="store_true")
     p_enc.set_defaults(func=_cmd_encode)
+
+    # plan-bits
+    p_pb = sub.add_parser("plan-bits", help="Write a mixed-precision plan: one bit width per matrix")
+    p_pb.add_argument("source", help="Path to the HuggingFace SafeTensors model directory to profile")
+    p_pb.add_argument("plan", help="Output JSON: the plan, and (unless --first-layers/--last-layers) the measured profile")
+    _add_codec_arguments(p_pb, default_sub_codec="spline_quantile")
+    _add_calibration_arguments(p_pb)
+    p_pb.add_argument("--widths", default="3,4,5,6", help="bit widths the plan may choose from (comma-separated)")
+    p_pb.add_argument("--budget-bits", type=float, default=None,
+                      help="average bits per parameter over the planned matrices, curve included "
+                           "(4.25 = the size of rounding everything to 4 bits); default: the --bits of the codec")
+    p_pb.add_argument("--first-layers", type=int, default=0,
+                      help="skip the profile: give the matrices of the first N decoder layers --fine-bits instead")
+    p_pb.add_argument("--last-layers", type=int, default=0, help="... and of the last N decoder layers")
+    p_pb.add_argument("--fine-bits", type=int, default=None,
+                      help="width of those matrices (default: --bits + 2)")
+    p_pb.add_argument("--device", default=None)
+    p_pb.add_argument("--quiet", action="store_true")
+    p_pb.add_argument("--json", action="store_true")
+    p_pb.set_defaults(func=_cmd_plan_bits)
 
     # inspect
     p_ins = sub.add_parser("inspect", help="Inspect a .waeq archive manifest and verify checksum")

@@ -86,6 +86,32 @@ Nearest rounding treats every weight alike, but a linear layer's output error is
 - **The layer-level objective does not rank variants the way the model does.** GPTQ cuts every layer's calibration output error to 0.22-0.28x of nearest rounding (5.6-6.6 dB), at 3, 4 and 5 bits alike, and activation order has the *best* figure (0.218 against 0.260) while giving the *worse* NLL. So the per-layer surrogate cannot be used to choose between variants; only the end-to-end paired NLL can.
 - Encoding is slower: about 9-10x nearest rounding on CPU (450-540 s against 47-112 s for this 1.5B model), plus about five minutes once for the calibration passes. The Hessians can be cached (`--hessian-cache`) and reused by every archive of the same model, and are deleted after use unless `keep_hessians=True` is passed to the Python API.
 
+### Mixed precision: one bit width per matrix
+
+The page codec takes a width per matrix. `waeq plan-bits` writes a plan (`{tensor name: bits}`), `waeq encode --bit-plan` encodes with it, and the archive stores each matrix's width in its basis metadata, so a mixed archive has the same layout as a uniform one and loads with the unchanged decoder. Same model and evaluation as above (`results/v2_mixed_precision_qwen25-1.5b.json`); "vs uniform" is the paired difference against rounding everything to the width of the same cost.
+
+| Plan | bits/param | dNLL vs source | vs uniform, paired |
+|---|---:|---:|---|
+| **First and last 2 decoder layers at 6 bits, the rest at 4** | 4.49 | +0.136 +/- 0.020 | **-0.070 +/- 0.018 vs 4-bit (3.9 sigma)** |
+| The 69 matrices the output-error proxy rates highest, at 5-6 bits; the rest 4 | 4.53 | +0.131 +/- 0.020 | **-0.075 +/- 0.020 vs 4-bit (3.8 sigma)** |
+| Gradient-weighted profile, budget 4.25 | 4.25 | +0.143 +/- 0.020 | **-0.063 +/- 0.026 vs 4-bit (2.4 sigma)** |
+| In-context marginals pooled per projection, budget 4.25 | 4.25 | +0.172 +/- 0.023 | -0.034 +/- 0.028 vs 4-bit (no difference measured) |
+| Output-error profile, budget 4.25 | 4.25 | +0.214 +/- 0.027 | +0.008 +/- 0.027 vs 4-bit (no difference measured) |
+| In-context marginals per projection and layer band, budget 4.25 | 4.25 | +0.208 +/- 0.026 | +0.003 +/- 0.024 vs 4-bit |
+| Output-error profile, budget 5.25 | 5.25 | +0.094 +/- 0.017 | +0.034 +/- 0.019 vs 5-bit (1.7 sigma) |
+| In-context marginals per band, budget 5.25 | 5.25 | +0.059 +/- 0.015 | -0.002 +/- 0.016 vs 5-bit |
+| In-context marginals per band, widths 2-5, budget 3.23 | 3.23 | +0.609 +/- 0.042 | **-0.094 +/- 0.039 vs 3-bit (2.4 sigma)** |
+| Output-error profile, widths 2-5, budget 3.22 | 3.22 | +1.586 +/- 0.065 | **+0.882 +/- 0.059 vs 3-bit (perplexity x4.9 against x2.0)** |
+
+- **A quarter of a bit where it matters buys what GPTQ buys.** Raising the first and last two layers to 6 bits is -0.070 +/- 0.018 for 6% more bytes, at a 45 s encode (GPTQ: -0.067 +/- 0.027 at 747 s), and choosing the raised matrices by measurement did no better (-0.075 +/- 0.020). The two do not stack: the gradient-weighted plan with GPTQ on top is +0.001 +/- 0.019 against GPTQ alone.
+- **Rearranging bits at a fixed size is worth a few hundredths of a nat at most**, because the error falls about 4x per bit: any budget-neutral swap gives up 3-4 units of error for one. Only one of four plans at exactly 4.25 bits/param beat uniform (the gradient-weighted one, 2.4 sigma), and nothing did at 5.25.
+- **The natural proxy for where the bits should go is wrong.** The output error of rounding each matrix alone, 1/2 tr(dW H dW^T) per calibration token (the quantity GPTQ minimises), reproduces the *uniform* rate-distortion curve within 10% from 3 to 6 bits (3-bit error 3.6x the 4-bit, measured 3.4x; 6-bit 0.06x, measured 0.05x). As a ranking of matrices it fails: its plans measured no better than uniform at 4.25 and worse at 3.25 and 5.25, although it promised 0.5x the error each time. Probes that round one group of matrices at a time (`benchmarks/probe_bit_sensitivity.py`) showed two large reasons and a smaller one:
+  - **It is in each matrix's own output units.** In layers 6-23, one unit of proxy error costs 1.2e-4 nats in `down_proj`, 2.6e-4 in `o_proj` and 2.0e-4 in `v_proj` (the residual stream, for the first two directly), against 1.7e-5 in `gate_proj`, 2.5e-5 in `q_proj` and 3.1e-5 in `up_proj`: a 4-15x gap, the same at 3 and at 4 bits. So the proxy holds 69% of the 4-bit error in `gate`/`up` and hands their matrices the extra bits, paid for by `down_proj` and `o_proj`.
+  - **Depth.** For `down_proj`, `gate_proj`, `up_proj` and `o_proj` a unit costs 2-7x less in the first and last layers than in the middle ones; `q_proj` and `v_proj` do not move much with depth.
+  - **Context, a smaller effect.** Inside a 4-bit model the 4.25 plan's demotions cost an estimated 0.057 nats on WikiText, against 0.044 from the clean-model probes and +0.102 measured on the evaluation text, which is 1.9x more sensitive. What the clean model cannot price at all is an upgrade: the benefit of 5 and 6 bits is small on every matrix and only shows in context, which is where the next point comes from.
+- **Measuring in context makes the model predictive, not the plans good.** With the whole model at 4 bits, moving each (projection, layer band) group to 3, 5 and 6 bits (84 forward passes, about 35 minutes on CPU) gives marginals that predict every plan above to within 50%, most within noise, including the ones the raw proxy missed by 2-3x. The plan that minimises them still measured no better than uniform: each marginal carries +/-0.002-0.004, and a planner selects the moves whose noise is most favourable. Pooling the marginals per projection (14 numbers instead of 56) recovers a non-significant -0.034. At the 3-bit budget, where the raw proxy's plan is catastrophic, the calibrated one is -0.094 +/- 0.039 against uniform 3-bit.
+- **At 3 bits, 2-bit residual-stream writers are what breaks the model.** The raw proxy's widths 2-5 plan put 22 `o_proj` and 22 `down_proj` matrices at 2 bits and quadrupled the perplexity ratio; the calibrated plan keeps most of them at 3-5 bits (18 at 2 bits, next to 14 `gate`/`up`/`q`) and is the one plan that beats uniform 3-bit.
+
 ### Threading: `--workers`
 
 `waeq encode --workers N` (and `workers=N` in the API) fits the pages of each tensor in chunks on a pool of N threads, each pinned to one torch thread, while a background thread preloads the next layer group; `waeq generate --workers N` does the same for weight synthesis. `workers=1` (the default) is the original whole-tensor path. The archive is byte-identical for every worker count: 3 configs of the 1.5B model re-encoded at 12 workers on the merged code reproduce the published archives' payload SHA-256 (`0602f64f`, `bff97645`, `0917da0a`), and the tests cover chunked-against-whole equality across codecs, bit widths, shapes and chunk sizes.
@@ -228,11 +254,14 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 - **Weighted least-squares Chebyshev fits** (down-weighting the edges): +/-0.03 dB, removed.
 - **Extrapolated pages.** See Virtual pages.
 - **Compensation beyond plain GPTQ.** Activation order, importance-weighted codebooks, and GPTQ at 3 bits change nothing measurable in perplexity (see Error compensation).
+- **Planning mixed precision from per-layer output error.** The GPTQ objective measured per matrix reproduces the uniform rate-distortion curve within 10% and mis-ranks matrices by 4-30x: its plans are no better than uniform at 4.25 bits/param and worse at 3.25 and 5.25. Weighting it by the loss gradient does not fix the ranking, although the one plan built that way did beat uniform at 4.25. Plans built on marginals measured with the rest of the model quantized fit every plan they did not build, and their own plans measure no better than uniform (see Mixed precision).
+- **Rearranging bits at a fixed size.** Of four measured plans at 4.25 bits/param one beats uniform (2.4 standard errors) and three measure no different; at 5.25 none does. The gain at 4-bit size is in adding a quarter of a bit to the first and last layers, not in moving bits between matrices.
 - **GGUF as a smaller target.** Re-encoding a `.waeq` archive as IQ4_NL for llama.cpp is a second lossy step on top of the first (PPL x1.105 against x1.032 for the Q8_0 export of the same 6-bit archive), so it buys ROCm-native kernels, not quality per byte. Importing an IQ4_NL GGUF as a `.waeq` source re-quantizes dequantized weights and inherits the GGUF's error.
 
 ## Limitations
 
 - **Error compensation is opt-in and moderate.** The published archives use nearest rounding; GPTQ needs calibration text and the `--compensate` flag, multiplies encode time by about ten, and gains 0.03-0.07 nats (see Error compensation). There is no AWQ-style scaling, and DCT pages and compressed trajectories cannot be compensated (only identity-trajectory `spline_quantile` and `quantile_curve` pages can).
+- **Mixed precision has one validated allocation.** First and last layers at +2 bits, measured on one 1.5B model; any plan is per checkpoint, and the probes that explain the others run on WikiText, where a 4-bit archive costs half the nats it costs on the evaluation passages. There is no proxy that predicts which matrices to demote.
 - **Small evaluation set.** 8 passages, 1,006 tokens, paired statistics. Paired comparisons resolve roughly 0.015 nats between configs of the same size; this is not a substitute for lm-eval-harness suites.
 - **No entropy coding.** b-bit coordinates are stored raw. A lossless range coder over them would recover only 4-6% (a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits and 5.71 at 6), and none of that is credited here.
 - **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size); with it off, every forward re-synthesizes. There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
@@ -294,6 +323,18 @@ waeq encode /path/to/hf-model model-gptq.waeq --codec hybrid --hybrid-sub-codec 
 # 9. GGUF in and out
 waeq gguf-info model.q8_0.gguf
 waeq export-gguf model.waeq model.gguf --like reference.gguf --type IQ4_NL --type-per token_embd=Q8_0
+
+# 10. Mixed precision: first and last 2 decoder layers at 6 bits, everything else at 4 (reads the
+#     checkpoint's shapes; no calibration). Then encode with the plan.
+waeq plan-bits /path/to/hf-model plan.json --codec hybrid --hybrid-sub-codec spline_quantile --bits 4 \
+    --first-layers 2 --last-layers 2
+waeq encode /path/to/hf-model model-mixed.waeq --codec hybrid --hybrid-sub-codec spline_quantile --bits 4 \
+    --bit-plan plan.json
+
+# 11. Or profile the checkpoint (the calibration of --compensate) and plan on that profile. Its
+#     prediction of uniform encodings is good; its plans are not better than uniform (README).
+waeq plan-bits /path/to/hf-model plan.json --codec hybrid --hybrid-sub-codec spline_quantile --bits 4 \
+    --widths 3,4,5,6 --budget-bits 4.25 --hessian-cache /tmp/hessians
 ```
 
 ## Python API
@@ -305,6 +346,17 @@ from waeq.codecs import calibrate_trajectory_x_spots
 cfg = CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=6, page_size=512)
 report = encode_safetensors_model("/path/to/hf-model", "model.waeq", cfg, workers=32)   # workers=1: sequential
 print(f"{report.manifest.compression_ratio:.2f}x smaller ({report.manifest.bits_per_param:.2f} bits/param)")
+
+# Mixed precision: one bit width per matrix (the archive layout is unchanged). The first and
+# last two decoder layers at +2 bits is the allocation that measurably beat uniform rounding.
+from waeq.bitplan import edge_layer_plan, measure_sensitivities, plan_bit_widths   # noqa: E402
+from waeq.sources import open_model_source                                          # noqa: E402
+
+source = open_model_source("/path/to/hf-model")            # SafeTensors directory or GGUF
+matrices = [name for name, shape in source.tensor_shapes.items() if len(shape) == 2]
+plan = edge_layer_plan(matrices, base_bits=4, fine_bits=6, first=2, last=2)
+encode_safetensors_model("/path/to/hf-model", "model-mixed.waeq", CodecConfig(**{**cfg.to_dict(), "bits": 4}),
+                         bit_plan=plan)
 
 with EquationCausalLM.from_waeq("model.waeq", verify_checksum=True) as lm:
     lm.set_weight_caching(True)                       # materialize once, reuse
@@ -330,6 +382,8 @@ python -m benchmarks.bench_full_model SRC_DIR OUT_DIR --dtype fp32            # 
 python -m benchmarks.bench_tensor_codecs results/v2_tensor_codecs.json        # per-tensor codec table (--model LABEL=PATH for local checkpoints)
 python -m benchmarks.x_axis_diagnostics SRC_DIR results/v2_xaxis_MODEL         # X-spot + spacing, JSON + PNG
 python -m benchmarks.bench_virtual_depth SRC_DIR ARCHIVE OUT_JSON --layers 28 # virtual pages
+python -m benchmarks.probe_bit_sensitivity SRC_DIR PLAN.json OUT.json --context 4 \
+    group:mlp.down_proj:0-3:3,5,6 ...      # NLL cost of moving one group of matrices (README, Mixed precision)
 python -m benchmarks.bench_moe_subset SRC_DIR OUT_DIR                         # MoE census + subset encode
 python -m benchmarks.bench_full_model SRC_DIR OUT_DIR --configs gptq_hybrid_pchip_5b --hessian-cache DIR   # compensated archives
 python -m benchmarks.bench_gguf_interop --scratch DIR --output results/v2_gguf_interop.json                 # needs GGUF paths in the environment
@@ -353,6 +407,7 @@ src/waeq/
   container.py         WAEQ0001 binary format with random access and SHA-256
   safetensors_io.py    lazy HF/SafeTensors reader (sharded, blockwise FP8) + layer grouping
   compensate.py        GPTQ-style error feedback, importance-weighted codebooks, calibration statistics
+  bitplan.py           mixed precision: per-matrix output-error profile, budgeted width allocation, first/last-layer plan
   encoder.py           checkpoint -> .waeq pipeline (worker pool, group prefetch, compensation hooks)
   sources.py           opens a SafeTensors directory or a GGUF file behind one interface
   gguf.py              GGUF reader, dequantizers, HF<->GGUF tensor names, RoPE row layout
@@ -360,9 +415,9 @@ src/waeq/
   runtime.py           EquationCausalLM, EquationLinear, EquationEmbedding, EquationWeightStore
   eval.py              paired perplexity, logit parity, codec benchmark harness
   verify.py            locate each archive page on x against a source checkpoint (waeq verify)
-  cli.py               the waeq command (encode, inspect, verify, generate, eval, bench, gguf-info, export-gguf)
+  cli.py               the waeq command (encode, inspect, verify, generate, eval, bench, gguf-info, export-gguf, plan-bits)
 tests/                 pure-function unit tests, container tests, end-to-end SafeTensors and CLI tests
-benchmarks/            full-model, per-tensor, X-axis, virtual-depth, MoE-subset and GGUF-interop experiments
+benchmarks/            full-model, per-tensor, X-axis, virtual-depth, MoE-subset and GGUF-interop experiments; probe_bit_sensitivity.py
 results/               their JSON/PNG outputs (the v2_ prefix names this benchmark round; it holds v1, v2 and v3 configs)
 .github/workflows/ci.yml       pytest on Python 3.11 and 3.12
 RESEARCH_LOG.md        pre-registered experiments and findings (the TinyStories pilot and the waeq session)

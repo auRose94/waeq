@@ -18,7 +18,9 @@ curve, v3 = block DCT + PCHIP curve; "hybrid" means every real page is kept and 
 cross-layer spline is the identity, so these measure the page codec alone. Configs with a
 "gptq_" / "gptqact_" / "imatrix_" prefix encode the same pages with error compensation
 (column-wise error feedback, the same with activation order, importance-weighted codebooks);
-their input statistics come from WikiText-103 validation blocks.
+their input statistics come from WikiText-103 validation blocks. "mixs_" / "mixe_" configs
+are mixed precision, one bit width per matrix under a byte budget: planned from the measured
+output-error profile, or the first/last-layer heuristic.
 
 Everything runs on CPU: the host ROCm stack segfaults on host-to-device copies on the
 machine this was written on. fp32 fits up to a few billion parameters; use --dtype bf16
@@ -30,16 +32,31 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import statistics
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from waeq.bitplan import (
+    TensorSensitivity,
+    budget_for_average,
+    describe_plan,
+    edge_layer_plan,
+    expected_error,
+    measure_sensitivities,
+    plan_bit_widths,
+    sensitivities_from_json,
+    sensitivities_to_json,
+)
 from waeq.encoder import encode_safetensors_model
 from waeq.eval import evaluate_nll
 from waeq.runtime import EquationCausalLM
+from waeq.sources import open_model_source
 from waeq.types import CodecConfig
 
 CALIB_SAMPLES = 32  # sequences of 1024 tokens: 32k calibration tokens
@@ -114,6 +131,32 @@ CONFIGS: dict[str, CodecConfig] = {
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
         bits=3, num_knots=8, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
     ),
+}
+
+# Mixed precision: the page codec of a base config with a bit width per matrix, chosen to
+# hold a byte budget. "mixs" plans from the measured output-error profile of every matrix
+# (waeq.bitplan; the same calibration blocks as the compensated configs), "mixe" from the
+# first/last-layer heuristic. A budget of 4.25 bits/param is the size of uniform 4-bit.
+PLANNED_CONFIGS: dict[str, dict] = {
+    "mixs_pchip_325": dict(base="v2_hybrid_pchip_3b", planner="sensitivity", widths=(2, 3, 4, 5), budget=3.25),
+    "mixs_pchip_425": dict(base="v2_hybrid_pchip_4b", planner="sensitivity", widths=(3, 4, 5, 6), budget=4.25),
+    "mixs_pchip_425_demoted": dict(base="v2_hybrid_pchip_4b", planner="split", keep="demotions",
+                                   widths=(3, 4, 5, 6), budget=4.25),
+    "mixs_pchip_425_upgraded": dict(base="v2_hybrid_pchip_4b", planner="split", keep="upgrades",
+                                    widths=(3, 4, 5, 6), budget=4.25),
+    "mixs_pchip_425_gptq": dict(base="v2_hybrid_pchip_4b", planner="sensitivity", widths=(3, 4, 5, 6), budget=4.25,
+                                compensate="gptq"),
+    # "mixc" plans on the output-error profile revalued with in-context marginals
+    # (benchmarks/probe_bit_sensitivity.py --context 4, saved as OUT_DIR/probe_in_context.json)
+    "mixc_pchip_325": dict(base="v2_hybrid_pchip_3b", planner="in_context", context=4, widths=(2, 3, 4, 5),
+                           budget=3.25),
+    "mixc_pchip_425": dict(base="v2_hybrid_pchip_4b", planner="in_context", context=4, widths=(3, 4, 5, 6), budget=4.25),
+    "mixc_pchip_525": dict(base="v2_hybrid_pchip_5b", planner="in_context", context=4, widths=(3, 4, 5, 6), budget=5.25),
+    # the same with one pair of slopes per projection instead of per (projection, band)
+    "mixp_pchip_425": dict(base="v2_hybrid_pchip_4b", planner="in_context", context=4, pool="type", widths=(3, 4, 5, 6),
+                           budget=4.25),
+    "mixs_pchip_525": dict(base="v2_hybrid_pchip_5b", planner="sensitivity", widths=(3, 4, 5, 6), budget=5.25),
+    "mixe_pchip_450": dict(base="v2_hybrid_pchip_4b", planner="edge", first=2, last=2, fine=6),
 }
 
 EVAL_TEXTS = [
@@ -265,6 +308,31 @@ PAIRS = (
     ("v2_hybrid_pchip_5b", "gptq_hybrid_pchip_5b"),
     ("v2_hybrid_pchip_6b", "gptq_hybrid_pchip_5b"),
     ("gptq_hybrid_pchip_4b", "gptq_hybrid_pchip_3b"),
+    # mixed precision against uniform at the same size (mixe is 0.3 bits/param larger)
+    ("v2_hybrid_pchip_3b", "mixs_pchip_325"),
+    ("mixs_pchip_325", "v2_hybrid_pchip_4b"),
+    ("v2_hybrid_pchip_4b", "mixs_pchip_425"),
+    ("v2_hybrid_pchip_3b", "mixc_pchip_325"),
+    ("v2_hybrid_pchip_4b", "mixc_pchip_425"),
+    ("mixs_pchip_425", "mixc_pchip_425"),
+    ("v2_hybrid_pchip_4b", "mixp_pchip_425"),
+    ("mixc_pchip_425", "mixp_pchip_425"),
+    ("v2_hybrid_pchip_5b", "mixc_pchip_525"),
+    ("v2_hybrid_pchip_6b", "mixc_pchip_525"),
+    ("gptq_hybrid_pchip_5b", "mixc_pchip_525"),
+    ("v2_hybrid_pchip_4b", "mixs_pchip_425_demoted"),
+    ("v2_hybrid_pchip_4b", "mixs_pchip_425_upgraded"),
+    ("mixs_pchip_425", "mixe_pchip_450"),
+    ("v2_hybrid_pchip_5b", "mixe_pchip_450"),
+    ("v2_hybrid_pchip_5b", "mixs_pchip_525"),
+    ("v2_hybrid_dct16_5b", "mixs_pchip_525"),
+    ("v2_hybrid_pchip_6b", "mixs_pchip_525"),
+    ("gptq_hybrid_pchip_4b", "mixs_pchip_425"),
+    ("gptq_hybrid_pchip_4b", "mixs_pchip_425_gptq"),
+    ("mixs_pchip_425", "mixs_pchip_425_gptq"),
+    ("v2_hybrid_pchip_5b", "mixs_pchip_425_gptq"),
+    ("gptq_hybrid_pchip_5b", "mixs_pchip_425_gptq"),
+    ("gptq_hybrid_pchip_5b", "mixs_pchip_525"),
 )
 
 
@@ -310,22 +378,138 @@ def tok_decode(src_dir: Path, ids: torch.Tensor) -> str:
 
 
 def encode_one(src_dir: Path, archive: Path, cfg: CodecConfig, hessian_cache: Path,
-                calib_dtype: torch.dtype) -> float:
+                calib_dtype: torch.dtype, bit_plan: dict[str, int] | None = None) -> float:
     """Encode one archive (collecting calibration statistics first if it compensates); seconds."""
     if cfg.compensate == "none":
         t0 = time.perf_counter()
-        encode_safetensors_model(src_dir, archive, cfg, device="cpu", compute_metrics=False)
+        encode_safetensors_model(src_dir, archive, cfg, device="cpu", compute_metrics=False, bit_plan=bit_plan)
         return time.perf_counter() - t0
     # The statistics are collected once and kept for every compensated archive; the first
     # one pays for them, so its encode time includes the calibration passes.
     t0 = time.perf_counter()
     encode_safetensors_model(
         src_dir, archive, cfg, device="cpu", compute_metrics=False,
-        hessian_cache=hessian_cache, calibration_dtype=calib_dtype, keep_hessians=True,
+        hessian_cache=hessian_cache, calibration_dtype=calib_dtype, keep_hessians=True, bit_plan=bit_plan,
     )
     elapsed = time.perf_counter() - t0
     print(f"[bench] encoded {archive.stem}: {archive.stat().st_size / 2**30:.2f} GiB in {elapsed:.0f}s", flush=True)
     return elapsed
+
+
+def matrix_names(src_dir: Path) -> list[str]:
+    source = open_model_source(src_dir)
+    try:
+        return [n for n, shape in source.tensor_shapes.items() if len(shape) == 2]
+    finally:
+        getattr(source, "close", lambda: None)()
+
+
+def sensitivities_for(src_dir: Path, out_dir: Path, base_cfg: CodecConfig, widths: tuple[int, ...],
+                      hessian_cache: Path, calib_dtype: torch.dtype):
+    """The measured output-error profile of every matrix, cached in OUT_DIR (one calibration pass per model)."""
+    cache = out_dir / f"sensitivity_{base_cfg.hybrid_sub_codec}_{'-'.join(str(w) for w in widths)}_output_error.json"
+    if cache.exists():
+        document = json.loads(cache.read_text())
+        return sensitivities_from_json(document["sensitivities"]), document["measured"]
+    profiles, measured = measure_sensitivities(
+        src_dir, base_cfg, bit_widths=widths, hessian_cache=hessian_cache, calibration_dtype=calib_dtype,
+    )
+    cache.write_text(json.dumps({"measured": measured, "sensitivities": sensitivities_to_json(profiles)}, indent=2))
+    return profiles, measured
+
+
+def in_context_profiles(profiles: list, probe_path: Path, base: int, pool: str = "band") -> tuple[list, dict[str, Any]]:
+    """The output-error profile revalued with in-context marginals: a profile in nats.
+
+    `probe_bit_sensitivity.py --context BASE` measured, for every (projection, band) group,
+    the NLL change of moving the whole group from BASE bits to each other width with the rest
+    of the model at BASE. A matrix takes its share of its group's change in proportion to its
+    share of the group's change in output error: below BASE the slope is the demotion's, at or
+    above it the pooled upgrades'. A demotion measured as a gain is noise around zero and gets
+    a quarter of the median demotion slope; an upgrade measured as a loss gets no slope.
+    `pool="type"` estimates one pair of slopes per projection from all its bands (14 numbers
+    instead of 56), which leaves the planner less noise to chase.
+    """
+    document = json.loads(probe_path.read_text())
+    if document.get("context_bits") != base:
+        raise SystemExit(f"{probe_path}: measured around {document.get('context_bits')} bits, not {base}")
+    error = {p.name: p.output_error for p in profiles}
+    groups: dict[str, list[dict]] = {}
+    for row in document["rows"]:
+        if row["bits"] in error[row["names"][0]]:  # a width the profile did not measure is not planned
+            groups.setdefault(row["label"], []).append(row)
+    if not groups or any(not any(row["bits"] > base for row in rows) and not any(row["bits"] < base for row in rows)
+                         for rows in groups.values()):
+        raise SystemExit(f"{probe_path}: no measured width on either side of {base} bits for some group")
+    marginals: dict[str, dict[str, Any]] = {}
+    pooled: dict[str, dict[bool, tuple[float, float]]] = {}
+    for label, rows in groups.items():
+        key = label.split(" layers")[0] if pool == "type" else label
+        for row in rows:
+            marginals.setdefault(label, {})[str(row["bits"])] = {"delta_nll": row["delta_nll"], "se": row["se"]}
+            if not row["output_error_change"]:
+                continue
+            below = row["bits"] < base
+            weight = (row["output_error_change"] / row["se"]) ** 2
+            num, den = pooled.setdefault(key, {}).get(below, (0.0, 0.0))
+            pooled[key][below] = (num + weight * row["nats_per_unit_error"], den + weight)
+    slopes = {key: (stats.get(True, (0.0, 0.0))[0] / max(stats.get(True, (0.0, 0.0))[1], 1e-300),
+                    stats.get(False, (0.0, 0.0))[0] / max(stats.get(False, (0.0, 0.0))[1], 1e-300))
+              for key, stats in pooled.items()}
+    typical = statistics.median(max(down, 0.0) for down, _ in slopes.values())
+    out = []
+    for label, rows in groups.items():
+        down, up = slopes[label.split(" layers")[0] if pool == "type" else label]
+        down = typical / 4 if down <= 0 else down
+        up = max(up, 0.0)
+        slopes[label] = (down, up)
+        for name in rows[0]["names"]:
+            out.append(TensorSensitivity(name, next(p.params for p in profiles if p.name == name), {
+                b: (down * e if b <= base else down * error[name][base] + up * (e - error[name][base]))
+                for b, e in error[name].items()}))
+    calibration = {"probe": probe_path.name, "context_bits": base, "text": document["text"], "pool": pool,
+                   "slopes": {k: {"demotion": v[0], "upgrade": v[1]} for k, v in slopes.items()},
+                   "marginals": marginals}
+    return out, calibration
+
+
+def planned_config(name: str, src_dir: Path, out_dir: Path, hessian_cache: Path,
+                   calib_dtype: torch.dtype) -> tuple[CodecConfig, dict[str, int], dict]:
+    """The config, the {tensor: bits} plan and a description of it for a mixed-precision name."""
+    spec = PLANNED_CONFIGS[name]
+    cfg = CONFIGS[spec["base"]]
+    if spec.get("compensate"):
+        cfg = replace(cfg, compensate=spec["compensate"])
+    if spec["planner"] == "edge":
+        plan = edge_layer_plan(matrix_names(src_dir), base_bits=cfg.bits, fine_bits=spec["fine"],
+                               first=spec["first"], last=spec["last"])
+        return cfg, plan, describe_plan(plan)
+    # Plan without compensation, on the same calibration blocks as the compensated archives.
+    plan_cfg = replace(cfg, compensate="none", calibration_samples=CALIB_SAMPLES)
+    profiles, measured = sensitivities_for(src_dir, out_dir, plan_cfg, spec["widths"], hessian_cache, calib_dtype)
+    raw = profiles
+    calibration = None
+    if spec["planner"] == "in_context":
+        # The marginals were measured around the context width; the plan's budget can be lower.
+        context = spec.get("context", cfg.bits)
+        profiles, calibration = in_context_profiles(profiles, out_dir / "probe_in_context.json", context,
+                                                    spec.get("pool", "band"))
+    plan = plan_bit_widths(profiles, budget_bytes=budget_for_average(profiles, spec["budget"]))
+    if spec["planner"] == "split":
+        # One half of that plan on its own, everything else at the base width: which half of
+        # the plan the measured NLL follows.
+        keep = spec["keep"]
+        plan = {n: (b if (b < cfg.bits) == (keep == "demotions") else cfg.bits) for n, b in plan.items()}
+    info = describe_plan(plan, profiles)
+    info["budget_bits_per_param"] = spec["budget"]
+    info["measured"] = measured
+    info["calibration"] = calibration
+    # The proxy's prediction for uniform widths, to compare with the measured dNLL of the
+    # uniform archives: how far the proxy can be trusted, relative to its own scale.
+    uniform = {str(b): expected_error({p.name: b for p in profiles}, profiles) for b in spec["widths"]}
+    info["uniform_expected_output_error"] = uniform
+    info["relative_to_uniform"] = {b: info["expected_output_error"] / e for b, e in uniform.items()}
+    return cfg, plan, info
 
 
 def main() -> int:
@@ -365,7 +549,9 @@ def main() -> int:
             archive = out_dir / f"{name}.waeq"
             if archive.exists():
                 continue
-            encode_one(src_dir, archive, CONFIGS[name], hessian_cache, calib_dtype)
+            cfg, bit_plan, _ = (planned_config(name, src_dir, out_dir, hessian_cache, calib_dtype)
+                                if name in PLANNED_CONFIGS else (CONFIGS[name], None, None))
+            encode_one(src_dir, archive, cfg, hessian_cache, calib_dtype, bit_plan=bit_plan)
         return 0
 
     print(f"[bench] source={src_dir.name} dtype={args.dtype} eval_tokens={n_eval_tokens}", flush=True)
@@ -386,11 +572,16 @@ def main() -> int:
             r = results[name]
             print(f"{name:22s} (cached) ppl={r['ppl']:.4f}", flush=True)
             continue
-        cfg = CONFIGS[name]
+        bit_plan, plan_info = None, None
+        if name in PLANNED_CONFIGS:
+            cfg, bit_plan, plan_info = planned_config(name, src_dir, out_dir, hessian_cache, calib_dtype)
+            print(f"[bench] {name}: {plan_info['tensors_per_width']}", flush=True)
+        else:
+            cfg = CONFIGS[name]
         archive = out_dir / f"{name}.waeq"
         enc_sec = float("nan")
         if not archive.exists() and not args.skip_encode:
-            enc_sec = encode_one(src_dir, archive, cfg, hessian_cache, calib_dtype)
+            enc_sec = encode_one(src_dir, archive, cfg, hessian_cache, calib_dtype, bit_plan=bit_plan)
         lm = EquationCausalLM.from_waeq(archive, device="cpu", dtype=dtype, tokenizer_path=str(src_dir),
                                         residency=args.residency)
         lm.set_weight_caching(True)
@@ -429,6 +620,8 @@ def main() -> int:
             "tokens_per_sec": gen.tokens_per_sec,
             "encode_sec": enc_sec,
             "compensation": manifest.summary_metrics.get("compensation"),
+            "bit_allocation": ({**manifest.summary_metrics["bit_allocation"], "description": plan_info}
+                               if "bit_allocation" in manifest.summary_metrics else None),
         }
         results_path.write_text(json.dumps(results, indent=2))
         print(f"{name:22s} {archive.stat().st_size / 2**20:8.1f} {manifest.compression_ratio:5.2f}x "
@@ -436,6 +629,35 @@ def main() -> int:
               f"{eq_ppl.perplexity / src_ppl:5.3f}x {delta_nll:+6.3f}±{delta_se:.3f} {mean_cos:8.4f} "
               f"{top1 * 100:5.1f}% {enc_sec:6.1f} {gen.tokens_per_sec:6.2f}", flush=True)
         print(f"   GEN: {gen.generated_text!r}", flush=True)
+
+    # How well the output-error proxy predicts the measured excess NLL. Its units are its
+    # own, so everything is a ratio: uniform widths relative to 4 bits, and each plan relative
+    # to the uniform width of its base config.
+    predicted = next((r["bit_allocation"]["description"] for r in results.values()
+                      if isinstance(r, dict) and r.get("bit_allocation")
+                      and "uniform_expected_output_error" in (r["bit_allocation"]["description"] or {})), None)
+    uniform_names = {b: f"v2_hybrid_pchip_{b}b" for b in (3, 4, 5, 6)}
+    if predicted and all(n in results for n in uniform_names.values()):
+        p = predicted["uniform_expected_output_error"]
+        proxy: dict = {"relative_to_4_bits": {}, "plans": {}}
+        for b, name in uniform_names.items():
+            measured = results[name]["delta_nll"] / results["v2_hybrid_pchip_4b"]["delta_nll"]
+            proxy["relative_to_4_bits"][str(b)] = {"predicted": p[str(b)] / p["4"], "measured": measured}
+            print(f"[bench] proxy at {b} bits, relative to 4 bits: predicted {p[str(b)] / p['4']:.2f}x, "
+                  f"measured {measured:.2f}x", flush=True)
+        for name, r in results.items():
+            if not isinstance(r, dict) or not r.get("bit_allocation"):
+                continue
+            description = r["bit_allocation"]["description"] or {}
+            if "relative_to_uniform" not in description or "delta_nll" not in r:
+                continue
+            base = str(r["codec"]["bits"])
+            measured = r["delta_nll"] / results[uniform_names[int(base)]]["delta_nll"]
+            proxy["plans"][name] = {"budget_bits_per_param": description["budget_bits_per_param"],
+                                    "predicted": description["relative_to_uniform"][base], "measured": measured}
+            print(f"[bench] proxy for {name}, relative to uniform {base} bits: predicted "
+                  f"{description['relative_to_uniform'][base]:.2f}x, measured {measured:.2f}x", flush=True)
+        results["_proxy"] = proxy
 
     results["_paired"] = {}
     for base, other in PAIRS:

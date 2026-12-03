@@ -516,3 +516,174 @@ first GGUF merge copied Q and K rows unchanged, which is wrong for
 split-half-RoPE architectures; CI's first red run was a test importing across
 test modules. Both were fixed before anything after them was pushed.
 
+## Session 26 — 2026-12-02 — mixed precision: one bit width per matrix, and the proxy that had to be earned
+
+**A. What was registered before what.** The direction was Rose's ("I'd still
+like to continue with the next experiment; mixed precision"). The working
+assumption carried in was that a matrix's calibration output error, the
+quantity GPTQ minimises, ranks matrices the way it ranks rounding schemes. No
+prediction was written down for how much a plan would gain. Two expectations
+did not survive contact: that the output-error plan would beat uniform at
+equal size (it did not, at three budgets), and that the gradient-weighted proxy
+dropped earlier in the session was the worse of the two (its plan is the only
+one at exactly 4.25 bits/param that beat uniform). The third expectation, that
+the gain would be large, was also wrong, and section E gives the reason. All
+numbers are Qwen2.5-1.5B-Instruct on CPU in fp32 over the same 1,006 tokens as
+before (`results/v2_mixed_precision_qwen25-1.5b.json`).
+
+**B. What was built.** `waeq/bitplan.py`: the per-matrix output-error profile
+(`measure_sensitivities`, from the Hessians of `compensate.py`, no backward
+pass; 196 matrices at four widths in about five minutes with cached Hessians),
+a budgeted allocator (`plan_bit_widths`: a Lagrangian threshold and two
+climbs, each improved by pairwise exchanges; within 2% of brute force on random
+convex toys and 5% on non-convex ones), the first/last-layer heuristic
+(`edge_layer_plan`), and JSON in and out. The encoder takes
+`bit_plan={name: bits}` and passes a per-tensor config down the trajectory
+path (`sub_configs`), so a layer group can carry mixed widths; the manifest
+records the allocation. The container did not change: WAEQ0001 already stored
+`bits` per basis, which is why a mixed archive loads with the 0.3.0 decoder.
+CLI: `waeq plan-bits` (profile and plan, or `--first-layers/--last-layers`
+for the heuristic) and `waeq encode --bit-plan`.
+`benchmarks/probe_bit_sensitivity.py`: rounds a matrix or a group, on the fp32
+source or on top of a fully quantized model, and reports the paired NLL
+change. The allocator's near-optimality test caught two real bugs before any
+benchmark ran: the exchange gain had the demotion's harm sign-flipped, so
+every swap and its mirror looked like gains and the search ping-ponged
+forever, and the demotion climb could return a plan over budget.
+
+**C. The output-error proxy predicts the uniform curve and no plan.** The
+profile summed over the model, relative to 4 bits: 3.62 / 1 / 0.26 / 0.06 for
+3-6 bits. Measured uniform excess NLL, same order: 3.42 / 1 / 0.29 / 0.05.
+That is a 10% proxy. The plans it builds under a byte budget are not:
+
+| Plan (nearest rounding) | b/p | dNLL vs source | vs uniform at that size (paired) |
+|---|---:|---:|---|
+| widths 3-6, budget 4.25 | 4.25 | +0.214 ± 0.027 | +0.008 ± 0.027 vs 4-bit |
+| widths 3-6, budget 5.25 | 5.25 | +0.094 ± 0.017 | +0.034 ± 0.019 vs 5-bit (1.7σ) |
+| widths 2-5, budget 3.25 | 3.22 | +1.586 ± 0.065 | **+0.882 ± 0.059 vs 3-bit** (PPL ×4.88 against ×2.02) |
+| the same 4.25 plan with GPTQ | 4.25 | +0.190 ± 0.022 | +0.050 ± 0.021 vs GPTQ 4-bit |
+
+The proxy promised 0.49x, 0.46x and 0.48x the error of the uniform encoding at
+the same size. Splitting the 4.25 plan in two located the error in both
+halves: the 53 demoted matrices alone (everything else 4 bits) cost +0.102 ±
+0.024 against a predicted +0.018, and the 69 upgraded matrices alone delivered
+-0.075 ± 0.020 against a predicted -0.123. The halves add up (+0.027
+implied for the whole by the two measurements, +0.008 ± 0.027 measured),
+so this is a ranking error, not an interaction between the halves.
+
+**D. Why: two things the per-layer error cannot see, and one it sees badly.**
+Probes on the fp32
+model, WikiText-103 validation (4,088 tokens, disjoint from the evaluation
+passages), each row rounding one group of matrices and nothing else. NLL cost
+of one unit of proxy error, layers 6-23, at 3 and at 4 bits:
+
+| Projection | 3 bits | 4 bits |
+|---|---:|---:|
+| `o_proj` | 2.0e-4 | 4.2e-4 |
+| `v_proj` | 2.1e-4 | 1.6e-4 |
+| `down_proj` | 1.3e-4 | 1.2e-4 |
+| `k_proj` | 1.2e-4 | (noise) |
+| `up_proj` | 3.5e-5 | 2.1e-5 |
+| `q_proj` | 2.4e-5 | 2.7e-5 |
+| `gate_proj` | 1.7e-5 | 1.5e-5 |
+
+- **Units.** The proxy is measured in each matrix's own output units. For
+  `o_proj` and `down_proj` that output is the residual stream; for `v_proj` it
+  is one linear map away. For `gate`, `up`, `q`, `k` the error is a
+  pre-activation that must pass through the gating nonlinearity, the softmax
+  and the block's output projection before it reaches anything the loss sees,
+  and it arrives 4-15x weaker. The proxy holds 69% of the 4-bit error in
+  `gate`/`up` and so buys bits for them with `down_proj` and `o_proj`. Every
+  failing plan has the same shape: the 5.25 plan puts 16 `down_proj` at 3 bits
+  while 83 of the 84 `q`/`k`/`v` sit at 5-6; the 3.25 plan puts 22 `o_proj` and 22
+  `down_proj` at 2 bits.
+- **Depth.** For `down`, `gate`, `up` and `o`, a unit costs 2-7x less in
+  layers 1-5 and 24-27 than in the middle (e.g. `down_proj` 4.2e-5 against
+  1.3e-4 at 3 bits; `gate_proj` 3.7e-6 against 1.7e-5). The proxy's top two
+  matrices, layer 1 `gate_proj` and `up_proj` (7.7% and 5.9% of its total),
+  cost -0.0004 ± 0.0019 and +0.0024 ± 0.0020 nats when rounded alone to 3
+  bits. The 4.25 plan gave both of them 6 bits.
+- **Context, a smaller effect than expected.** With everything at 4 bits,
+  the cost of the 4.25 plan's demotions is estimated at 0.057 nats on
+  WikiText from the in-context marginals and 0.044 from the clean-model
+  probes, against +0.102 measured on the evaluation text (1.9x more
+  sensitive than WikiText at 4 bits). So the raw proxy's 6x error on those
+  demotions is units and depth; context adds about a third. What the clean
+  model cannot price at all is an upgrade (5 and 6 bits), whose benefit per
+  matrix is at the noise floor there; section E measures it in context.
+
+The gradient-weighted proxy from earlier in the session (diagonal output
+Fisher, dropped because the gradient at a converged model is tiny and uneven
+across depth) happens to avoid the worst of the units error: its plan keeps
+`k`/`v` at 6 and `o` at 5 almost everywhere and takes its bits from
+`gate`/`up`/`down` in layers 10-20. It measured -0.063 ± 0.026 against uniform 4-bit, -0.065 ± 0.023
+against the context-calibrated plan below and -0.071 ± 0.024 against the raw
+plan. That it works is a measurement; why it works is not understood, and
+with GPTQ on top it gains nothing (+0.001 ± 0.019 against GPTQ alone).
+
+**E. Measuring in context makes the model predictive, not the plans good.**
+With the whole model at 4 bits (uniform excess on this text: +0.108 ± 0.010;
+3 bits +0.538, 5 bits +0.039, 6 bits +0.011), each (projection, layer band)
+group was moved to 3, 5 and 6 bits: 84 forward passes, about 35 minutes.
+Revaluing the profile with those marginals (a demotion slope and an upgrade
+slope per group) predicts every plan that had already been measured:
+
+| | predicted | measured |
+|---|---:|---:|
+| demotions only / upgrades only (rel. to uniform 4) | 1.51 / 0.58 | 1.49 / 0.63 |
+| raw 4.25 plan / raw 5.25 plan | 1.09 / 0.31 | 1.04 / 0.46 |
+| gradient-weighted 4.25 / 5.25 | 0.69 / 0.19 | 0.69 / 0.19 |
+| first/last-layer heuristic (4.49 b/p) | 0.72 | 0.66 |
+
+The plan that minimises this model promised 0.51x uniform 4-bit and measured
++0.003 ± 0.024; at 5.25 it promised 0.39x and measured -0.002 ± 0.016. The
+marginals carry ±0.002-0.004 each and a planner selects the moves whose noise
+points its way, so the optimum of the model is worth less than any plan the
+model did not build. Pooling the marginals per projection (14 slopes instead
+of 56) recovers -0.034 ± 0.028, not a difference. The ceiling is low for a
+structural reason: the error falls about 4x per bit, so a budget-neutral swap
+gives up 3-4 units on the demoted matrix for one on the upgraded one, and in
+context every group's demotion to 3 costs 2-4x what its upgrade to 5 gains.
+At the 3-bit budget, where the raw proxy's plan is catastrophic, the
+context-calibrated plan (widths 2-5) is -0.094 ± 0.039 against uniform 3-bit
+(+0.609 against +0.703; perplexity ×1.84 against ×2.02), with 18 residual
+writers and 14 `gate`/`up`/`q` at 2 bits.
+
+**F. What works at 4-bit size.** Adding bits beats moving them. The first and
+last two decoder layers at 6 bits, everything else at 4 (4.49 b/p, 6% larger,
+a 45 s encode): **-0.070 ± 0.018** against uniform 4-bit, -0.003 ± 0.020
+against GPTQ (747 s). Choosing the raised matrices by the proxy's own ranking
+(69 matrices at 5-6 bits, 4.53 b/p) did no better: -0.075 ± 0.020. For
+Rose's target of 6-bit quality at 5-bit size, mixed precision adds nothing
+reliable: at 5.25 the best plans are -0.021 ± 0.015 (gradient-weighted) and
+-0.002 ± 0.016 (calibrated) against uniform 5-bit, and GPTQ at 5 bits is
+-0.030 ± 0.015.
+
+**G. The 3-bit question, with numbers.** On this 1.5B, uniform 3-bit is
++0.703 ± 0.049 nats (perplexity ×2.02); GPTQ does nothing (Session 25); taking
+bits from the residual stream to fund it is catastrophic; the best plan found
+is -0.094 ± 0.039. The error of the page codec keeps falling 4x per bit down
+to 1 bit (E2/E3 = 3.9, 3.8, 4.4 on three matrices), so the codec is not what
+runs out at 3 bits; the model is. In the AWQ paper's tables, plain INT3-g128
+rounding takes OPT-1.3B from perplexity 14.6 to 119.0 and LLaMA-7B from 5.68
+to 7.01, GPTQ on LLaMA-7B is worse than rounding (8.81), and keeping 1% of
+weights in FP16 takes OPT-6.7B from 23.5 to 11.4 against 10.9 for FP16. Our
+1.5B at ×2.02 sits where a 1-7B model sits for scalar post-training
+quantization, and the 3-bit class for this codec will be decided by model
+size and by outliers, not by the curve.
+
+**H. State of the tree.** 226 CPU tests pass; CI on Python 3.11 and 3.12 is
+green. New: `bitplan.py`, `benchmarks/probe_bit_sensitivity.py`, `plan-bits`,
+`encode --bit-plan`. The GPTQ 5-bit archive of the 1.5B is on Hugging Face
+since Session 25 I was written
+(`auRose94/Qwen2.5-1.5B-Instruct-waeq-gptq-pchip-5bit`, tag `v0.4.0`). No
+mixed-precision archive is published: the one that beats uniform is 6% larger
+than the 4-bit archive and no better than the GPTQ archive already there.
+Corrections to the session's own record: the first allocator (before the
+tests caught it) could loop forever and return over-budget plans; the
+"expected loss increase" of the first `plan-bits` output was the proxy's
+value in its own units and never a prediction of nats; and the Hessian cache
+path used by the early runs is on a USB drive that re-enumerated mid-session
+(`/dev/sdb` became `/dev/sde`, nothing lost), which is noted here only so
+that a reader of the bench logs does not take the I/O errors for a result.
+

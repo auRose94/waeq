@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from collections import Counter
 from dataclasses import dataclass, replace
 
 import torch
@@ -103,6 +104,19 @@ def _prepare_compensator(
     return config, Compensator(config, store, drop_after_use=not keep_hessians)
 
 
+def _check_bit_plan(bit_plan: Mapping[str, int], names: Sequence[str]) -> dict[str, int]:
+    """Validate a {tensor name: bits} plan against the tensors being encoded."""
+    unknown = sorted(set(bit_plan) - set(names))
+    if unknown:
+        raise ValueError(f"the bit plan names {len(unknown)} tensors that are not being encoded, e.g. {unknown[:3]}")
+    plan = {}
+    for name, bits in bit_plan.items():
+        if not isinstance(bits, int) or isinstance(bits, bool) or not 1 <= bits <= 8:
+            raise ValueError(f"bit plan for {name!r} must be an integer in 1..8, got {bits!r}")
+        plan[name] = int(bits)
+    return plan
+
+
 def _encode_page_tensor(
     name: str,
     tensor: torch.Tensor,
@@ -182,6 +196,7 @@ def encode_safetensors_model(
     keep_hessians: bool = False,
     workers: int | None = 1,
     prefetch: bool = True,
+    bit_plan: Mapping[str, int] | None = None,
 ) -> EncodeReport:
     """Stream an F16 SafeTensors model into a standalone .waeq equation archive.
 
@@ -211,6 +226,9 @@ def encode_safetensors_model(
             column loop wants all of torch's threads), so `workers` only preloads there.
         prefetch: With workers > 1, load the next trajectory group's tensors in a
             background thread while the current group encodes.
+        bit_plan: Mixed precision: {tensor name: bits} for matrices to encode at a width
+            other than `config.bits`. Each layer of a trajectory keeps its own width in the
+            archive, so nothing else changes. See `waeq.bitplan` for planning one.
 
     Returns:
         EncodeReport containing the finalized ModelManifest and per-item metrics.
@@ -242,6 +260,10 @@ def encode_safetensors_model(
         traj_groups, standalone_names = group_layer_tensors(shapes, min_dim=2)
     else:
         traj_groups, standalone_names = {}, sorted(shapes)
+    plan = _check_bit_plan(bit_plan, list(shapes)) if bit_plan else {}
+
+    def _config_for(name: str) -> CodecConfig:
+        return replace(config, bits=plan[name]) if name in plan else config
 
     num_workers = resolve_workers(workers)
     prefetcher = _GroupPrefetcher(source, device) if num_workers > 1 and prefetch else None
@@ -267,7 +289,10 @@ def encode_safetensors_model(
                     prefetcher.request([name for _, name in group_items[group_i + 1][1]])
             else:
                 tensors = [source.get_tensor(name, device=device) for name in member_names]
-            sub_kwargs = compensator.trajectory_kwargs(member_names, tensors) if compensator is not None else None
+            sub_configs = [_config_for(n) for n in member_names] if plan else None
+            sub_kwargs = (
+                compensator.trajectory_kwargs(member_names, tensors, sub_configs) if compensator is not None else None
+            )
             with torch_thread_pool(pool_workers) as executor:
                 if config.codec == "hybrid":
                     blob = encode_hybrid_trajectory(
@@ -276,11 +301,12 @@ def encode_safetensors_model(
                         config,
                         layer_indices=layer_indices,
                         sub_kwargs=sub_kwargs,
+                        sub_configs=sub_configs,
                         executor=executor,
                     )
                 else:
                     blob = encode_trajectory(group_name, tensors, config, layer_indices=layer_indices)
-            del sub_kwargs
+            del sub_kwargs, sub_configs
             writer.add_blob(blob, kind="trajectory", member_names=member_names)
 
             if compute_metrics:
@@ -313,9 +339,12 @@ def encode_safetensors_model(
             if _should_passthrough(name, tuple(tensor.shape), config):
                 blob = encode_passthrough(name, tensor, config)
             else:
-                page_kwargs = compensator.page_kwargs(name, tensor) if compensator is not None else {}
+                tensor_config = _config_for(name)
+                page_kwargs = (
+                    compensator.page_kwargs(name, tensor, tensor_config) if compensator is not None else {}
+                )
                 with torch_thread_pool(pool_workers) as executor:
-                    blob = _encode_page_tensor(name, tensor, config, executor, **page_kwargs)
+                    blob = _encode_page_tensor(name, tensor, tensor_config, executor, **page_kwargs)
             writer.add_blob(blob, kind="tensor")
 
             if compute_metrics:
@@ -346,6 +375,11 @@ def encode_safetensors_model(
     summary_metrics = summarize_tensor_metrics(metrics_list)
     if compensator is not None:
         summary_metrics["compensation"] = compensator.summary()
+    if plan:
+        summary_metrics["bit_allocation"] = {
+            "bits": dict(sorted(plan.items())),
+            "tensors_per_width": {str(b): n for b, n in sorted(Counter(plan.values()).items())},
+        }
     manifest = writer.finalize(output_path, summary_metrics=summary_metrics)
     elapsed = time.perf_counter() - t0
     return EncodeReport(

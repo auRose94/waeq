@@ -1,7 +1,8 @@
 """Pluggable equation codec registry for Weights-as-Equations."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
@@ -94,22 +95,27 @@ def encode_trajectory(
     *,
     layer_indices: list[int] | None = None,
     sub_kwargs: Callable[[int], dict[str, Any]] | None = None,
+    sub_configs: Sequence[CodecConfig] | None = None,
+    executor: "ThreadPoolExecutor | None" = None,
 ) -> EncodedBlob:
     """Dispatch cross-layer trajectory encoding to the registered trajectory codec.
 
     `sub_kwargs(k)` returns extra keyword arguments for the page codec of basis tensor k
-    (level indices from error compensation); only the identity spline hybrid supports it.
+    (level indices from error compensation) and `sub_configs[k]` its configuration (mixed
+    precision); only the identity spline hybrid supports them. `executor` is the worker
+    pool of the page codecs.
     """
     if config.codec not in TRAJECTORY_CODECS:
         raise ValueError(
             f"Unknown trajectory codec: {config.codec!r}. Available: {list(TRAJECTORY_CODECS)}"
         )
     encoder = TRAJECTORY_CODECS[config.codec]
-    if sub_kwargs is None:
-        return encoder(group_name, tensors, config, layer_indices=layer_indices)
     if config.codec != "hybrid":
-        raise ValueError(f"{config.codec} has no page codec to compensate")
-    return encoder(group_name, tensors, config, layer_indices=layer_indices, sub_kwargs=sub_kwargs)
+        if sub_kwargs is not None or sub_configs is not None or executor is not None:
+            raise ValueError(f"{config.codec} has no page codec to compensate")
+        return encoder(group_name, tensors, config, layer_indices=layer_indices)
+    return encoder(group_name, tensors, config, layer_indices=layer_indices, sub_kwargs=sub_kwargs,
+                   sub_configs=sub_configs, executor=executor)
 
 
 __all__ = [
