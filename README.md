@@ -86,6 +86,19 @@ Nearest rounding treats every weight alike, but a linear layer's output error is
 - **The layer-level objective does not rank variants the way the model does.** GPTQ cuts every layer's calibration output error to 0.22-0.28x of nearest rounding (5.6-6.6 dB), at 3, 4 and 5 bits alike, and activation order has the *best* figure (0.218 against 0.260) while giving the *worse* NLL. So the per-layer surrogate cannot be used to choose between variants; only the end-to-end paired NLL can.
 - Encoding is slower: about 9-10x nearest rounding on CPU (450-540 s against 47-112 s for this 1.5B model), plus about five minutes once for the calibration passes. The Hessians can be cached (`--hessian-cache`) and reused by every archive of the same model, and are deleted after use unless `keep_hessians=True` is passed to the Python API.
 
+### Threading: `--workers`
+
+`waeq encode --workers N` (and `workers=N` in the API) fits the pages of each tensor in chunks on a pool of N threads, each pinned to one torch thread, while a background thread preloads the next layer group; `waeq generate --workers N` does the same for weight synthesis. `workers=1` (the default) is the original whole-tensor path. The archive is byte-identical for every worker count: 3 configs of the 1.5B model re-encoded at 12 workers on the merged code reproduce the published archives' payload SHA-256 (`0602f64f`, `bff97645`, `0917da0a`), and the tests cover chunked-against-whole equality across codecs, bit widths, shapes and chunk sizes.
+
+| Config (Qwen2.5-1.5B-Instruct) | Workers | Encode wall | Peak RSS |
+|---|---:|---:|---:|
+| 6-bit PCHIP | 1 (32 torch threads) | 71.9 s | 11.1 GiB |
+| 6-bit PCHIP | 32 | 63.6 s | 3.5 GiB |
+| 4-bit block-DCT | 1 (32 torch threads) | 46.4 s | 11.1 GiB |
+| 4-bit block-DCT | 32 | 37.5 s | 3.5 GiB |
+
+The honest reading (`results/v2_threading_qwen25-1.5b.json` has every run): the page fit already used every core through torch's own intra-op threads, so the pool buys **1.1-1.2x at a full core count and parity at 12-16 workers**, not a multiple. What it does buy is memory: chunking holds one chunk's worth of pages instead of the whole tensor's intermediate arrays, **3.5x less peak RSS**, and the prefetch keeps a group encoding while the next one loads. A compensated archive always takes the whole-tensor path (its column loop wants all of torch's threads), so for `--compensate` the workers only preload.
+
 
 ### Full model: Qwen2.5-32B
 
@@ -225,7 +238,7 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 - **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size); with it off, every forward re-synthesizes. There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
 - **CPU-only validation.** The GPU synthesis path exists and has a parity test, but this round of measurements is CPU because of the host ROCm problem.
 - **Dense causal LMs only at run time.** MoE and multimodal checkpoints (GLM-5.3-Flash, Qwen3.5) encode, because grouping is by (role, shape), but `EquationCausalLM` only replaces a standard CausalLM.
-- **Encoder memory.** The encoder holds the finished payload in RAM until the archive is finalized and loads a whole layer group at once, so a 32B model needs tens of GB (59-70 GB observed during these encodes) and the 321B MoE would not fit.
+- **Encoder memory.** The encoder holds the finished payload in RAM until the archive is finalized and loads a whole layer group at once, so a 32B model needs tens of GB (59-70 GB observed during these encodes, before `--workers` existed; `--workers` cut the 1.5B peak 3.5x but has not been measured on the 32B) and the 321B MoE would not fit either way.
 - **BF16 sources become FP16.** Lossless paths round BF16 weights to FP16 (exact in the normal range; values below 6e-5 lose mantissa bits, above 65504 clip).
 
 ## Corrections to the first draft of this README
@@ -271,11 +284,14 @@ waeq eval /path/to/hf-model model.waeq --text "The quick brown fox..."
 # 6. Benchmark every tensor codec side by side on a few tensors
 waeq bench /path/to/hf-model --max-tensors 8
 
-# 7. Encode with error compensation (calibrates on WikiText-103 validation; needs `datasets`)
+# 7. Encode with a worker pool: byte-identical archive, about 3.5x less peak memory
+waeq encode /path/to/hf-model model.waeq --codec hybrid --hybrid-sub-codec spline_quantile --bits 6 --workers 32
+
+# 8. Encode with error compensation (calibrates on WikiText-103 validation; needs `datasets`)
 waeq encode /path/to/hf-model model-gptq.waeq --codec hybrid --hybrid-sub-codec spline_quantile --bits 5 \
     --compensate gptq --hessian-cache /tmp/hessians
 
-# 8. GGUF in and out
+# 9. GGUF in and out
 waeq gguf-info model.q8_0.gguf
 waeq export-gguf model.waeq model.gguf --like reference.gguf --type IQ4_NL --type-per token_embd=Q8_0
 ```
@@ -287,7 +303,7 @@ from waeq import CodecConfig, EquationCausalLM, encode_safetensors_model
 from waeq.codecs import calibrate_trajectory_x_spots
 
 cfg = CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=6, page_size=512)
-report = encode_safetensors_model("/path/to/hf-model", "model.waeq", cfg)
+report = encode_safetensors_model("/path/to/hf-model", "model.waeq", cfg, workers=32)   # workers=1: sequential
 print(f"{report.manifest.compression_ratio:.2f}x smaller ({report.manifest.bits_per_param:.2f} bits/param)")
 
 with EquationCausalLM.from_waeq("model.waeq", verify_checksum=True) as lm:
@@ -337,7 +353,7 @@ src/waeq/
   container.py         WAEQ0001 binary format with random access and SHA-256
   safetensors_io.py    lazy HF/SafeTensors reader (sharded, blockwise FP8) + layer grouping
   compensate.py        GPTQ-style error feedback, importance-weighted codebooks, calibration statistics
-  encoder.py           checkpoint -> .waeq pipeline
+  encoder.py           checkpoint -> .waeq pipeline (worker pool, group prefetch, compensation hooks)
   sources.py           opens a SafeTensors directory or a GGUF file behind one interface
   gguf.py              GGUF reader, dequantizers, HF<->GGUF tensor names, RoPE row layout
   gguf_writer.py       GGUF writer and quantizers (F32/F16/BF16/Q8_0/Q4_0/Q4_1/IQ4_NL)

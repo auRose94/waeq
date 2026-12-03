@@ -1,0 +1,201 @@
+{
+  "_meta": {
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "what": "encode wall time (compute_metrics off) and peak RSS by worker count; payload SHA-256 prefix of the archive against the published 0.3.0 encodes",
+    "machine": "AMD Strix Halo, 32 cores, CPU only; load average is the 1-minute figure at the start of the run (other jobs were sharing the machine, most in the 'before the merge' rows)",
+    "torch_threads": "OMP_NUM_THREADS of the process; workers=1 uses torch's intra-op threads over that many cores, a worker pool pins each worker to one thread",
+    "reading": "byte-identical archives at every worker count; peak memory 3.1-3.5x lower with the pool; 1.1-1.2x faster at 32 workers, parity at 12-16, slower under heavy co-tenant load"
+  },
+  "runs": [
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 1,
+      "torch_threads": 12,
+      "encode_sec": 81.6,
+      "peak_rss_gib": 11.1,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 12,
+      "torch_threads": 12,
+      "encode_sec": 94.7,
+      "peak_rss_gib": 3.19,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 32,
+      "torch_threads": 12,
+      "encode_sec": 63.6,
+      "peak_rss_gib": 3.52,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6-9",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 1,
+      "torch_threads": 32,
+      "encode_sec": 71.9,
+      "peak_rss_gib": 11.1,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~9",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 16,
+      "torch_threads": 16,
+      "encode_sec": 78.9,
+      "peak_rss_gib": 3.19,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 1,
+      "torch_threads": 12,
+      "encode_sec": 51.8,
+      "peak_rss_gib": 11.14,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 12,
+      "torch_threads": 12,
+      "encode_sec": 59.7,
+      "peak_rss_gib": 3.02,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 32,
+      "torch_threads": 12,
+      "encode_sec": 37.5,
+      "peak_rss_gib": 3.47,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~6-9",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 1,
+      "torch_threads": 32,
+      "encode_sec": 46.4,
+      "peak_rss_gib": 11.13,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~9",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 16,
+      "torch_threads": 16,
+      "encode_sec": 49.8,
+      "peak_rss_gib": 3.14,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "merged 0.4.0",
+      "load_average": "~5",
+      "config": "v1_hybrid_cheb_4b",
+      "workers": 12,
+      "torch_threads": 12,
+      "encode_sec": null,
+      "peak_rss_gib": null,
+      "payload_sha256_prefix": "0917da0a65c030e9"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 1,
+      "torch_threads": 12,
+      "encode_sec": 106.2,
+      "peak_rss_gib": 9.15,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 4,
+      "torch_threads": 12,
+      "encode_sec": 178.0,
+      "peak_rss_gib": 3.09,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 8,
+      "torch_threads": 12,
+      "encode_sec": 112.2,
+      "peak_rss_gib": 3.15,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_pchip_6b",
+      "workers": 12,
+      "torch_threads": 12,
+      "encode_sec": 93.1,
+      "peak_rss_gib": 3.12,
+      "payload_sha256_prefix": "0602f64f08392c71"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 1,
+      "torch_threads": 12,
+      "encode_sec": 49.3,
+      "peak_rss_gib": 9.34,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 4,
+      "torch_threads": 12,
+      "encode_sec": 112.2,
+      "peak_rss_gib": 2.83,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 8,
+      "torch_threads": 12,
+      "encode_sec": 71.3,
+      "peak_rss_gib": 2.93,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    },
+    {
+      "tree": "branch encoder-threading, before the merge",
+      "load_average": "20-30",
+      "config": "v2_hybrid_dct16_4b",
+      "workers": 12,
+      "torch_threads": 12,
+      "encode_sec": 58.1,
+      "peak_rss_gib": 2.94,
+      "payload_sha256_prefix": "bff976456b4efbd7"
+    }
+  ]
+}

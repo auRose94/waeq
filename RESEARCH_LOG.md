@@ -468,3 +468,51 @@ runs. The sizes are the hard part for GLM-5.3-Flash (321B): IQ4_NL is about
 memory, so the lever for that model is expert streaming (keeping attention,
 shared experts and the KV cache on the GPU and paging routed experts), which is
 a llama.cpp runtime property, not a format property.
+
+**H. Threading (Rose's idea: "configurable threading for future pages, so
+there's always a tensor working").** Built as `workers=N` on the encoder and
+the runtime. Pages are fitted in chunks on a pool of N threads, each pinned
+to one torch thread while the pool is open (and restored after), and with N
+> 1 a background thread preloads the next layer group. `workers=1` is the
+original code path, untouched. Two byte-equality traps were found on the
+way: `pack_bits` pads to byte boundaries per call, so chunk boundaries have
+to be aligned to whole bytes; and the whole-tensor monotonicity check that
+chooses searchsorted or brute-force assignment has to be re-derived per
+chunk on degenerate constant curves. With those fixed, every archive is
+byte-identical to the sequential one (3 configs of the 1.5B at 12 workers
+reproduce the published payload SHA-256; tests cover chunked-against-whole
+equality across codecs, bits, shapes and chunk sizes). Measured on the merged
+code with the machine otherwise quiet:
+
+| Config | Workers | Wall | Peak RSS |
+|---|---:|---:|---:|
+| 6-bit PCHIP | 1 (32 torch threads) | 71.9 s | 11.1 GiB |
+| 6-bit PCHIP | 32 | 63.6 s | 3.5 GiB |
+| 4-bit block-DCT | 1 (32 torch threads) | 46.4 s | 11.1 GiB |
+| 4-bit block-DCT | 32 | 37.5 s | 3.5 GiB |
+
+The reading, which is less than the idea hoped for: the page fit was already
+using every core through torch's intra-op threading, so the pool is worth
+1.1-1.2x at a full core count and parity at 12-16 workers (a run under heavy
+co-tenant load was even slower with 4 and 12 workers than without the pool).
+What it does buy is 3.5x less peak memory, because a chunk's intermediates
+replace the whole tensor's, and a group that keeps encoding while the next
+one loads. A compensated archive ignores the pool (its Python column loop
+wants all of torch's threads); the tests pin that the worker count cannot
+change one.
+
+**I. State of the tree.** `waeq` 0.4.0; 214 CPU tests pass; CI on Python 3.11
+and 3.12 is green. Public: https://github.com/auRose94/waeq (MIT), with five
+archives on Hugging Face (`auRose94/Qwen2.5-1.5B-Instruct-waeq-{pchip-6bit,
+dct-5bit,dct-4bit}`, `auRose94/Qwen2.5-32B-waeq-{pchip-6bit,dct-4bit}`),
+each verified by size and SHA-256 after upload; those archives are
+nearest-rounded 0.3.0 encodes, and the compensated ones are not uploaded.
+With Rose's approval the four 32B archives and the two GLM-5.3-Flash subset
+archives were deleted after the uploads verified (96 GB); their measurements
+stay in `results/`. New this session: `compensate.py`, `gguf.py`,
+`gguf_writer.py`, `sources.py`, `--compensate`, `--workers`, `gguf-info`,
+`export-gguf`, `generate --dtype bf16`. One correction to the record: the
+first GGUF merge copied Q and K rows unchanged, which is wrong for
+split-half-RoPE architectures; CI's first red run was a test importing across
+test modules. Both were fixed before anything after them was pushed.
+
