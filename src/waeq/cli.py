@@ -15,6 +15,8 @@ from waeq.codecs import ALL_CODECS
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.eval import benchmark_codecs_on_source, compare_source_vs_waeq
+from waeq.gguf import inspect_gguf
+from waeq.gguf_writer import WRITABLE_GGML_TYPES, export_waeq_to_gguf
 from waeq.runtime import EquationCausalLM
 from waeq.safetensors_io import SafeTensorsModelSource
 from waeq.types import CodecConfig
@@ -300,6 +302,79 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gguf_info(args: argparse.Namespace) -> int:
+    summaries = [inspect_gguf(p) for p in args.files]
+    if args.json:
+        payload = summaries[0] if len(summaries) == 1 else summaries
+        print(json.dumps(payload, indent=2))
+        return 0
+    for idx, info in enumerate(summaries):
+        if idx > 0:
+            print()
+        print(f"GGUF File: {info['path']} (v{info['version']}, {info['endian']}-endian, align={info['alignment']})")
+        print(f"  Architecture: {info['architecture']} (model_type={info['model_config'].get('model_type')})")
+        print(f"  File size:    {_fmt_bytes(info['file_bytes'])} (data offset {info['data_offset']})")
+        print(f"  Tensors:      {info['tensor_count']} ({info['total_params']:,} params, {_fmt_bytes(info['total_tensor_bytes'])})")
+        print(f"  KV entries:   {info['kv_count']}")
+        print("  Types:")
+        for tname, cnt in info["type_histogram"].items():
+            b = info["bytes_per_type"][tname]
+            print(f"    {tname:10s} {cnt:6d} tensors  {_fmt_bytes(b)}")
+        print("  KV summary (non-tokenizer):")
+        shown = 0
+        for k, v in info["kv_summary"].items():
+            if k.startswith("tokenizer."):
+                continue
+            print(f"    {k} = {v}")
+            shown += 1
+            if shown >= 20:
+                break
+        if info["sample_tensors"]:
+            print("  Sample tensors (GGUF -> HF):")
+            for s in info["sample_tensors"]:
+                print(
+                    f"    {s['gguf_name']} -> {s['hf_name']} "
+                    f"[{s['type']}, shape={tuple(s['torch_shape'])}, {_fmt_bytes(s['bytes'])}]"
+                )
+    return 0
+
+
+def _cmd_export_gguf(args: argparse.Namespace) -> int:
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _progress(name: str, done: int, total: int) -> None:
+        if not args.quiet:
+            print(f"[{done:4d}/{total:4d}] exported {name}", file=sys.stderr)
+
+    report = export_waeq_to_gguf(
+        args.archive,
+        args.output,
+        like_path=args.like,
+        tensor_type=args.type,
+        type_per=args.type_per,
+        device=device,
+        progress_cb=_progress,
+    )
+    summary = {
+        "output": report.output_path,
+        "tensor_count": report.tensor_count,
+        "total_params": report.total_params,
+        "file_bytes": report.file_bytes,
+        "type_counts": report.type_counts,
+        "elapsed_sec": round(report.elapsed_sec, 3),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Exported {args.archive} -> {report.output_path} in {report.elapsed_sec:.2f}s\n"
+            f"  Tensors:  {report.tensor_count} ({report.total_params:,} params)\n"
+            f"  File:     {_fmt_bytes(report.file_bytes)}\n"
+            f"  Types:    {report.type_counts}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="waeq",
@@ -398,6 +473,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--device", default=None)
     p_vf.add_argument("--json", action="store_true")
     p_vf.set_defaults(func=_cmd_verify)
+
+    # gguf-info
+    p_gi = sub.add_parser("gguf-info", help="Inspect GGUF file KV metadata, tensor types, and HF name mappings")
+    p_gi.add_argument("files", nargs="+", help="One or more .gguf files to inspect")
+    p_gi.add_argument("--json", action="store_true")
+    p_gi.set_defaults(func=_cmd_gguf_info)
+
+    # export-gguf
+    p_eg = sub.add_parser("export-gguf", help="Export a .waeq archive to a single-file GGUF v3 model")
+    p_eg.add_argument("archive", help="Input .waeq archive path")
+    p_eg.add_argument("output", help="Output .gguf file path")
+    p_eg.add_argument("--like", required=True, help="Reference GGUF of the same architecture to copy KV metadata from")
+    p_eg.add_argument(
+        "--type",
+        choices=tuple(WRITABLE_GGML_TYPES.keys()),
+        default="Q8_0",
+        help="Default GGML quantization type for 2D+ tensors (1D tensors stay F32 unless overridden)",
+    )
+    p_eg.add_argument(
+        "--type-per",
+        action="append",
+        default=[],
+        metavar="REGEX=TYPE",
+        help="Override quantization type for tensors matching REGEX (repeatable; first match wins)",
+    )
+    p_eg.add_argument("--device", default=None)
+    p_eg.add_argument("--quiet", action="store_true")
+    p_eg.add_argument("--json", action="store_true")
+    p_eg.set_defaults(func=_cmd_export_gguf)
 
     return parser
 

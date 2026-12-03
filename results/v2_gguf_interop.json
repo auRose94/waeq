@@ -1,0 +1,450 @@
+{
+  "reader_snr": {
+    "glm45air_iq4_nl": {
+      "gguf_path": "/mnt/Warehouse1/Models/auRose94/published/glm45air_iq4_nl.gguf",
+      "hf_reference_path": "/mnt/Warehouse1/Models/auRose94/refs/GLM-4.5-Air-hf-f16",
+      "tensors": [
+        {
+          "tensor": "model.layers.0.self_attn.q_proj.weight",
+          "gguf_name": "blk.0.attn_q.weight",
+          "hf_ref_name": "model.layers.0.self_attn.q_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            12288,
+            4096
+          ],
+          "snr_db": 17.5687,
+          "cosine_sim": 0.991222,
+          "rmse": 0.001,
+          "rel_l2": 0.132301,
+          "max_abs_err": 0.046387
+        },
+        {
+          "tensor": "model.layers.0.self_attn.k_proj.weight",
+          "gguf_name": "blk.0.attn_k.weight",
+          "hf_ref_name": "model.layers.0.self_attn.k_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            1024,
+            4096
+          ],
+          "snr_db": 17.486,
+          "cosine_sim": 0.991055,
+          "rmse": 0.002457,
+          "rel_l2": 0.133567,
+          "max_abs_err": 0.070984
+        },
+        {
+          "tensor": "model.layers.0.self_attn.v_proj.weight",
+          "gguf_name": "blk.0.attn_v.weight",
+          "hf_ref_name": "model.layers.0.self_attn.v_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            1024,
+            4096
+          ],
+          "snr_db": 20.6393,
+          "cosine_sim": 0.995675,
+          "rmse": 0.001142,
+          "rel_l2": 0.092904,
+          "max_abs_err": 0.007999
+        },
+        {
+          "tensor": "model.layers.0.self_attn.o_proj.weight",
+          "gguf_name": "blk.0.attn_output.weight",
+          "hf_ref_name": "model.layers.0.self_attn.o_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            4096,
+            12288
+          ],
+          "snr_db": 20.433,
+          "cosine_sim": 0.995464,
+          "rmse": 0.000927,
+          "rel_l2": 0.095137,
+          "max_abs_err": 0.047791
+        },
+        {
+          "tensor": "model.layers.0.mlp.gate_proj.weight",
+          "gguf_name": "blk.0.ffn_gate.weight",
+          "hf_ref_name": "model.layers.0.mlp.gate_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            10944,
+            4096
+          ],
+          "snr_db": 20.5806,
+          "cosine_sim": 0.995616,
+          "rmse": 0.001175,
+          "rel_l2": 0.093534,
+          "max_abs_err": 0.025637
+        },
+        {
+          "tensor": "model.layers.0.mlp.up_proj.weight",
+          "gguf_name": "blk.0.ffn_up.weight",
+          "hf_ref_name": "model.layers.0.mlp.up_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            10944,
+            4096
+          ],
+          "snr_db": 20.5988,
+          "cosine_sim": 0.995635,
+          "rmse": 0.001149,
+          "rel_l2": 0.093338,
+          "max_abs_err": 0.019897
+        },
+        {
+          "tensor": "model.layers.0.mlp.down_proj.weight",
+          "gguf_name": "blk.0.ffn_down.weight",
+          "hf_ref_name": "model.layers.0.mlp.down_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            4096,
+            10944
+          ],
+          "snr_db": 20.3712,
+          "cosine_sim": 0.995399,
+          "rmse": 0.001236,
+          "rel_l2": 0.095817,
+          "max_abs_err": 0.069641
+        },
+        {
+          "tensor": "model.layers.1.self_attn.v_proj.weight",
+          "gguf_name": "blk.1.attn_v.weight",
+          "hf_ref_name": "model.layers.1.self_attn.v_proj.weight",
+          "ggml_type": "IQ4_NL",
+          "shape": [
+            1024,
+            4096
+          ],
+          "snr_db": 20.5377,
+          "cosine_sim": 0.995572,
+          "rmse": 0.001227,
+          "rel_l2": 0.093997,
+          "max_abs_err": 0.007924
+        },
+        {
+          "tensor": "model.layers.0.input_layernorm.weight",
+          "gguf_name": "blk.0.attn_norm.weight",
+          "hf_ref_name": "model.layers.0.input_layernorm.weight",
+          "ggml_type": "F32",
+          "shape": [
+            4096
+          ],
+          "snr_db": null,
+          "cosine_sim": 1.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0,
+          "max_abs_err": 0.0
+        }
+      ]
+    },
+    "kk_training_q4_k_m": {
+      "gguf_path": "/mnt/Matrix/Work/KK-Training/pass1/merged-Q4_K_M.gguf",
+      "hf_reference_path": "/mnt/Matrix/Work/KK-Training/pass1/merged",
+      "tensors": [
+        {
+          "tensor": "model.layers.31.self_attn.q_proj.weight",
+          "gguf_name": "blk.31.attn_q.weight",
+          "hf_ref_name": "model.language_model.layers.31.self_attn.q_proj.weight",
+          "ggml_type": "Q4_K",
+          "shape": [
+            8192,
+            4096
+          ],
+          "snr_db": 22.6686,
+          "cosine_sim": 0.997295,
+          "rmse": 0.001064,
+          "rel_l2": 0.073548,
+          "max_abs_err": 0.021101
+        },
+        {
+          "tensor": "model.layers.31.self_attn.v_proj.weight",
+          "gguf_name": "blk.31.attn_v.weight",
+          "hf_ref_name": "model.language_model.layers.31.self_attn.v_proj.weight",
+          "ggml_type": "Q6_K",
+          "shape": [
+            1024,
+            4096
+          ],
+          "snr_db": 33.9698,
+          "cosine_sim": 0.9998,
+          "rmse": 0.000521,
+          "rel_l2": 0.020022,
+          "max_abs_err": 0.01091
+        },
+        {
+          "tensor": "model.layers.31.self_attn.o_proj.weight",
+          "gguf_name": "blk.31.attn_output.weight",
+          "hf_ref_name": "model.language_model.layers.31.self_attn.o_proj.weight",
+          "ggml_type": "Q4_K",
+          "shape": [
+            4096,
+            4096
+          ],
+          "snr_db": 22.2106,
+          "cosine_sim": 0.996995,
+          "rmse": 0.001427,
+          "rel_l2": 0.07753,
+          "max_abs_err": 0.026836
+        },
+        {
+          "tensor": "model.layers.0.mlp.gate_proj.weight",
+          "gguf_name": "blk.0.ffn_gate.weight",
+          "hf_ref_name": "model.language_model.layers.0.mlp.gate_proj.weight",
+          "ggml_type": "Q4_K",
+          "shape": [
+            12288,
+            4096
+          ],
+          "snr_db": 22.8667,
+          "cosine_sim": 0.997416,
+          "rmse": 0.000807,
+          "rel_l2": 0.071889,
+          "max_abs_err": 0.010175
+        },
+        {
+          "tensor": "model.layers.0.mlp.up_proj.weight",
+          "gguf_name": "blk.0.ffn_up.weight",
+          "hf_ref_name": "model.language_model.layers.0.mlp.up_proj.weight",
+          "ggml_type": "Q4_K",
+          "shape": [
+            12288,
+            4096
+          ],
+          "snr_db": 22.8896,
+          "cosine_sim": 0.997429,
+          "rmse": 0.000756,
+          "rel_l2": 0.0717,
+          "max_abs_err": 0.004843
+        },
+        {
+          "tensor": "model.layers.0.mlp.down_proj.weight",
+          "gguf_name": "blk.0.ffn_down.weight",
+          "hf_ref_name": "model.language_model.layers.0.mlp.down_proj.weight",
+          "ggml_type": "Q6_K",
+          "shape": [
+            4096,
+            12288
+          ],
+          "snr_db": 34.8475,
+          "cosine_sim": 0.999836,
+          "rmse": 0.000198,
+          "rel_l2": 0.018098,
+          "max_abs_err": 0.009552
+        },
+        {
+          "tensor": "model.layers.31.mlp.down_proj.weight",
+          "gguf_name": "blk.31.ffn_down.weight",
+          "hf_ref_name": "model.language_model.layers.31.mlp.down_proj.weight",
+          "ggml_type": "Q6_K",
+          "shape": [
+            4096,
+            12288
+          ],
+          "snr_db": 34.4415,
+          "cosine_sim": 0.99982,
+          "rmse": 0.000217,
+          "rel_l2": 0.018964,
+          "max_abs_err": 0.006287
+        }
+      ]
+    }
+  },
+  "llama_quantize_oracle": {
+    "dequant_types": [
+      {
+        "cli_type": "Q4_0",
+        "ggml_type": "Q4_0",
+        "snr_db": 21.3235,
+        "cosine_sim": 0.996317,
+        "max_abs_err": 0.018341
+      },
+      {
+        "cli_type": "Q4_1",
+        "ggml_type": "Q4_1",
+        "snr_db": 22.1277,
+        "cosine_sim": 0.996956,
+        "max_abs_err": 0.013031
+      },
+      {
+        "cli_type": "Q5_0",
+        "ggml_type": "Q5_0",
+        "snr_db": 27.3843,
+        "cosine_sim": 0.999087,
+        "max_abs_err": 0.008926
+      },
+      {
+        "cli_type": "Q5_1",
+        "ggml_type": "Q5_1",
+        "snr_db": 28.4379,
+        "cosine_sim": 0.999284,
+        "max_abs_err": 0.005966
+      },
+      {
+        "cli_type": "Q8_0",
+        "ggml_type": "Q8_0",
+        "snr_db": 45.4496,
+        "cosine_sim": 0.999986,
+        "max_abs_err": 0.000914
+      },
+      {
+        "cli_type": "Q2_K",
+        "ggml_type": "Q2_K",
+        "snr_db": 10.6001,
+        "cosine_sim": 0.957915,
+        "max_abs_err": 0.067093
+      },
+      {
+        "cli_type": "Q3_K_S",
+        "ggml_type": "Q3_K",
+        "snr_db": 16.458,
+        "cosine_sim": 0.988786,
+        "max_abs_err": 0.027802
+      },
+      {
+        "cli_type": "Q4_K_S",
+        "ggml_type": "Q4_K",
+        "snr_db": 22.9286,
+        "cosine_sim": 0.997452,
+        "max_abs_err": 0.013494
+      },
+      {
+        "cli_type": "Q5_K_S",
+        "ggml_type": "Q5_K",
+        "snr_db": 28.8514,
+        "cosine_sim": 0.999349,
+        "max_abs_err": 0.006162
+      },
+      {
+        "cli_type": "Q6_K",
+        "ggml_type": "Q6_K",
+        "snr_db": 35.0126,
+        "cosine_sim": 0.999842,
+        "max_abs_err": 0.003815
+      },
+      {
+        "cli_type": "IQ4_NL",
+        "ggml_type": "IQ4_NL",
+        "snr_db": 22.3479,
+        "cosine_sim": 0.997089,
+        "max_abs_err": 0.013315
+      },
+      {
+        "cli_type": "IQ4_XS",
+        "ggml_type": "IQ4_XS",
+        "snr_db": 22.2801,
+        "cosine_sim": 0.997043,
+        "max_abs_err": 0.013315
+      }
+    ],
+    "quantizer_vs_llama_quantize": {
+      "Q4_0": {
+        "byte_exact_pct": 100.0,
+        "n_bytes": 73728
+      },
+      "Q4_1": {
+        "byte_exact_pct": 100.0,
+        "n_bytes": 81920
+      },
+      "Q8_0": {
+        "byte_exact_pct": 100.0,
+        "n_bytes": 139264
+      },
+      "IQ4_NL": {
+        "byte_exact_pct": 99.9837,
+        "n_bytes": 73728
+      }
+    }
+  },
+  "gguf_import_validation": {
+    "source_gguf": "/mnt/Warehouse1/tmp/waeq-gguf/ref/qwen2.5-1.5b-instruct-q8_0.gguf",
+    "output_waeq": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_from_gguf_layers01.waeq",
+    "model_type": "qwen2",
+    "trajectory_groups": 7,
+    "standalone_tensors": 10,
+    "total_params": 93595648,
+    "compression_ratio": 2.5595,
+    "bits_per_param": 6.2511,
+    "checksum_verified": true,
+    "summary_metrics": {
+      "total_params": 93595648.0,
+      "source_fp16_bytes": 187191296.0,
+      "encoded_payload_bytes": 73134528.0,
+      "compression_ratio": 2.5595,
+      "bits_per_param": 6.2511,
+      "global_rmse": 0.0011519180146488139,
+      "weighted_cosine_sim": 0.999678501590758,
+      "max_abs_err": 0.09850943088531494
+    },
+    "elapsed_sec": 9.002
+  },
+  "waeq_export_validation": {
+    "source_waeq": "/home/rose/.cache/waeq/bench/qwen25-1.5b-instruct/v2_hybrid_pchip_6b.waeq",
+    "reference_gguf": "/mnt/Warehouse1/tmp/waeq-gguf/ref/qwen2.5-1.5b-instruct-q8_0.gguf",
+    "eval_text_source": "benchmarks.bench_full_model.EVAL_TEXTS (8 passages)",
+    "exports": {
+      "waeq_q8_0": {
+        "path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_q8_0.gguf",
+        "type": "Q8_0",
+        "tensor_count": 339,
+        "total_params": 1777088000,
+        "file_bytes": 1894532128,
+        "type_counts": {
+          "F32": 141,
+          "Q8_0": 198
+        },
+        "export_elapsed_sec": 27.44,
+        "reused": false
+      },
+      "waeq_iq4_nl": {
+        "path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_iq4_nl.gguf",
+        "type": "IQ4_NL",
+        "tensor_count": 339,
+        "total_params": 1777088000,
+        "file_bytes": 1006060576,
+        "type_counts": {
+          "F32": 141,
+          "IQ4_NL": 198
+        },
+        "export_elapsed_sec": 153.817,
+        "reused": false
+      }
+    },
+    "llama_cpp_eval": {
+      "ref_q8_0": {
+        "model_path": "/mnt/Warehouse1/tmp/waeq-gguf/ref/qwen2.5-1.5b-instruct-q8_0.gguf",
+        "file_bytes": 1894532128,
+        "prompt": "The capital of France is",
+        "completion": "The capital of France is Paris. The capital of France is also the capital of which other country?\nA) Germany\nB) Italy\nC",
+        "ppl": 4.6681,
+        "ppl_stderr": 0.53914,
+        "ctx": 256,
+        "elapsed_sec": 5.173
+      },
+      "waeq_q8_0": {
+        "model_path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_q8_0.gguf",
+        "file_bytes": 1894532128,
+        "prompt": "The capital of France is",
+        "completion": "The capital of France is Paris, and the capital of France is also the capital of which country?\nA. United Kingdom\nB. Germany",
+        "ppl": 4.8185,
+        "ppl_stderr": 0.5623,
+        "ctx": 256,
+        "elapsed_sec": 4.453,
+        "ppl_ratio_vs_ref": 1.0322
+      },
+      "waeq_iq4_nl": {
+        "model_path": "/mnt/Warehouse1/tmp/waeq-gguf/qwen25_1.5b_waeq_iq4_nl.gguf",
+        "file_bytes": 1006060576,
+        "prompt": "The capital of France is",
+        "completion": "The capital of France is Paris, and the capital of France is the capital of the European Union. Which of the following statements is correct?",
+        "ppl": 5.1586,
+        "ppl_stderr": 0.60706,
+        "ctx": 256,
+        "elapsed_sec": 3.262,
+        "ppl_ratio_vs_ref": 1.1051
+      }
+    }
+  }
+}
