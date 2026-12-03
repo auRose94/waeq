@@ -3,14 +3,14 @@
 Diary style, chronological, newest entry last. Predictions are registered *before* the
 experiment that tests them, and a predicted fail is logged as a finding, not scrubbed.
 
-The project grew out of Rosemary Mercury's base9-quantization / K9 experiments on digit-native
-lossless coding of quantized weights; only the sessions about weights-as-equations are kept
-here, unedited.
+The project grew out of Rosemary Mercury's earlier [base9-quantization](https://github.com/auRose94/base9-quantization)
+(K9) experiments on lossless coding of quantized weights; only the sessions about
+weights-as-equations are kept here, with the references to that project's pipeline removed.
 
 ## Session 1 — 2026-10-07 — the pilot question: "is TinyStories already an equation?"
 
-New project, spun off from base9-quantization after the base9+rANS pipeline
-(lossless digit-stream coding of quantized weights) worked well. New idea:
+New project, spun off from the earlier lossless-coding work once that
+pipeline worked well. New idea:
 skip "carry the weight data at all" — represent weights as a small coefficient
 table over **fixed analytic basis functions**; GPU synthesizes weight buffers at
 load/run time from the variables. Pilot model: stories260K (293k params, Llama-2
@@ -56,7 +56,7 @@ prep facts learned: llama2.c **ties** tok_embeddings to output.weight (the
 copy is a stale duplicate), and training prep is **BOS-only, no EOS**. My
 val-loss anchor lands at 1.9726 on my windows (ckpt's own best_val_loss
 1.2968 was on its own split/prep — different corpus slice; paired deltas are
-unaffected, base9 lesson).
+unaffected, a lesson carried over from the earlier project).
 
 **Verdicts:**
 
@@ -86,7 +86,7 @@ unaffected, base9 lesson).
   80 ms, max|Δ| vs CPU recon 1.53e-5 (< 2e-4); eval from synthesized buffers
   matches eq1 exactly (7.5189); end-to-end story sampled from weights that
   were never stored or loaded as data. Uniform-6 path: 260.9 KB variables
-  (0.25× fp32; int8-padded — sub-byte packing later via base9/rANS), loss
+  (0.25× fp32; int8-padded, sub-byte packing left for later), loss
   2.0548, coherent story. (eq4_verdicts.json)
 - **eq3 scoping (RQ3):** per-matrix INR/MLP fields, weight-L2 fit, H∈{16,64}:
   rel-L2 0.49–0.92; DCT at matched bytes wins 3 of 4. Naive learned fields do
@@ -96,11 +96,11 @@ unaffected, base9 lesson).
 
 **Session-1 conclusion.** The machinery of "weights as equations synthesized
 on GPU from variables" works (P5), but on stories260K the *representations* do
-not yet earn their keep: plain uniform quantization (then base9+RLE/rANS) is
-the only scheme that preserves quality at reduced size, and fixed analytic
+not yet earn their keep: plain uniform quantization (with lossless entropy
+coding on top) is the only scheme that preserves quality at reduced size, and fixed analytic
 bases truncate function even where they concentrate energy. Next: functional
 fitting of the variable table (RQ3), Triton fused matmul-synthesis (RQ2b),
-and the coefficient-stream base9/rANS fusion (RQ4).
+and a fused coefficient-stream entropy coder (RQ4).
 
 Debug scripts from the session (forward bug hunt) archived in
 `experiments/_debug_archive/`; the log above preserves the findings.
