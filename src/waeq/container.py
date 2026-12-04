@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import struct
 import threading
@@ -67,6 +68,24 @@ def extract_tokenizer_files(tokenizer_files: dict[str, str], target_dir: str | o
         safe_name = Path(filename).name
         (out / safe_name).write_bytes(base64.b64decode(b64.encode("ascii")))
     return out
+
+
+def _strict_json(value: Any) -> Any:
+    """The value as strict JSON holds it: a float JSON has no syntax for, infinite or not a number, is None.
+
+    The manifest holds metrics, and one is infinite when a reconstruction is (an integer kept as
+    float16 past its range); a strict reader, the Rust module among them, refuses `Infinity`.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _strict_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json(item) for item in value]
+    return value
+
+
+_BYTES_PER_ELEMENT = {"float16": 2, "float32": 4, "float64": 8, "uint8": 1, "int8": 1, "int32": 4, "int64": 8}
 
 
 class WaeqWriter:
@@ -184,7 +203,7 @@ class WaeqWriter:
                 for e in manifest.entries
             ],
         }
-        manifest_bytes = json.dumps(manifest_dict, separators=(",", ":")).encode("utf-8")
+        manifest_bytes = json.dumps(_strict_json(manifest_dict), separators=(",", ":"), allow_nan=False).encode("utf-8")
         header_len = len(MAGIC) + 8 + len(manifest_bytes)
         header_pad_len = _align_up(header_len) - header_len
 
@@ -294,21 +313,12 @@ class WaeqReader:
         arrays: dict[str, bytes] = {}
         shapes: dict[str, tuple[int, ...]] = {}
         dtypes: dict[str, str] = {}
-        fd = self._file.fileno()
-        pread = getattr(os, "pread", None)
         for arr_name, info in entry.arrays.items():
             if array_filter is not None and arr_name not in array_filter:
                 continue
             length = int(info["length"])
             offset = self._payload_start + int(info["offset"])
-            if pread is not None:
-                # a positional read leaves the file offset alone, so threads share one open archive
-                data = pread(fd, length, offset)
-            else:
-                # no positional reads on this platform (Windows): serialize the seek with the read
-                with self._read_lock:
-                    self._file.seek(offset)
-                    data = self._file.read(length)
+            data = self._read_at(offset, length)
             if len(data) != length:
                 raise ValueError(f"{self.path} ends inside the array {arr_name!r} of {entry.name!r}")
             arrays[arr_name] = data
@@ -320,6 +330,64 @@ class WaeqReader:
             shape=entry.shape,
             orig_dtype=entry.orig_dtype,
             meta=entry.meta,
+            arrays=arrays,
+            array_shapes=shapes,
+            array_dtypes=dtypes,
+        )
+
+    def _read_at(self, offset: int, length: int) -> bytes:
+        fd = self._file.fileno()
+        pread = getattr(os, "pread", None)
+        if pread is not None:
+            # a positional read leaves the file offset alone, so threads share one open archive
+            return pread(fd, length, offset)
+        # no positional reads on this platform (Windows): serialize the seek with the read
+        with self._read_lock:
+            self._file.seek(offset)
+            return self._file.read(length)
+
+    def read_pages(self, name: str, first: int, last: int) -> EncodedBlob:
+        """The blob of pages [first, last) of a `spline_quantile` tensor, to decode those pages alone.
+
+        A page is decoded from what is its own, its knot values and its coordinates, and the
+        coordinates of a page start on a byte of the packed stream; so `decode_tensor` gives for
+        these pages what it gives for them in the whole tensor.
+        """
+        entry = self._entry_by_name[name]
+        meta = dict(entry.meta)
+        page_len, bits = int(meta["page_size"]), int(meta["bits"])
+        knots = int(entry.arrays["y_knots"]["shape"][-1])
+        count = last - first
+        if entry.codec != "spline_quantile" or not 0 <= first < last <= int(meta["num_pages"]):
+            raise ValueError(f"pages [{first}, {last}) of {name!r} ({entry.codec}, {meta.get('num_pages')} pages) are not pages of a page-coded tensor")
+        arrays: dict[str, bytes] = {}
+        shapes: dict[str, tuple[int, ...]] = {}
+        dtypes: dict[str, str] = {}
+        for arr_name, info in entry.arrays.items():
+            dtype, size = str(info["dtype"]), int(info["length"])
+            if arr_name == "y_knots":
+                size, offset = count * knots * _BYTES_PER_ELEMENT[dtype], first * knots * _BYTES_PER_ELEMENT[dtype]
+                shapes[arr_name] = (count, knots)
+            elif arr_name == "packed_idx":
+                page_bytes = page_len * bits // 8
+                size, offset = count * page_bytes, first * page_bytes
+                shapes[arr_name] = (count * page_len,)
+            else:
+                offset = 0
+                shapes[arr_name] = tuple(int(d) for d in info["shape"])
+            data = self._read_at(self._payload_start + int(info["offset"]) + offset, size)
+            if len(data) != size:
+                raise ValueError(f"{self.path} ends inside the array {arr_name!r} of {entry.name!r}")
+            arrays[arr_name], dtypes[arr_name] = data, dtype
+        meta["num_pages"] = count
+        if last != int(entry.meta["num_pages"]):
+            meta["pad"] = 0  # only the tensor's last page is short
+        return EncodedBlob(
+            name=entry.name,
+            codec=entry.codec,
+            shape=(count * page_len,),
+            orig_dtype=entry.orig_dtype,
+            meta=meta,
             arrays=arrays,
             array_shapes=shapes,
             array_dtypes=dtypes,

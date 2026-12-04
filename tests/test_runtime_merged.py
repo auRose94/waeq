@@ -1,12 +1,16 @@
 """Parameters that transformers assembles from several stored tensors: the stacked experts of a MoE layer."""
 from __future__ import annotations
 
+import itertools
+import math
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM
 
@@ -24,7 +28,7 @@ from waeq.merged_params import (
     read_declaration,
 )
 from waeq.piece_workers import FORK_AVAILABLE, PieceWorkers, WorkersStalled
-from waeq.runtime import EquationCausalLM
+from waeq.runtime import EquationCausalLM, EquationEmbedding, _integer_buffer
 from waeq.types import CodecConfig
 
 # The control configuration of the full-model benchmark: near lossless at 8 bits
@@ -46,6 +50,11 @@ def _identity(name: str) -> str:
     return name
 
 
+def _per_expert(name: str) -> str | None:
+    """Resolve as an archive with one tensor an expert does: the stacked parameter itself is not stored."""
+    return None if name.endswith(("gate_up_proj", "down_proj")) else name
+
+
 def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
     return torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
 
@@ -58,7 +67,7 @@ def test_plan_lists_the_pieces_of_each_pattern_in_expert_order() -> None:
     plans = plan_merges(
         [("model.layers.0.mlp.experts.gate_up_proj", torch.Size([3, 8, 4])), ("model.layers.0.mlp.gate.weight", torch.Size([3, 4]))],
         [GATE_UP],
-        _identity,
+        _per_expert,
     )
     assert plans == [
         MergedParameter(
@@ -74,7 +83,9 @@ def test_plan_lists_the_pieces_of_each_pattern_in_expert_order() -> None:
 
 
 def test_plan_maps_model_names_to_the_names_the_archive_uses() -> None:
-    def resolve(name: str) -> str:
+    def resolve(name: str) -> str | None:
+        if name.endswith("down_proj"):
+            return None
         if name.startswith("model.layers."):
             return f"model.language_model.{name[len('model.'):]}"
         return name
@@ -88,7 +99,7 @@ def test_plan_maps_model_names_to_the_names_the_archive_uses() -> None:
 
 def test_plan_names_the_pieces_an_archive_lacks() -> None:
     def resolve(name: str) -> str | None:
-        return None if name.endswith("experts.1.up_proj.weight") else name
+        return None if name.endswith(("experts.1.up_proj.weight", "gate_up_proj")) else name
 
     with pytest.raises(ValueError, match=r"'model\.layers\.0\.mlp\.experts\.gate_up_proj'.*experts\.1\.up_proj\.weight"):
         plan_merges([("model.layers.0.mlp.experts.gate_up_proj", torch.Size([2, 4, 2]))], [GATE_UP], resolve)
@@ -133,6 +144,97 @@ def test_a_converter_of_another_shape_is_not_a_declaration() -> None:
         operations = [Concatenate()]
 
     assert read_declaration(FusedAttention()) is None
+
+
+# --- a parameter the checkpoint keeps in shards, and a parameter it keeps stacked ---------------
+SHARDED = MergeDeclaration(
+    patterns=("ngram_embedding.shard_*.weight",),
+    target="ngram_embedding.weight",
+    join_dim=None,
+    axis=0,
+    count_attribute="split_ngram_parts",
+)
+
+
+def test_plan_leaves_a_parameter_the_archive_stores_whole_alone() -> None:
+    # A stock Qwen3-MoE or Qwen4 checkpoint keeps a layer's experts stacked, under the name the model uses.
+    parameters = [("model.layers.0.mlp.experts.gate_up_proj", torch.Size([2, 4, 2]))]
+    assert plan_merges(parameters, [GATE_UP], _identity) == []
+    whole = ("model.layers.1.ple.ple_embedding.ngram_embedding.weight", torch.Size([6, 2]))
+    assert plan_merges([whole], [SHARDED], _identity) == []
+
+
+def test_a_converter_that_lays_shards_end_to_end_is_a_declaration() -> None:
+    class Concatenate:
+        dim = 0
+        num_shards_attribute = "split_ngram_parts"
+
+    class NGramEmbedding:
+        source_patterns = "ngram_embedding.shard_*.weight"
+        target_patterns = "ngram_embedding.weight"
+        operations = [Concatenate()]
+
+    declaration = read_declaration(NGramEmbedding())
+    assert declaration == SHARDED
+    assert declaration.concatenated and not GATE_UP.concatenated
+    # several patterns joined by one operation are not shards of one tensor
+    class Several:
+        source_patterns = ["a.*.weight", "b.*.weight"]
+        target_patterns = "joined.weight"
+        operations = [Concatenate()]
+
+    assert read_declaration(Several()) is None
+
+
+def test_plan_counts_the_shards_from_the_config_or_the_archive() -> None:
+    shards = tuple(f"model.layers.1.ple.ple_embedding.ngram_embedding.shard_{part}.weight" for part in range(3))
+    parameter = ("model.layers.1.ple.ple_embedding.ngram_embedding.weight", torch.Size([6, 2]))
+    stored = set(shards)
+
+    def resolve(name: str) -> str | None:
+        return name if name in stored else None
+
+    plans = plan_merges([parameter], [SHARDED], resolve, lambda declaration, name: 3)
+    assert plans == [MergedParameter(parameter[0], shards, SHARDED.patterns, None, 0)]
+    assert plans[0].concatenated and plans[0].group_size == 3
+    # without a count, the archive is asked for shard after shard
+    assert plan_merges([parameter], [SHARDED], resolve) == plans
+
+    with pytest.raises(ValueError, match="from 4 stored tensors, and the archive lacks 1 of them.*shard_3"):
+        plan_merges([parameter], [SHARDED], resolve, lambda declaration, name: 4)
+    with pytest.raises(ValueError, match="from 2 shards, and the archive has one more.*shard_2"):
+        plan_merges([parameter], [SHARDED], resolve, lambda declaration, name: 2)
+    with pytest.raises(ValueError, match="said to be assembled from 0 shards"):
+        plan_merges([parameter], [SHARDED], resolve, lambda declaration, name: 0)
+    with pytest.raises(ValueError, match=r"shards of '.*shard_\*\.weight', and the archive has none"):
+        plan_merges([parameter], [SHARDED], lambda name: None)
+    across = MergeDeclaration(patterns=("p.shard_*.weight",), target="p", join_dim=None, axis=1)
+    with pytest.raises(ValueError, match="'p' has 1 axes; its shards would be laid along axis 1"):
+        plan_merges([("p", torch.Size([6]))], [across], lambda name: None)
+
+
+def test_assemble_lays_the_shards_end_to_end() -> None:
+    plan = MergedParameter("p", ("a", "b", "c"), SHARDED.patterns, None, 0)
+    pieces = {"a": torch.zeros(2, 3), "b": torch.ones(3, 3), "c": torch.full((1, 3), 2.0)}
+    out = assemble(plan, torch.Size([6, 3]), pieces.__getitem__, device="cpu", dtype=torch.float32)
+    assert out[:, 0].tolist() == [0.0, 0.0, 1.0, 1.0, 1.0, 2.0]
+    # along the second axis
+    across = MergedParameter("p", ("a", "b"), SHARDED.patterns, None, 1)
+    pieces = {"a": torch.zeros(2, 3), "b": torch.ones(2, 2)}
+    out = assemble(across, torch.Size([2, 5]), pieces.__getitem__, device="cpu", dtype=torch.float32)
+    assert out[0].tolist() == [0.0, 0.0, 0.0, 1.0, 1.0] and out[1].tolist() == out[0].tolist()
+
+
+def test_assemble_refuses_shards_that_do_not_fill_the_parameter() -> None:
+    plan = MergedParameter("p", ("a", "b"), SHARDED.patterns, None, 0)
+    with pytest.raises(ValueError, match="'p' do not fit it: shards fill 6 of axis 0, which holds 4"):
+        assemble(plan, torch.Size([4, 2]), lambda name: torch.ones(3, 2), device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="'p' do not fit it: a shard is \\(2, 3\\), the parameter expects 2 along axis 1"):
+        assemble(plan, torch.Size([4, 2]), lambda name: torch.ones(2, 3), device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="'p' do not fit it: a shard has shape \\(2,\\), the parameter has 2 axes"):
+        assemble(plan, torch.Size([4, 2]), lambda name: torch.ones(2), device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="'p' fill 4 of axis 0, which holds 5"):
+        assemble(plan, torch.Size([5, 2]), lambda name: torch.ones(2, 2), device="cpu", dtype=torch.float32)
 
 
 def _distinct_pieces(plan: MergedParameter) -> tuple[Callable[[str], torch.Tensor], dict[str, torch.Tensor]]:
@@ -520,3 +622,170 @@ def test_a_tensor_the_rust_decoder_cannot_read_is_synthesized_in_python(
             assert quick.store._native_reads.get(quick.store.lookup(name)[0].name) is False
     with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
         assert torch.equal(got, slow.store.synthesize_tensor(name, dtype=torch.float32))
+
+
+# --- integer buffers: what the model computes, never a float16 copy rounded back ------------------
+class _Float16Store:
+    """Stands in for a weight store: what it holds are the float16 copies an archive keeps of 1-D tensors."""
+
+    def __init__(self, tensors: dict[str, torch.Tensor]):
+        self.tensors = tensors
+        self.reader = SimpleNamespace(path="fake.waeq")
+
+    def has_tensor(self, name: str) -> bool:
+        return name in self.tensors
+
+    def synthesize_tensor(self, name: str, device=None, dtype=torch.float32):
+        return self.tensors[name].to(dtype)
+
+
+class _Buffers(nn.Module):
+    """A module with an integer buffer its owner may compute, beside a parameter that must survive."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("offsets", torch.zeros(3, dtype=torch.int64))
+        self.weight = nn.Parameter(torch.ones(2))
+
+
+class _Owner(nn.Module):
+    def __init__(self, offsets):
+        super().__init__()
+        self.inner = _Buffers()
+        self.offsets = offsets
+
+    def _init_weights(self, module):
+        if module is self.inner and self.offsets is not None:
+            module.offsets.copy_(torch.tensor(self.offsets, dtype=torch.int64))
+
+
+def test_an_integer_buffer_is_what_the_model_computes() -> None:
+    cpu = torch.device("cpu")
+    values = [0, 160_003_584, 1 << 40]
+    model = _Owner(values)
+    # the archive's float16 copy of these is rounded, and past its range
+    stored = torch.tensor(values, dtype=torch.int64).float().half()
+    assert not torch.equal(stored.long(), torch.tensor(values))
+    value = _integer_buffer(
+        model, model.inner, "inner", "offsets", torch.empty(3, dtype=torch.int64, device="meta"), _Float16Store({"inner.offsets": stored}), device=cpu
+    )
+    assert torch.equal(value, torch.tensor(values))
+    assert torch.equal(model.inner.weight.detach(), torch.ones(2)), "the parameter beside the buffer is as it was"
+    assert model.inner.weight.requires_grad
+
+    # a buffer the model leaves alone: an exact copy from the archive, zeros without one
+    for name, keep, expected in (("inner.untouched", {"inner.untouched": torch.tensor([3.0, 2048.0], dtype=torch.float16)}, [3, 2048]), ("inner.untouched", {}, [0, 0])):
+        model = _Owner(None)
+        meta = torch.empty(2, dtype=torch.int64, device="meta")
+        got = _integer_buffer(model, model.inner, "inner", "untouched", meta, _Float16Store(keep), device=cpu)
+        assert got.dtype == torch.int64 and got.tolist() == expected
+
+    # one the model leaves alone and the archive's copy has lost, as a value past the range of float16: refused
+    model = _Owner(None)
+    meta = torch.empty(2, dtype=torch.int64, device="meta")
+    overflowed = torch.tensor([3.0, 65536.0], dtype=torch.float16)
+    assert torch.isinf(overflowed[1])
+    with pytest.raises(ValueError, match="'inner.untouched' is an integer buffer of _Owner that the model does not compute"):
+        _integer_buffer(model, model.inner, "inner", "untouched", meta, _Float16Store({"inner.untouched": overflowed}), device=cpu)
+
+
+# --- Qwen4: experts stored stacked, an embedding in shards, integer buffers ------------------------
+def _tiny_qwen4_config():
+    pytest.importorskip("transformers.models.qwen4_moe")
+    from transformers.models.qwen4_moe import Qwen4MoeConfig, Qwen4MoeTextConfig, Qwen4MoeVisionConfig
+
+    text = Qwen4MoeTextConfig(
+        vocab_size=256, hidden_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        linear_key_head_dim=16, linear_value_head_dim=16, linear_num_key_heads=2, linear_num_value_heads=4,
+        moe_intermediate_size=32, shared_expert_intermediate_size=32, num_experts=8, num_experts_per_tok=2,
+        hc_count=4, hc_lowrank=16, ple_layer_ids=[2], heads_per_ngram=2, ngram_vocab_size_base=800,
+        make_ngram_vocab_size_divisible_by=64, split_ngram_parts=4, seed=7,
+        tie_word_embeddings=False, bos_token_id=1, eos_token_id=2,
+    )
+    # the head offsets run past 2048, which is as far as float16 holds an integer
+    assert max(
+        sum(next(n for n in itertools.count(base) if all(n % d for d in range(2, math.isqrt(n) + 1))) for base in [800 + 1] * heads)
+        for heads in [1, 2, 3]
+    ) > 2048
+    config = Qwen4MoeConfig(text_config=text, vision_config=Qwen4MoeVisionConfig())
+    config.architectures = ["Qwen4MoeForCausalLM"]
+    return config
+
+
+def _tiny_qwen4_checkpoint(model_dir: Path) -> Path:
+    """A tiny Qwen4 the way Qwen publishes it: the text model under `model.language_model`, a layer's
+    experts stacked, the n-gram embedding in shards, its integer buffers as integers."""
+    config = _tiny_qwen4_config()
+    parts = config.text_config.split_ngram_parts
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(config)
+    checkpoint = {}
+    for name, value in model.state_dict().items():
+        if name.startswith("model."):
+            name = f"model.language_model.{name[len('model.'):]}"
+        if name.endswith("ngram_embedding.weight"):
+            rows = value.shape[0] // parts
+            for part in range(parts):
+                checkpoint[f"{name[:-len('weight')]}shard_{part}.weight"] = value[part * rows : (part + 1) * rows]
+        else:
+            checkpoint[name] = value
+    model_dir.mkdir(parents=True, exist_ok=True)
+    config.to_json_file(model_dir / "config.json")
+    save_file(checkpoint, str(model_dir / "model.safetensors"))
+    return model_dir
+
+
+def test_transformers_declares_the_ngram_embedding_of_qwen4_in_shards() -> None:
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(_tiny_qwen4_config())
+    declarations = merge_declarations(model)
+    sharded = [d for d in declarations if d.concatenated]
+    assert len(sharded) == 1
+    assert (sharded[0].target, sharded[0].axis, sharded[0].count_attribute) == ("ngram_embedding.weight", 0, "split_ngram_parts")
+    assert sharded[0].patterns == ("ngram_embedding.shard_*.weight",)
+    assert {(d.target, d.join_dim) for d in declarations} >= {("mlp.experts.gate_up_proj", 1), ("mlp.experts.down_proj", None)}
+
+
+def test_loader_reads_a_qwen4_checkpoint(tmp_path: Path) -> None:
+    src_dir = _tiny_qwen4_checkpoint(tmp_path / "qwen4")
+    waeq_path = tmp_path / "qwen4.waeq"
+    encode_safetensors_model(src_dir, waeq_path, NEAR_LOSSLESS, device="cpu")
+
+    parity = compare_source_vs_waeq(src_dir, waeq_path, [torch.arange(1, 33).reshape(2, 16)], device="cpu")
+    assert parity.mean_logit_cos > 0.999
+    assert abs(parity.waeq_ppl.perplexity / parity.source_ppl.perplexity - 1.0) < 0.01
+
+    state = load_file(str(src_dir / "model.safetensors"))
+    stored = "model.language_model.layers.1.ple.ple_embedding."
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as lm:
+        ple = lm.model.model.layers[1].ple.ple_embedding
+        # the embedding is never held: the rows asked for are its shards' rows, as decoding them
+        # whole would give them
+        embedding = ple.ngram_embedding
+        assert isinstance(embedding, EquationEmbedding) and embedding.weight.device.type == "cpu"
+        assert embedding.weight.numel() == 0 and embedding.shards is not None
+        rows = embedding.num_embeddings // 4
+        ask = torch.tensor([0, rows - 1, rows, 2 * rows + 5, 3 * rows + 7, 4 * rows - 1, 0])
+        whole = torch.cat(
+            [lm.store.synthesize_tensor(f"{stored}ngram_embedding.shard_{part}.weight", dtype=torch.float32) for part in range(4)]
+        )
+        assert torch.equal(embedding(ask), whole[ask])
+        # rows of an ordinary matrix, scattered and at both ends of a page
+        name = "model.layers.0.linear_attn.in_proj_qkv.weight"
+        ask = torch.tensor([63, 0, 7, 8, 31, 9])
+        assert torch.equal(lm.store.synthesize_rows(name, ask, dtype=torch.float32), lm.store.synthesize_tensor(name, dtype=torch.float32)[ask])
+        # the rotary frequencies are the source's: the module is rebuilt on the text model's config
+        source_buffers = dict(AutoModelForCausalLM.from_pretrained(src_dir, dtype=torch.float32).named_buffers())
+        for name, buf in lm.model.named_buffers():
+            assert torch.equal(buf, source_buffers[name]), name
+        for part in range(4):
+            assert _cosine(whole[part * rows : (part + 1) * rows], state[f"{stored}ngram_embedding.shard_{part}.weight"]) > 0.999
+        # the experts are stacked as the checkpoint stacks them
+        experts = lm.model.model.layers[0].mlp.experts
+        assert _cosine(experts.gate_up_proj, state["model.language_model.layers.0.mlp.experts.gate_up_proj"]) > 0.999
+        # the integer buffers are the source's, which the archive's float16 copies are not
+        for name in ("ngram_heads_offsets", "ngram_heads_vocab_sizes", "layer_multipliers"):
+            assert torch.equal(getattr(ple, name), state[f"{stored}{name}"]), name
+        # the offsets are past what float16 holds exactly and the multipliers past its range
+        for name in ("ngram_heads_offsets", "layer_multipliers"):
+            assert not torch.equal(lm.store.synthesize_tensor(f"{stored}{name}", dtype=torch.float32).long(), state[f"{stored}{name}"]), name
