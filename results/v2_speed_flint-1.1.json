@@ -1,0 +1,116 @@
+{
+  "archives": {
+    "v2_hybrid_pchip_4b.waeq": {
+      "archive": "v2_hybrid_pchip_4b.waeq",
+      "archive_bytes": 21168105144,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 4.914087080000172,
+      "cold_first_token_sec": 1.7940600299989455,
+      "warm_first_token_sec": 0.6310487019982247,
+      "steady_tokens_per_sec": 5.4298838346713705,
+      "steady_tokens": 64,
+      "settle_tokens": 32,
+      "all_tokens_per_sec": 5.490124686401992,
+      "steady_sec": 18.118130711998674,
+      "peak_rss_gb": 75.3845443725586,
+      "time_to_second_token_sec": 6.87213832499765,
+      "generation_timing": {
+        "tokens": 97,
+        "first_token_sec": 0.6310487019982247,
+        "steady_tokens_per_sec": 5.490124686401992,
+        "median_token_ms": 177.23340549855493
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    },
+    "v2_hybrid_pchip_6b.waeq": {
+      "archive": "v2_hybrid_pchip_6b.waeq",
+      "archive_bytes": 31114391920,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 6.191411504001735,
+      "cold_first_token_sec": 2.0931812369999534,
+      "warm_first_token_sec": 0.6402752180001698,
+      "steady_tokens_per_sec": 5.795490920878706,
+      "steady_tokens": 64,
+      "settle_tokens": 32,
+      "all_tokens_per_sec": 5.879515091262956,
+      "steady_sec": 16.969821734001016,
+      "peak_rss_gb": 75.40619277954102,
+      "time_to_second_token_sec": 8.46914327400009,
+      "generation_timing": {
+        "tokens": 97,
+        "first_token_sec": 0.6402752180001698,
+        "steady_tokens_per_sec": 5.879515091262956,
+        "median_token_ms": 164.81017000114662
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    }
+  },
+  "before_dense_synthesis": {
+    "v2_hybrid_pchip_4b.waeq": {
+      "archive": "v2_hybrid_pchip_4b.waeq",
+      "archive_bytes": 21168105144,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 5.811360627001704,
+      "cold_first_token_sec": 13.919647873997747,
+      "warm_first_token_sec": 0.8087101860000985,
+      "steady_tokens_per_sec": 5.208958192122951,
+      "steady_tokens": 33,
+      "steady_sec": 6.9532542990018555,
+      "peak_rss_gb": 78.25354385375977,
+      "time_to_second_token_sec": 19.91584096600127,
+      "generation_timing": {
+        "tokens": 33,
+        "first_token_sec": 0.8087101860000985,
+        "steady_tokens_per_sec": 5.208958192122951,
+        "median_token_ms": 182.7445569979318
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    },
+    "v2_hybrid_pchip_6b.waeq": {
+      "archive": "v2_hybrid_pchip_6b.waeq",
+      "archive_bytes": 31114391920,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 6.964903366999351,
+      "cold_first_token_sec": 15.512232408000273,
+      "warm_first_token_sec": 0.6770806570020795,
+      "steady_tokens_per_sec": 5.780855275017145,
+      "steady_tokens": 33,
+      "steady_sec": 6.213739943999826,
+      "peak_rss_gb": 78.27690124511719,
+      "time_to_second_token_sec": 22.628003883997735,
+      "generation_timing": {
+        "tokens": 33,
+        "first_token_sec": 0.6770806570020795,
+        "steady_tokens_per_sec": 5.780855275017145,
+        "median_token_ms": 166.1622849987907
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    }
+  },
+  "_meta": {
+    "model": "Flint-1.1 (RecursiveSI/flint-v1.1): a 39.79B-parameter text mixture-of-experts model, 49 layers of hidden size 2048, 47 of them MoE with 256 sigmoid-routed experts of intermediate size 512 and 6 active per token plus a shared expert of 1024; layers 0 and 1 are dense; sliding-window attention (513) with a full-attention layer in every four; untied 150,144-entry embedding and lm_head",
+    "dtype": "bf16 on CPU",
+    "machine": "a Ryzen AI Max+ 395 (32 threads), 124 GB, otherwise idle",
+    "command": "python -m benchmarks.bench_load ARCHIVE TOKENIZER_DIR OUT.json --workers 16 --decoder native (OMP_NUM_THREADS=30; each archive in a process of its own, weight caching on, residency disk_stream)",
+    "measured": "2026-12-03 evening",
+    "definitions": {
+      "load_sec": "from_waeq: for a stacked-expert model the experts are decoded here, by WoEQ's Rust module",
+      "cold_first_token_sec": "the first token after the load, which pays for synthesizing every layer's dense weights",
+      "steady_tokens_per_sec": "the rate over the 63 tokens after 32 have gone by, to let the kernel finish with the fresh pages",
+      "peak_rss_gb": "resident memory at its most"
+    },
+    "before_dense_synthesis": "the same runs before the runtime synthesized dense weights through WoEQ's module (waeq 0.7.0 as tagged: only the stacked experts went through it)"
+  }
+}

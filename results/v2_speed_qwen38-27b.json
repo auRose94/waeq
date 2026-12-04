@@ -1,0 +1,120 @@
+{
+  "archives": {
+    "v2_hybrid_pchip_4b.waeq": {
+      "archive": "v2_hybrid_pchip_4b.waeq",
+      "archive_bytes": 14791520952,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 0.5974211579996336,
+      "cold_first_token_sec": 4.983601959000225,
+      "warm_first_token_sec": 1.430951078000362,
+      "steady_tokens_per_sec": 1.454362271384411,
+      "steady_tokens": 64,
+      "settle_tokens": 32,
+      "all_tokens_per_sec": 1.4547332372865671,
+      "steady_sec": 67.42390124699887,
+      "peak_rss_gb": 51.61721420288086,
+      "time_to_second_token_sec": 6.273327306000283,
+      "generation_timing": {
+        "tokens": 97,
+        "first_token_sec": 1.430951078000362,
+        "steady_tokens_per_sec": 1.4547332372865671,
+        "median_token_ms": 688.1981120022829
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    },
+    "v2_hybrid_pchip_6b.waeq": {
+      "archive": "v2_hybrid_pchip_6b.waeq",
+      "archive_bytes": 21736599584,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 0.6038667419998092,
+      "cold_first_token_sec": 5.974487322997447,
+      "warm_first_token_sec": 1.4082622339992668,
+      "steady_tokens_per_sec": 1.4681618675765653,
+      "steady_tokens": 64,
+      "settle_tokens": 32,
+      "all_tokens_per_sec": 1.467486908931652,
+      "steady_sec": 66.82796316500026,
+      "peak_rss_gb": 51.630157470703125,
+      "time_to_second_token_sec": 7.23010622899892,
+      "generation_timing": {
+        "tokens": 97,
+        "first_token_sec": 1.4082622339992668,
+        "steady_tokens_per_sec": 1.467486908931652,
+        "median_token_ms": 684.0104240000073
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    }
+  },
+  "before_dense_synthesis": {
+    "v2_hybrid_pchip_4b.waeq": {
+      "archive": "v2_hybrid_pchip_4b.waeq",
+      "archive_bytes": 14791520952,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 0.9057175660018402,
+      "cold_first_token_sec": 89.19094743900132,
+      "warm_first_token_sec": 2.0108233139981166,
+      "steady_tokens_per_sec": 1.4251918992015566,
+      "steady_tokens": 64,
+      "settle_tokens": 32,
+      "all_tokens_per_sec": 1.4204316804641108,
+      "steady_sec": 69.59743074200014,
+      "peak_rss_gb": 57.40100860595703,
+      "time_to_second_token_sec": 90.82265825700597,
+      "generation_timing": {
+        "tokens": 97,
+        "first_token_sec": 2.0108233139981166,
+        "steady_tokens_per_sec": 1.4204316804641108,
+        "median_token_ms": 700.9687799982203
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    },
+    "v2_hybrid_pchip_6b.waeq": {
+      "archive": "v2_hybrid_pchip_6b.waeq",
+      "archive_bytes": 21736599584,
+      "decoder": "native",
+      "load_workers": 16,
+      "torch_threads": 16,
+      "load_sec": 0.9749758319994726,
+      "cold_first_token_sec": 103.53789223000058,
+      "warm_first_token_sec": 1.4489100690007035,
+      "steady_tokens_per_sec": 1.4625407282491765,
+      "steady_tokens": 64,
+      "settle_tokens": 32,
+      "all_tokens_per_sec": 1.465899942025102,
+      "steady_sec": 66.93942947799951,
+      "peak_rss_gb": 60.51604461669922,
+      "time_to_second_token_sec": 105.22026391499821,
+      "generation_timing": {
+        "tokens": 97,
+        "first_token_sec": 1.4489100690007035,
+        "steady_tokens_per_sec": 1.465899942025102,
+        "median_token_ms": 685.6177000008756
+      },
+      "machine": "x86_64",
+      "torch": "2.15.0"
+    }
+  },
+  "_meta": {
+    "model": "Qwen3.8-27B (Qwen/Qwen3.8-27B): the text model of a vision-language checkpoint. transformers builds Qwen3_5ForCausalLM from the wrapper config (text_config.model_type qwen3_5_text): 64 layers of hidden size 5120, 48 gated-delta-net linear-attention layers and 16 full-attention layers, MLP of 17408, untied 248,320-entry embedding and lm_head. The checkpoint also holds a 27-block vision tower (333 tensors) and a 1-layer prediction head (15 tensors); the archive stores them and the text-only runtime does not use them",
+    "dtype": "bf16 on CPU",
+    "machine": "a Ryzen AI Max+ 395 (32 threads), 124 GB, otherwise idle",
+    "command": "python -m benchmarks.bench_load ARCHIVE TOKENIZER_DIR OUT.json --workers 16 --decoder native (OMP_NUM_THREADS=30; each archive in a process of its own, weight caching on, residency disk_stream)",
+    "measured": "2026-12-03 evening",
+    "definitions": {
+      "load_sec": "from_waeq: for a stacked-expert model the experts are decoded here, by WoEQ's Rust module",
+      "cold_first_token_sec": "the first token after the load, which pays for synthesizing every layer's dense weights",
+      "steady_tokens_per_sec": "the rate over the 63 tokens after 32 have gone by, to let the kernel finish with the fresh pages",
+      "peak_rss_gb": "resident memory at its most"
+    },
+    "before_dense_synthesis": "the same runs before the runtime synthesized dense weights through WoEQ's module (waeq 0.7.0 as tagged: only the stacked experts went through it)"
+  }
+}

@@ -2,7 +2,7 @@
   "source": {
     "nll": 2.2792548743249936,
     "ppl": 9.76939826733192,
-    "generation": " they are local, piecewise polynomials of degree 3, alternated with knots, alternated with slopes, alternated supporters. The user wants a step stare, step by step. Adaptive... no, they want step by step. \"Step",
+    "generation": " they are local, piecewise polynomials of degree 3, alternated with knots, alternated with slopes, alternated supporters. The user wants a step stare, step by step. Adaptive... no, they want step by step. \"Step stare\" likely \"step by step\". Need answer in two concise sentences. Need",
     "token_nll": [
       20.746633529663086,
       1.3628675937652588,
@@ -983,7 +983,15 @@
       0.03334430605173111,
       5.877560615539551
     ],
-    "elapsed_sec": 166.628307702
+    "elapsed_sec": 196.57848816899968,
+    "load_sec": 147.5568643179995,
+    "threads": 16,
+    "generation_timing": {
+      "tokens": 64,
+      "first_token_sec": 0.7589219340006821,
+      "steady_tokens_per_sec": 4.608685628483572,
+      "median_token_ms": 219.75712700077565
+    }
   },
   "v2_hybrid_pchip_4b": {
     "codec": {
@@ -2006,9 +2014,19 @@
     ],
     "mean_logit_cos": 0.9967600230731906,
     "top1_agreement": 0.7071346108040397,
-    "generation": " (1) they satisfy the smooth fit condition (2) they satisfy the edge behavior condition.\n\nWe need answer. Need parse. User asks: \"Explain in two concise sentences why cubic splines avoid Runge oscillations compared to high-degree polynomials: (",
-    "tokens_per_sec": 1.4260173371318632,
-    "encode_sec": 1178.922441526,
+    "generation": " (1) they satisfy the smooth fit condition (2) they satisfy the edge behavior condition.\n\nWe need answer. Need parse. User asks: \"Explain in two concise sentences why cubic splines avoid Runge oscillations compared to high-degree polynomials: (1) they satisfy the smooth fit condition (2) they satisfy the edge behavior",
+    "tokens_per_sec": 6.904744820681589,
+    "generation_timing": {
+      "tokens": 64,
+      "first_token_sec": 0.5103844550012582,
+      "steady_tokens_per_sec": 7.19289172381083,
+      "median_token_ms": 138.92552399920532
+    },
+    "load_sec": 5.0687985949989525,
+    "load_workers": 16,
+    "decoder": "native",
+    "threads": 16,
+    "encode_sec": NaN,
     "compensation": null,
     "bit_allocation": null
   },
@@ -3033,9 +3051,19 @@
     ],
     "mean_logit_cos": 0.999048662947412,
     "top1_agreement": 0.8514793768548068,
-    "generation": " they are local, piecewise polynomials of degree 3, loc... (cut. The user wants a two-sentence explanation. Avoid the least-squares... irrelevant. Keep it concise. Answer in two sentences max. Two sentences exactly? \"Two",
-    "tokens_per_sec": 6.465735614981083,
-    "encode_sec": 1836.424861559,
+    "generation": " they are local, piecewise polynomials of degree 3, loc... (cut. The user wants a two-sentence explanation. Avoid the least-squares... irrelevant. Keep it concise. Answer in two sentences max. Two sentences exactly? \"Two concise sentences\" - so exactly two sentences. Need to explain why cubic splines avoid",
+    "tokens_per_sec": 6.640743287711976,
+    "generation_timing": {
+      "tokens": 64,
+      "first_token_sec": 0.5475540239986003,
+      "steady_tokens_per_sec": 6.927577464884449,
+      "median_token_ms": 143.55170400085626
+    },
+    "load_sec": 5.771376066999437,
+    "load_workers": 16,
+    "decoder": "native",
+    "threads": 16,
+    "encode_sec": NaN,
     "compensation": null,
     "bit_allocation": null
   },
@@ -3049,9 +3077,10 @@
     "model": "Flint-1.1 (RecursiveSI/flint-v1.1): a 39.79B-parameter text mixture-of-experts model, 49 layers of hidden size 2048, 47 of them MoE with 256 sigmoid-routed experts of intermediate size 512 and 6 active per token plus a shared expert of 1024; layers 0 and 1 are dense; sliding-window attention (513) with a full-attention layer in every four; untied 150,144-entry embedding and lm_head",
     "dtype": "bf16 on CPU",
     "evaluation": "teacher-forced NLL on the 8 benchmark passages (978 tokens under this tokenizer), paired per token against the source; benchmarks/bench_full_model.py",
-    "command": "python -m benchmarks.bench_full_model SRC OUT_DIR --configs v2_hybrid_pchip_4b,v2_hybrid_pchip_6b --dtype bf16 --residency disk_stream   (transformers 5.25.1, OMP_NUM_THREADS=30)",
-    "loader": "the stacked expert parameters (mlp.experts.gate_up_proj, [256, 1024, 2048], and down_proj) are assembled from one stored tensor per expert by src/waeq/merged_params.py; these runs loaded them sequentially (workers=1). The expert tensors are stored as cross-layer trajectories like every other matrix, so a piece is synthesized from its layer group's basis tensors",
+    "command": "python -m benchmarks.bench_full_model SRC OUT_DIR --configs v2_hybrid_pchip_4b,v2_hybrid_pchip_6b --skip-encode --dtype bf16 --residency disk_stream --gen-tokens 64 --load-workers 16 --decoder native   (transformers 5.25.1, OMP_NUM_THREADS=30; run again 2026-12-03 with waeq 0.7.0 and WoEQ's Rust decoder, on an otherwise idle machine)",
+    "loader": "the stacked expert parameters (mlp.experts.gate_up_proj, [256, 1024, 2048], and down_proj) are assembled from one stored tensor per expert by src/waeq/merged_params.py and, with WoEQ's Rust module installed, filled by it on 16 threads of one process (decoder='native'); the same SHA-256 over every stacked parameter as the forked processes give",
     "source_checkpoint_bytes": 79587803391,
-    "note": "tokens_per_sec of the 4-bit record (1.43) was timed while another job held about 16 of the 32 cores; the 6-bit record's 6.47 is the unshared figure. The quality figures are deterministic and unaffected."
+    "note": "Run again to time it cleanly: load_sec is from_waeq, generation_timing the first token's latency and the steady rate over the tokens after it. The quality figures were measured a second time and equal the first run's to the last digit. The first run's tokens_per_sec of the 4-bit record (1.43) was taken while another job held about 16 of the 32 cores; this run's is clean.",
+    "speed": "results/v2_speed_flint-1.1.json: load, first token from cold, and steady generation per archive"
   }
 }

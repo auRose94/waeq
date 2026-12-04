@@ -2,7 +2,7 @@
   "source": {
     "nll": 0.9512430264399602,
     "ppl": 2.5889257632254288,
-    "generation": "\n\nCubic splines avoid Runge oscillations because they are piecewise low-degree polynomials (degree 3) rather than a single high-degree polynomial, which inherently limits the potential for wild oscillatory behavior between data points. By enforcing",
+    "generation": "\n\nCubic splines avoid Runge oscillations because they are piecewise low-degree polynomials (degree 3) rather than a single high-degree polynomial, which inherently limits the potential for wild oscillatory behavior between data points. By enforcing continuity of the first and second derivatives at the knots, splines maintain smoothness",
     "token_nll": [
       7.006115436553955,
       2.786141872406006,
@@ -1045,7 +1045,15 @@
       0.10261385887861252,
       0.0026553154457360506
     ],
-    "elapsed_sec": 65.87462774100004
+    "elapsed_sec": 80.21868497300056,
+    "load_sec": 0.4562970100014354,
+    "threads": 16,
+    "generation_timing": {
+      "tokens": 64,
+      "first_token_sec": 1.4975216859984357,
+      "steady_tokens_per_sec": 1.4185637632694648,
+      "median_token_ms": 712.1650890003366
+    }
   },
   "v2_hybrid_pchip_4b": {
     "codec": {
@@ -2130,9 +2138,19 @@
     ],
     "mean_logit_cos": 0.9736878019388016,
     "top1_agreement": 0.8813173261796117,
-    "generation": "\n\nCubic splines avoid Runge oscillations because they are **piecewise low-degree polynomials** (degree 3), which inherently limit local complexity and prevent the global instability that causes high-degree polynomials to wildly oscillate near the",
-    "tokens_per_sec": 1.3881233043039656,
-    "encode_sec": 756.8680961370001,
+    "generation": "\n\nCubic splines avoid Runge oscillations because they are **piecewise low-degree polynomials** (degree 3), which inherently limit local complexity and prevent the global instability that causes high-degree polynomials to wildly oscillate near the boundaries of the interpolation interval. By enforcing **continuity of the first and second",
+    "tokens_per_sec": 1.3612011389994447,
+    "generation_timing": {
+      "tokens": 64,
+      "first_token_sec": 1.3290856069997972,
+      "steady_tokens_per_sec": 1.3787034631979846,
+      "median_token_ms": 726.8471019997378
+    },
+    "load_sec": 0.7711601089995384,
+    "load_workers": 16,
+    "decoder": "native",
+    "threads": 16,
+    "encode_sec": NaN,
     "compensation": null,
     "bit_allocation": null
   },
@@ -3219,9 +3237,19 @@
     ],
     "mean_logit_cos": 0.9962400287446764,
     "top1_agreement": 0.9472630964487222,
-    "generation": "\n\nCubic splines avoid Runge oscillations because they are piecewise polynomials of low degree (degree 3) rather than a single high-degree polynomial, which inherently limits the potential for wild oscillatory behavior between data points. By",
-    "tokens_per_sec": 1.3653999687356273,
-    "encode_sec": 1181.9662605290005,
+    "generation": "\n\nCubic splines avoid Runge oscillations because they are piecewise polynomials of low degree (degree 3) rather than a single high-degree polynomial, which inherently limits the potential for wild oscillatory behavior between data points. By enforcing continuity of the first and second derivatives at the knots, splines maintain smooth",
+    "tokens_per_sec": 1.3765815285136698,
+    "generation_timing": {
+      "tokens": 64,
+      "first_token_sec": 1.2986641790012072,
+      "steady_tokens_per_sec": 1.3938281593577295,
+      "median_token_ms": 718.712477999361
+    },
+    "load_sec": 0.8583851719995437,
+    "load_workers": 16,
+    "decoder": "native",
+    "threads": 16,
+    "encode_sec": NaN,
     "compensation": null,
     "bit_allocation": null
   },
@@ -3235,9 +3263,10 @@
     "model": "Qwen3.8-27B (Qwen/Qwen3.8-27B): the text model of a vision-language checkpoint. transformers builds Qwen3_5ForCausalLM from the wrapper config (text_config.model_type qwen3_5_text): 64 layers of hidden size 5120, 48 gated-delta-net linear-attention layers and 16 full-attention layers, MLP of 17408, untied 248,320-entry embedding and lm_head. The checkpoint also holds a 27-block vision tower (333 tensors) and a 1-layer prediction head (15 tensors); the archive stores them and the text-only runtime does not use them",
     "dtype": "bf16 on CPU",
     "evaluation": "teacher-forced NLL on the 8 benchmark passages (1,040 tokens under this tokenizer), paired per token against the source; benchmarks/bench_full_model.py",
-    "command": "python -m benchmarks.bench_full_model SRC OUT_DIR --configs v2_hybrid_pchip_4b,v2_hybrid_pchip_6b --dtype bf16 --residency disk_stream   (transformers 5.15, OMP_NUM_THREADS=30)",
-    "loader": "a dense model (no merged parameters), loaded in one process (workers=1)",
+    "command": "python -m benchmarks.bench_full_model SRC OUT_DIR --configs v2_hybrid_pchip_4b,v2_hybrid_pchip_6b --skip-encode --dtype bf16 --residency disk_stream --gen-tokens 64 --load-workers 16 --decoder native   (transformers 5.15, OMP_NUM_THREADS=30; run again 2026-12-03 with waeq 0.7.0 and WoEQ's Rust decoder, on an otherwise idle machine)",
+    "loader": "a dense model (no merged parameters), its weights synthesized by WoEQ's Rust module as each layer first runs (decoder='native', workers=16)",
     "source_checkpoint_bytes": 55586110503,
-    "note": "tokens_per_sec of both records (1.4) was timed while other jobs shared the machine; they are not clean figures. The quality figures are deterministic and unaffected."
+    "note": "Run again to time it cleanly: load_sec is from_waeq (the weights are synthesized as layers first run, so the first token pays for them: results/v2_speed_qwen38-27b.json), generation_timing the first token's latency and the steady rate over the tokens after it. The quality figures equal the first run's to the last digit; the first run's tokens_per_sec (1.4) was taken while other jobs shared the machine, and happens to be what this model does on this CPU in any case.",
+    "speed": "results/v2_speed_qwen38-27b.json: load, first token from cold, and steady generation per archive"
   }
 }

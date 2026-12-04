@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, TextStreamer
 
 from waeq.bitplan import (
     TensorSensitivity,
@@ -55,7 +55,7 @@ from waeq.bitplan import (
     sensitivities_to_json,
 )
 from waeq.encoder import encode_safetensors_model
-from waeq.eval import evaluate_nll
+from waeq.eval import evaluate_nll, token_speeds
 from waeq.runtime import EquationCausalLM
 from waeq.safetensors_io import is_embedding_or_head
 from waeq.sources import open_model_source
@@ -387,10 +387,28 @@ PAIRS = (
 )
 
 
+class _TokenStamps(TextStreamer):
+    """A streamer that notes when each token comes out instead of printing it."""
+
+    def __init__(self, tokenizer: AutoTokenizer):
+        super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        self.stamps: list[float] = []
+
+    def put(self, value) -> None:
+        # The prompt comes first, many tokens at once; after that one token at a time.
+        if value.shape[-1] > 1:
+            return
+        self.stamps.append(time.perf_counter())
+
+    def end(self) -> None:
+        pass
+
+
 def run_source(src_dir: Path, batches: list[torch.Tensor], dtype: torch.dtype, gen_tokens: int,
                out_dir: Path, key: str) -> dict:
     t0 = time.perf_counter()
     model = AutoModelForCausalLM.from_pretrained(str(src_dir), dtype=dtype).eval()
+    load_sec = time.perf_counter() - t0
     logits: list[torch.Tensor] = []
 
     def fwd(b: torch.Tensor):
@@ -400,15 +418,19 @@ def run_source(src_dir: Path, batches: list[torch.Tensor], dtype: torch.dtype, g
 
     ppl = evaluate_nll(fwd, batches)
     gen_in = tok_encode(src_dir, GEN_PROMPT)
+    streamer = _TokenStamps(_tok(src_dir))
+    gen_started = time.perf_counter()
     with torch.no_grad():
-        gen_out = model.generate(gen_in, max_new_tokens=gen_tokens, do_sample=False)
+        gen_out = model.generate(gen_in, max_new_tokens=gen_tokens, do_sample=False, streamer=streamer)
     text = tok_decode(src_dir, gen_out[0][gen_in.shape[1]:])
     torch.save(logits, out_dir / f"source_logits_{key}.pt")
     del model
     gc.collect()
     return {"nll": ppl.mean_nll, "ppl": ppl.perplexity, "generation": text,
             "token_nll": token_nlls(logits, batches).tolist(),
-            "elapsed_sec": time.perf_counter() - t0}
+            "elapsed_sec": time.perf_counter() - t0, "load_sec": load_sec,
+            "threads": torch.get_num_threads(),
+            "generation_timing": token_speeds(streamer.stamps, gen_started)}
 
 
 _TOKS: dict[str, AutoTokenizer] = {}
@@ -602,6 +624,9 @@ def main() -> int:
     ap.add_argument("--load-workers", type=int, default=1,
                     help="processes that decode the experts of a stacked MoE layer when the archive is loaded, several "
                          "at a time (1 = in this process; 0 = one per core). Identical weights for any count")
+    ap.add_argument("--decoder", choices=("auto", "native", "python"), default="auto",
+                    help="who decodes a stacked MoE model's experts when the archive is loaded: the Rust module "
+                         "of WoEQ when it is installed (native needs it; python never uses it)")
     args = ap.parse_args()
 
     src_dir = Path(args.src_dir)
@@ -658,8 +683,10 @@ def main() -> int:
             enc_sec = encode_one(src_dir, archive, cfg, hessian_cache, calib_dtype, bit_plan=bit_plan)
         load_started = time.perf_counter()
         lm = EquationCausalLM.from_waeq(archive, device="cpu", dtype=dtype, tokenizer_path=str(src_dir),
-                                        residency=args.residency, workers=args.load_workers)
-        print(f"[bench] {name}: loaded in {time.perf_counter() - load_started:.1f}s with {lm.store.workers} worker(s)", flush=True)
+                                        residency=args.residency, workers=args.load_workers, decoder=args.decoder)
+        load_sec = time.perf_counter() - load_started
+        print(f"[bench] {name}: loaded in {load_sec:.1f}s with {lm.store.workers} worker(s) "
+              f"({lm.store.decoder})", flush=True)
         lm.set_weight_caching(True)
         eq_logits: list[torch.Tensor] = []
 
@@ -672,8 +699,14 @@ def main() -> int:
         _, mean_cos, top1 = logit_agreement(src_logits, eq_logits)
         tok_nll = token_nlls(eq_logits, batches)
         delta_nll, delta_se = paired_delta(src_nll, tok_nll)
-        gen = lm.generate(GEN_PROMPT, max_new_tokens=args.gen_tokens, do_sample=False)
+        # The moment each token comes out; the first pays for the prompt and the rest do not.
+        stamps: list[float] = []
+        gen_started = time.perf_counter()
+        gen = lm.generate(GEN_PROMPT, max_new_tokens=args.gen_tokens, do_sample=False,
+                          token_cb=lambda _piece: stamps.append(time.perf_counter()))
+        generation_timing = token_speeds(stamps, gen_started)
         manifest = lm.reader.manifest
+        workers_used, decoder_used = lm.store.workers, lm.store.decoder
         lm.close()
         del eq_logits, lm
         gc.collect()
@@ -694,6 +727,11 @@ def main() -> int:
             "top1_agreement": top1,
             "generation": gen.generated_text,
             "tokens_per_sec": gen.tokens_per_sec,
+            "generation_timing": generation_timing,
+            "load_sec": load_sec,
+            "load_workers": workers_used,
+            "decoder": decoder_used,
+            "threads": torch.get_num_threads(),
             "encode_sec": enc_sec,
             "compensation": manifest.summary_metrics.get("compensation"),
             "bit_allocation": ({**manifest.summary_metrics["bit_allocation"], "description": plan_info}
@@ -705,6 +743,11 @@ def main() -> int:
               f"{eq_ppl.perplexity / src_ppl:5.3f}x {delta_nll:+6.3f}±{delta_se:.3f} {mean_cos:8.4f} "
               f"{top1 * 100:5.1f}% {enc_sec:6.1f} {gen.tokens_per_sec:6.2f}", flush=True)
         print(f"   GEN: {gen.generated_text!r}", flush=True)
+        timing = generation_timing
+        print(f"[bench] {name}: load {load_sec:.1f}s on {workers_used} worker(s), {decoder_used}; "
+              f"first token {timing['first_token_sec']:.2f}s, then {timing['steady_tokens_per_sec']:.2f} tokens/s "
+              f"over {timing['tokens'] - 1} (median {timing['median_token_ms']:.0f} ms), "
+              f"{torch.get_num_threads()} threads", flush=True)
 
     # How well the output-error proxy predicts the measured excess NLL. Its units are its
     # own, so everything is a ratio: uniform widths relative to 4 bits, and each plan relative

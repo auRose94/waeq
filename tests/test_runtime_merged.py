@@ -461,3 +461,62 @@ def test_loader_fills_stacked_experts_with_the_rust_decoder(tmp_path: Path, monk
         for name, value in native.items():
             assert torch.equal(value, python[name]), name
             assert not value.is_shared()
+
+
+@needs_native
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_dense_weights_are_synthesized_by_the_rust_decoder(tmp_path: Path, dtype: torch.dtype) -> None:
+    waeq_path = _tiny_moe_archive(tmp_path)
+    names = [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.1.mlp.experts.0.down_proj.weight",
+        "model.embed_tokens.weight",
+    ]
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=dtype, decoder="python") as slow:
+        expected = {name: slow.store.synthesize_tensor(name, dtype=dtype) for name in names}
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=dtype) as quick:
+        for name in names:
+            got = quick.store.synthesize_tensor(name, dtype=dtype)
+            assert got.dtype == dtype, name
+            assert torch.equal(got, expected[name]), name
+        entries = [quick.store.lookup(name)[0].name for name in names]
+        assert all(quick.store._native_reads.get(entry) for entry in entries), "each came through the module"
+
+
+@needs_native
+def test_a_depth_between_layers_is_left_to_python(tmp_path: Path) -> None:
+    waeq_path = _tiny_moe_archive(tmp_path)
+    name = "model.layers.0.self_attn.q_proj.weight"
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as quick:
+        entry = quick.store.lookup(name)[0].name
+        between = quick.store.synthesize_tensor(name, dtype=torch.float32, x_override=0.5)
+        assert entry not in quick.store._native_reads, "a depth between two knots is no place for the module"
+        on_knot = quick.store.synthesize_tensor(name, dtype=torch.float32, x_override=1.0)
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
+        expected = slow.store.synthesize_tensor(name, dtype=torch.float32, x_override=0.5)
+        other_layer = slow.store.synthesize_tensor(name, dtype=torch.float32, x_override=1.0)
+    assert quick.store._native_reads.get(entry) is True, "on a knot the module takes it"
+    assert torch.equal(between, expected)
+    # Asked for the other layer's depth, it is the other layer's matrix that comes out.
+    assert torch.equal(on_knot, other_layer)
+
+
+def test_a_tensor_the_rust_decoder_cannot_read_is_synthesized_in_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waeq_path = _tiny_moe_archive(tmp_path)
+    name = "model.layers.0.self_attn.q_proj.weight"
+
+    class FakeArchive:
+        """Stands in for the Rust module's view of the archive: it reads nothing."""
+
+        def unsupported(self, names):
+            return names
+
+    monkeypatch.setattr(waeq.runtime, "_native_archive", lambda store: FakeArchive())
+    with pytest.warns(UserWarning, match="the Rust decoder does not read"):
+        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as quick:
+            got = quick.store.synthesize_tensor(name, dtype=torch.float32)
+            assert quick.store._native_reads.get(quick.store.lookup(name)[0].name) is False
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
+        assert torch.equal(got, slow.store.synthesize_tensor(name, dtype=torch.float32))

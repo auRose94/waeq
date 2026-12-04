@@ -23,6 +23,9 @@ DECODERS = ("auto", "native", "python")
 CONTIGUOUS_JOINS = (None, 1)
 # The dtypes the module decodes to, by the names it gives them.
 DTYPES = {torch.bfloat16: "bfloat16", torch.float16: "float16", torch.float32: "float32", torch.float64: "float64"}
+# From this many elements on, a tensor is worth the pool of workers the module starts;
+# below it the pool costs more than the decode.
+NATIVE_POOL_ELEMENTS = 1 << 20
 
 
 def native_module() -> ModuleType | None:

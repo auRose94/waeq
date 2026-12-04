@@ -49,7 +49,7 @@ from waeq.codecs.quantile_curve import decode_quantile_curve
 from waeq.codecs.spline_quantile import decode_spline_quantile
 from waeq.container import WaeqReader, extract_tokenizer_files
 from waeq.merged_params import MergedParameter, assemble, merge_declarations, plan_merges
-from waeq.native import CONTIGUOUS_JOINS, DECODERS, DTYPES as NATIVE_DTYPES
+from waeq.native import CONTIGUOUS_JOINS, DECODERS, DTYPES as NATIVE_DTYPES, NATIVE_POOL_ELEMENTS
 from waeq.native import fill as native_fill
 from waeq.native import native_module
 from waeq.piece_workers import FORK_AVAILABLE, PieceWorkers, WorkersStalled
@@ -205,6 +205,10 @@ class EquationWeightStore:
         # virtual-page sweep re-decodes all K basis tensors per layer for every x.
         self.cache_decoded_basis = False
         self._decoded_basis: dict[str, list[torch.Tensor]] = {}
+        # The Rust module's view of the archive, opened the first time it is asked for
+        # (see `_native_archive`), and which stored tensors it has said it does not read.
+        self._native: Any = None
+        self._native_reads: dict[str, bool] = {}
 
         if residency == "compact":
             for entry in reader.manifest.entries:
@@ -327,6 +331,47 @@ class EquationWeightStore:
             return self._synthesize_entry(entry, x, device=device, dtype=dtype, extrapolate=None, pooled=False)
         return self._synthesize_standalone(entry, device=device, dtype=dtype, pooled=False)
 
+    def _native_weight(
+        self,
+        entry: BlobIndexEntry,
+        x: float | None,
+        *,
+        extrapolate: str | None,
+        device: torch.device | str,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        """The tensor as WoEQ's Rust module decodes it, or None when this one goes to Python.
+
+        The module computes what the Python decoder computes, so the weights are the same
+        bits wherever both can run: on the CPU, in one of the four float dtypes, for a
+        codec it reads, and for a trajectory at one of its own knots, where a basis tensor
+        is taken as stored. Another depth, an extrapolation, or a chebyshev trajectory is
+        left to Python, whose solve its weights come from.
+        """
+        if extrapolate is not None or torch.device(device).type != "cpu" or dtype not in NATIVE_DTYPES:
+            return None
+        name = entry.name
+        if entry.kind == "trajectory":
+            if entry.meta.get("trajectory_mode") != "spline" or x is None:
+                return None
+            if not any(float(knot) == float(x) for knot in entry.meta.get("x_knots") or []):
+                return None
+            name = entry.member_names[0]
+        archive = _native_archive(self)
+        if archive is None:
+            return None
+        # Whether the module reads an entry is asked once per entry: its codec decides.
+        if entry.name not in self._native_reads:
+            self._native_reads[entry.name] = not archive.unsupported([name])
+        if not self._native_reads[entry.name]:
+            return None
+        shape = entry.meta["layer_shape"] if entry.kind == "trajectory" else entry.shape
+        out = torch.empty(tuple(int(d) for d in shape), dtype=dtype)
+        # A small tensor is decoded sooner on the calling thread than on a pool started for it.
+        workers = self._workers if out.numel() >= NATIVE_POOL_ELEMENTS else 1
+        archive.decode_into(name, out, NATIVE_DTYPES[dtype], workers=workers, x=x)
+        return out
+
     def _account(self, weight: torch.Tensor, equation_bytes: int, started: float) -> None:
         """Count one synthesis; the lock keeps the totals right when pieces are decoded on a pool."""
         with self._stats_lock:
@@ -347,6 +392,11 @@ class EquationWeightStore:
     ) -> torch.Tensor:
         """One member of a trajectory at depth `x`; `pooled` spreads a page-coded tensor over the workers."""
         t0 = time.perf_counter()
+        native = self._native_weight(entry, x, extrapolate=extrapolate, device=device, dtype=dtype)
+        if native is not None:
+            # The bytes of the basis tensors the depth draws on, as the Python path counts them.
+            self._account(native, self._active_trajectory_arrays(entry, x, extrapolate=extrapolate)[1], t0)
+            return native
         eq_bytes = 0
         if self.cache_decoded_basis:
             cache_key = (entry.name, str(device))
@@ -435,6 +485,10 @@ class EquationWeightStore:
     ) -> torch.Tensor:
         """A tensor stored on its own; `pooled` spreads a page-coded tensor over the workers."""
         t0 = time.perf_counter()
+        native = self._native_weight(entry, None, extrapolate=None, device=device, dtype=dtype)
+        if native is not None:
+            self._account(native, sum(a["length"] for a in entry.arrays.values()), t0)
+            return native
         if self.residency == "compact":
             blob = self._cached_blobs[entry.name]
         else:
@@ -644,17 +698,23 @@ def _build_hf_config(model_config: dict[str, Any]) -> Any:
 
 
 def _native_archive(store: EquationWeightStore) -> Any | None:
-    """The Rust module's view of the archive when this store may use it and it is installed."""
+    """The Rust module's view of the archive when this store may use it and it is installed.
+
+    Opened once per store: its manifest takes a moment to read.
+    """
     if store.decoder == "python":
         return None
-    module = native_module()
-    if module is None:
-        if store.decoder == "native":
-            raise ImportError(
-                "decoder='native' needs the Python module of WoEQ (woeq_native): https://github.com/auRose94/woeq"
-            )
-        return None
-    return module.Archive(str(store.reader.path))
+    if store._native is None:
+        module = native_module()
+        if module is None:
+            if store.decoder == "native":
+                raise ImportError(
+                    "decoder='native' needs the Python module of WoEQ (woeq_native): https://github.com/auRose94/woeq"
+                )
+            store._native = False
+        else:
+            store._native = module.Archive(str(store.reader.path))
+    return None if store._native is False else store._native
 
 
 def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore, device: torch.device, dtype: torch.dtype) -> int:

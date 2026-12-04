@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import statistics
 from dataclasses import dataclass
 from typing import Any
 
@@ -83,6 +84,22 @@ def evaluate_nll(
     mean_nll = total_nll / max(1, total_tokens)
     ppl = math.exp(min(mean_nll, 50.0))
     return PerplexityResult(mean_nll=mean_nll, perplexity=ppl, num_tokens=total_tokens)
+
+
+def token_speeds(stamps: list[float], started: float) -> dict[str, float]:
+    """How fast tokens came out, from the moments they did.
+
+    `stamps` holds the moment each token appeared and `started` the moment generation
+    began. The first token pays for the prompt, so the rate is taken over the ones after
+    it; a lone token has a latency and no rate.
+    """
+    gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+    return {
+        "tokens": len(stamps),
+        "first_token_sec": stamps[0] - started if stamps else math.nan,
+        "steady_tokens_per_sec": len(gaps) / sum(gaps) if gaps else math.nan,
+        "median_token_ms": 1000.0 * statistics.median(gaps) if gaps else math.nan,
+    }
 
 
 @torch.no_grad()
