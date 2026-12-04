@@ -48,7 +48,10 @@ from waeq.codecs.layer_trajectory import (
 from waeq.codecs.quantile_curve import decode_quantile_curve
 from waeq.codecs.spline_quantile import decode_spline_quantile
 from waeq.container import WaeqReader, extract_tokenizer_files
-from waeq.merged_params import assemble, merge_declarations, plan_merges
+from waeq.merged_params import MergedParameter, assemble, merge_declarations, plan_merges
+from waeq.native import CONTIGUOUS_JOINS, DECODERS, DTYPES as NATIVE_DTYPES
+from waeq.native import fill as native_fill
+from waeq.native import native_module
 from waeq.piece_workers import FORK_AVAILABLE, PieceWorkers, WorkersStalled
 from waeq.types import BlobIndexEntry, EncodedBlob, ModelManifest
 
@@ -176,11 +179,17 @@ class EquationWeightStore:
         *,
         residency: str = "compact",
         workers: int | None = 1,
+        decoder: str = "auto",
     ) -> None:
         if residency not in ("compact", "disk_stream"):
             raise ValueError(f"residency must be 'compact' or 'disk_stream', got {residency!r}")
+        if decoder not in DECODERS:
+            raise ValueError(f"decoder must be one of {', '.join(DECODERS)}, got {decoder!r}")
         self.reader = reader
         self.residency = residency
+        # Who decodes a model's stacked-expert parameters: the Rust module of WoEQ when it is
+        # installed ("auto", the default), only it ("native"), or this package ("python").
+        self.decoder = decoder
         self.stats = SynthesisStats()
         self._stats_lock = threading.Lock()
         # Model parameter name -> stored tensor name, for checkpoints named differently from
@@ -634,13 +643,29 @@ def _build_hf_config(model_config: dict[str, Any]) -> Any:
     return AutoConfig.for_model(model_type, **cfg_copy)
 
 
+def _native_archive(store: EquationWeightStore) -> Any | None:
+    """The Rust module's view of the archive when this store may use it and it is installed."""
+    if store.decoder == "python":
+        return None
+    module = native_module()
+    if module is None:
+        if store.decoder == "native":
+            raise ImportError(
+                "decoder='native' needs the Python module of WoEQ (woeq_native): https://github.com/auRose94/woeq"
+            )
+        return None
+    return module.Archive(str(store.reader.path))
+
+
 def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore, device: torch.device, dtype: torch.dtype) -> int:
     """Fill the parameters transformers assembles from several stored tensors: a layer's stacked experts.
 
     Returns how many were filled; 0 for an architecture that keeps one tensor per parameter.
-    With more than one worker the pieces are decoded by forked processes, several experts at a
-    time; otherwise in this process, on one torch thread, because the decode's operations are too
-    small for torch's intra-op threads to pay for themselves.
+    The Rust module of WoEQ fills them when it is installed and reads every piece: its threads
+    decode each piece straight into its slot, in this process. Otherwise, with more than one
+    worker, forked processes decode the pieces several experts at a time; with one worker, this
+    process does, on one torch thread, because the decode's operations are too small for torch's
+    intra-op threads to pay for themselves.
     """
     declarations = merge_declarations(model)
     if not declarations:
@@ -649,14 +674,35 @@ def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore,
     stored_by_model_name = {rename(stored): stored for stored in store.reader.tensor_names}
     plans = plan_merges(((name, param.shape) for name, param in model.named_parameters()), declarations, stored_by_model_name.get)
 
+    def install(plan: MergedParameter, value: torch.Tensor) -> None:
+        # the skeleton is on the meta device, so the parameter is replaced rather than filled
+        owner, _, leaf = plan.target.rpartition(".")
+        setattr(model.get_submodule(owner) if owner else model, leaf, nn.Parameter(value, requires_grad=False))
+
     def piece(name: str) -> torch.Tensor:
         return store.synthesize_tensor_sequential(name, device=device, dtype=dtype)
 
     def build(plan, workers) -> None:
-        # the skeleton is on the meta device, so the parameter is replaced rather than filled
         value = assemble(plan, model.get_parameter(plan.target).shape, piece, device=device, dtype=dtype, workers=workers)
-        owner, _, leaf = plan.target.rpartition(".")
-        setattr(model.get_submodule(owner) if owner else model, leaf, nn.Parameter(value, requires_grad=False))
+        install(plan, value)
+
+    native = _native_archive(store) if device.type == "cpu" and dtype in NATIVE_DTYPES else None
+    if native is not None and not all(plan.join_dim in CONTIGUOUS_JOINS for plan in plans):
+        native = None  # a join the Rust module cannot write in place; the Python assembly can
+    if native is not None:
+        # asked before anything is decoded, so that a fall-back never wastes a parameter's work
+        lacking = native.unsupported([source for plan in plans for source in plan.sources])
+        if lacking:
+            warnings.warn(
+                f"the Rust decoder does not read {len(lacking)} of the stacked experts' stored pieces, "
+                f"{lacking[0]!r} among them; the stacked parameters load in Python",
+                stacklevel=2,
+            )
+        else:
+            for plan in plans:
+                shape = model.get_parameter(plan.target).shape
+                install(plan, native_fill(plan, shape, native, dtype=dtype, workers=store.workers))
+            return len(plans)
 
     filled = 0
     if store.workers > 1 and FORK_AVAILABLE and device.type == "cpu":
@@ -817,14 +863,22 @@ class EquationCausalLM:
         tokenizer_path: str | os.PathLike[str] | None = None,
         verify_checksum: bool = False,
         workers: int | None = 1,
+        decoder: str = "auto",
     ) -> EquationCausalLM:
         """Load a .waeq archive directly into an executable streaming CausalLM.
 
         Args:
             workers: Worker threads for chunked parallel weight synthesis (1 = sequential
-                default; 0 or None = auto) and, for a stacked-expert model, how many processes
-                decode the experts of a layer at once. The processes need Linux; elsewhere the
-                experts load in this process whatever the count. Identical outputs for any count.
+                default; 0 or None = auto) and, for a stacked-expert model, how many decode
+                the experts of a layer at once: threads of the Rust module of WoEQ when it is
+                installed, else forked processes (Linux only; elsewhere the experts load in this
+                process whatever the count). Identical outputs for any count.
+            decoder: Who decodes a stacked-expert model's experts: "auto" uses WoEQ's Python
+                module when it is installed and this package otherwise; "native" needs the
+                module; "python" never uses it. The weights are the same either way.
+
+        Raises:
+            ImportError: decoder="native" without the Python module of WoEQ installed.
         """
         dev = torch.device(
             device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -838,7 +892,7 @@ class EquationCausalLM:
             raise ValueError(f"SHA-256 checksum verification failed for {waeq_path}")
 
         try:
-            store = EquationWeightStore(reader, residency=residency, workers=workers)
+            store = EquationWeightStore(reader, residency=residency, workers=workers, decoder=decoder)
             hf_config = _build_hf_config(reader.manifest.model_config)
 
             # Build architecture skeleton on meta device (zero F16 weight allocation)

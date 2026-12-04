@@ -14,6 +14,7 @@ import waeq.piece_workers
 import waeq.runtime
 from waeq.encoder import encode_safetensors_model
 from waeq.eval import compare_source_vs_waeq
+from waeq.native import native_module, plan_pieces, slot_offset
 from waeq.merged_params import (
     MergeDeclaration,
     MergedParameter,
@@ -38,6 +39,7 @@ GATE_UP = MergeDeclaration(
 )
 DOWN = MergeDeclaration(patterns=("mlp.experts.*.down_proj.weight",), target="mlp.experts.down_proj", join_dim=None)
 needs_fork = pytest.mark.skipif(not FORK_AVAILABLE, reason="forked piece workers need a platform with fork()")
+needs_native = pytest.mark.skipif(native_module() is None, reason="WoEQ's Python module (woeq_native) is not installed")
 
 
 def _identity(name: str) -> str:
@@ -297,7 +299,7 @@ def test_loader_gives_the_same_experts_on_any_number_of_workers(tmp_path: Path, 
 
     filled = []
     for workers in (1, 4):
-        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=workers) as lm:
+        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=workers, decoder="python") as lm:
             assert lm.store.workers == workers
             filled.append(_stacked_parameters(lm))
     assert len(filled[0]) == 4 and forked == [False] * 4 + [True] * 4
@@ -319,7 +321,7 @@ def test_loader_finishes_in_this_process_when_the_workers_stall(tmp_path: Path, 
 
     monkeypatch.setattr(PieceWorkers, "fill", stalled)
     with pytest.warns(UserWarning, match="remaining stacked parameters load in this process"):
-        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=4) as lm:
+        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=4, decoder="python") as lm:
             merged = _stacked_parameters(lm)
     # the first parameter went to the processes and failed; all four were then filled here
     assert forked == [True] + [False] * 4
@@ -335,7 +337,7 @@ def test_loader_without_fork_decodes_the_experts_in_this_process(tmp_path: Path,
     forked = _record_assemblies(monkeypatch)
     monkeypatch.setattr(waeq.runtime, "FORK_AVAILABLE", False)
 
-    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=4) as lm:
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=4, decoder="python") as lm:
         merged = _stacked_parameters(lm)
         assert lm.store.workers == 4
     assert forked == [False] * 4
@@ -364,7 +366,7 @@ def test_loader_finds_the_expert_pieces_of_a_checkpoint_named_like_a_multimodal_
 
     checkpoint = load_file(str(src_dir / "model.safetensors"))
     workers = 4 if FORK_AVAILABLE else 1
-    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=workers) as lm:
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, workers=workers, decoder="python") as lm:
         merged = {n: p for n, p in lm.model.named_parameters() if n.endswith(("gate_up_proj", "down_proj"))}
         assert len(merged) == 4 and not any(param.is_meta for param in merged.values())
         for name, param in merged.items():
@@ -377,3 +379,85 @@ def test_loader_finds_the_expert_pieces_of_a_checkpoint_named_like_a_multimodal_
                     assert _cosine(up, checkpoint[f"{stored}.up_proj.weight"]) > 0.999
                 else:
                     assert _cosine(param[expert], checkpoint[f"{stored}.down_proj.weight"]) > 0.999
+
+
+# --- the Rust decoder of WoEQ -------------------------------------------------------------------------
+def test_pieces_are_placed_where_the_assembly_puts_them() -> None:
+    joined = MergedParameter("p.gate_up_proj", tuple(f"{kind}{expert}" for kind in "gu" for expert in range(3)), GATE_UP.patterns, 1)
+    pieces = plan_pieces(joined, torch.Size([3, 6, 2]), lambda name: (3, 2))
+    assert pieces == [(f"{kind}{expert}", 12 * expert + 6 * (kind == "u")) for kind in "gu" for expert in range(3)]
+    stacked = MergedParameter("p.down_proj", ("d0", "d1", "d2"), DOWN.patterns, None)
+    assert plan_pieces(stacked, torch.Size([3, 2, 4]), lambda name: (2, 4)) == [("d0", 0), ("d1", 8), ("d2", 16)]
+    # a third axis: the slot starts at row `offset` of the expert, a whole row of 10 further per unit
+    assert slot_offset(torch.Size([2, 3, 10]), 1, 1, 4) == 30 + 40
+
+
+def test_pieces_are_checked_like_the_assembly() -> None:
+    stacked = MergedParameter("p.down_proj", ("a", "b"), DOWN.patterns, None)
+    with pytest.raises(ValueError, match=r"'p\.down_proj'.*expects 4 along axis 2"):
+        plan_pieces(stacked, torch.Size([2, 3, 4]), lambda name: (3, 5))
+    with pytest.raises(ValueError, match=r"a piece has shape \(3,\), the parameter has 3 axes"):
+        plan_pieces(stacked, torch.Size([2, 3, 4]), lambda name: (3,))
+    joined = MergedParameter("p.gate_up_proj", ("g0", "g1", "u0", "u1"), GATE_UP.patterns, 1)
+    with pytest.raises(ValueError, match="differ in width"):
+        plan_pieces(joined, torch.Size([2, 5, 2]), lambda name: (3 if name != "g1" else 2, 2))
+    with pytest.raises(ValueError, match="fill 4 of axis 1, which holds 5"):
+        plan_pieces(joined, torch.Size([2, 5, 2]), lambda name: (2, 2))
+    # a join that interleaves the rows of two patterns is left to the Python assembly
+    elsewhere = MergedParameter("p.joined", ("a0", "b0"), ("*.a", "*.b"), 2)
+    with pytest.raises(ValueError, match="joined along axis 2, which does not place them contiguously"):
+        plan_pieces(elsewhere, torch.Size([1, 4, 2]), lambda name: (4, 1))
+
+
+def _tiny_moe_archive(tmp_path: Path, *, num_experts: int = 4) -> Path:
+    src_dir = _tiny_moe_checkpoint(tmp_path / "moe", num_experts=num_experts)
+    waeq_path = tmp_path / "moe.waeq"
+    encode_safetensors_model(src_dir, waeq_path, NEAR_LOSSLESS, device="cpu")
+    return waeq_path
+
+
+def test_loader_keeps_to_python_when_the_rust_decoder_cannot_read_the_pieces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waeq_path = _tiny_moe_archive(tmp_path)
+    forked = _record_assemblies(monkeypatch)
+
+    class FakeArchive:
+        """Stands in for the Rust module's view of the archive: it reads none of the pieces."""
+
+        def unsupported(self, names):
+            return names[:1]
+
+    monkeypatch.setattr(waeq.runtime, "_native_archive", lambda store: FakeArchive())
+    with pytest.warns(UserWarning, match="the Rust decoder does not read 1 of the stacked experts' stored pieces, 'model.layers.0.mlp.experts.0.gate_proj.weight'"):
+        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as lm:
+            merged = _stacked_parameters(lm)
+    assert forked == [False] * 4
+    assert len(merged) == 4 and not any(param.is_meta for param in merged.values())
+
+
+def test_loader_refuses_the_rust_decoder_that_is_not_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waeq_path = _tiny_moe_archive(tmp_path)
+    monkeypatch.setattr(waeq.runtime, "native_module", lambda: None)
+    with pytest.raises(ImportError, match="woeq_native"):
+        EquationCausalLM.from_waeq(waeq_path, device="cpu", decoder="native")
+    with pytest.raises(ValueError, match="decoder must be one of auto, native, python"):
+        EquationCausalLM.from_waeq(waeq_path, device="cpu", decoder="rust")
+
+
+@needs_native
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_loader_fills_stacked_experts_with_the_rust_decoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype) -> None:
+    waeq_path = _tiny_moe_archive(tmp_path, num_experts=8)
+    forked = _record_assemblies(monkeypatch)
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=dtype, decoder="python") as lm:
+        python = _stacked_parameters(lm)
+
+    for decoder in ("auto", "native"):
+        forked.clear()
+        with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=dtype, workers=3, decoder=decoder) as lm:
+            native = _stacked_parameters(lm)
+            assert lm.store.decoder == decoder and lm.store.workers == 3
+        assert forked == [], "the Rust decoder fills the parameters without the Python assembly"
+        assert native.keys() == python.keys()
+        for name, value in native.items():
+            assert torch.equal(value, python[name]), name
+            assert not value.is_shared()

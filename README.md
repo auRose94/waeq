@@ -136,6 +136,14 @@ The whole 4-bit archive on an otherwise idle machine, bitwise identical in every
 
 Two things were learned getting here, both by measuring a first version that was wrong. **Threads are slower than one thread for this.** Four threads took 12.4 s against 8.0-9.0 s for one, while burning 2.2 cores: the page decode is about seventy small tensor operations per piece with Python between them, and every operation hands the interpreter lock to a waiting thread. The evidence that separates the lock from the memory system: on the same pieces the single `gather`, the one operation long enough to run without the lock, scales more than 5x where the full decode stops near 2x; batching pieces into bigger operations does not help (1.25x sequential, and far worse with threads). **And the default path wants one torch thread, not sixteen.** Left alone, torch spreads each of those small operations over its intra-op thread pool, which on an idle machine costs nothing and gains nothing (5.6 ms a piece either way) and on a busy one costs 5x (26 ms against 5.5 ms): the loader pins this stage to one torch thread. A forked child needs the same pinning by hand, because its OpenMP runtime starts over from the environment. The processes are Linux only, with a watchdog: a child that stops answering ends the pool and the remaining parameters load in this process; elsewhere, or with one worker, they always do.
 
+**With [WoEQ](https://github.com/auRose94/woeq) installed, the expert stage runs in Rust.** WoEQ is the decoder of `.waeq` archives written in Rust, with a Python module (`woeq_native`) that decodes the pieces of a stacked parameter on threads of one process and writes each straight into its slot: no interpreter between the operations, no forked processes and no shared memory. It computes the same arithmetic in the same order as this package, so the weights are the same bits: the 94 stacked parameters of Flint's 4-bit archive have the same SHA-256 through it as through every load above. The whole archive then loads in **4.1 s on 16 threads, against 38.9 s with 16 processes and 203.5 s in one process**, at the same 72.6 GiB of peak resident memory. The loader takes this path when the module is installed, the parameters go to the CPU in one of the four float dtypes, the pieces are joined along an axis that makes each slot one run of memory (axis 0 or 1, which is what the architectures here declare), and the module reads every piece of the stacked parameters; otherwise the stage runs in Python as before, with a warning when a piece is one the module does not read (`dct_block` is not ported yet). To build it from a checkout of WoEQ, `tools/build_python.sh` puts `woeq_native.so` in `target/python/`, which `PYTHONPATH=target/python` finds.
+
+```python
+EquationCausalLM.from_waeq("model.waeq", workers=16)                    # WoEQ's module when it is installed
+EquationCausalLM.from_waeq("model.waeq", workers=16, decoder="python")   # the forked processes, as before
+EquationCausalLM.from_waeq("model.waeq", workers=16, decoder="native")   # ImportError without the module
+```
+
 
 ### Full model: Qwen2.5-32B
 
@@ -236,7 +244,7 @@ Paired: 6-bit against 4-bit −0.070 +/- 0.062 (1.1 sigma).
 - **Six bits is indistinguishable from the source here as well**: +0.001 +/- 0.031, perplexity x1.001, logit cosine 0.999, at 29.0 GiB against 74.1 GiB for the BF16 checkpoint. The expert matrices are stored and synthesized like every other matrix; nothing in the codec knows that they are experts.
 - **Four bits costs +0.071 +/- 0.061, the order of the dense 9B (+0.080) and 32B (+0.066), and is measured three to four times less precisely**: 978 tokens, and the per-token differences spread more on this model. Its logit cosine is the highest of the three at 4 bits (0.997 against 0.956 and 0.974) and its top-1 agreement the lowest (70.7% against 83%). The two rank agreement differently, and on this many tokens neither is a verdict on output quality. No prediction was registered for either width.
 - **Running it needed the stacked-expert loader.** transformers keeps a layer's experts as two 3-D parameters and the archive keeps one tensor per expert, so until this session the strict loader refused the archive (see Threading). The architecture (`flint`) is in transformers 5.25.1 and not in 5.15.
-- **Cost to run.** With weight caching in bf16 a full load of the 4-bit archive takes 3 min 24 s in one process (203.5 s, of which the 36,096 expert pieces are 202 s; the dense weights are synthesized when a layer first runs) and 39 s with `workers=16`, the same weights, and peaks at 72 GiB of resident memory. The model ran at 6.5 tokens/s on 32 cores; encoding took 20 minutes at 4 bits and 31 at 6. (The 4-bit record's own generation timing, 1.4 tokens/s, was taken while another job held half the cores.)
+- **Cost to run.** With weight caching in bf16 a full load of the 4-bit archive takes 3 min 24 s in one process (203.5 s, of which the 36,096 expert pieces are 202 s; the dense weights are synthesized when a layer first runs) and 39 s with `workers=16`, the same weights, and peaks at 72 GiB of resident memory; with `workers=16` through WoEQ's Rust module the same load takes 4.1 s (see Threading). The model ran at 6.5 tokens/s on 32 cores; encoding took 20 minutes at 4 bits and 31 at 6. (The 4-bit record's own generation timing, 1.4 tokens/s, was taken while another job held half the cores.)
 - **Greedy continuations** of the source and of both archives are coherent drafts of an answer that thinks out loud; the 6-bit one opens with the source's first eight words, the 4-bit one starts differently.
 - **Published**: both archives, with a card and `metrics.json`, in [`auRose94/flint-v1.1-waeq`](https://huggingface.co/auRose94/flint-v1.1-waeq) (there named `flint-v1.1-waeq-pchip-4bit.waeq` and `flint-v1.1-waeq-pchip-6bit.waeq`).
 
@@ -389,7 +397,7 @@ pip install -e ".[dev]"
 pytest -v          # GPU parity test skips itself without a GPU
 ```
 
-Python 3.11+ (CI runs 3.11 and 3.12), PyTorch, safetensors, transformers 4.56+. Everything is pure Python and NumPy/Torch; there are no compiled extensions.
+Python 3.11+ (CI runs 3.11 and 3.12), PyTorch, safetensors, transformers 4.56+. Everything is pure Python and NumPy/Torch; there are no compiled extensions, apart from the optional module of [WoEQ](https://github.com/auRose94/woeq), the Rust decoder, which is built from its own repository ([Threading](#threading---workers)).
 
 ## Command line
 
@@ -459,9 +467,10 @@ plan = edge_layer_plan(matrices, base_bits=4, fine_bits=6, first=2, last=2)
 encode_safetensors_model("/path/to/hf-model", "model-mixed.waeq", CodecConfig(**{**cfg.to_dict(), "bits": 4}),
                          bit_plan=plan)
 
-# workers=N decodes the experts of a stacked MoE layer in N forked processes when the archive is
-# loaded (Linux; identical weights for any N; the 40B Flint-1.1 archive loads in 39 s with 16
-# against 204 s in one process). Default: 1, in this process.
+# workers=N decodes the experts of a stacked MoE layer N at a time when the archive is loaded:
+# on N threads of WoEQ's Rust module when it is installed, else in N forked processes (Linux;
+# identical weights either way and for any N; the 40B Flint-1.1 archive loads in 4 s with 16
+# threads of the module, 39 s with 16 processes, 204 s in one process). Default: 1, in this process.
 with EquationCausalLM.from_waeq("model.waeq", verify_checksum=True) as lm:
     lm.set_weight_caching(True)                       # materialize once, reuse
 
@@ -518,6 +527,7 @@ src/waeq/
   gguf_writer.py       GGUF writer and quantizers (F32/F16/BF16/Q8_0/Q4_0/Q4_1/IQ4_NL)
   runtime.py           EquationCausalLM, EquationLinear, EquationEmbedding, EquationWeightStore
   merged_params.py     parameters transformers assembles from several stored tensors: a MoE layer's stacked experts
+  native.py            hands a stacked parameter's pieces to WoEQ's Rust module (woeq_native) when it is installed
   piece_workers.py     forked processes that decode the pieces of a stacked parameter several at a time
   eval.py              paired perplexity, logit parity, codec benchmark harness
   verify.py            locate each archive page on x against a source checkpoint (waeq verify)
