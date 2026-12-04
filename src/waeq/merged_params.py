@@ -5,12 +5,13 @@ have `mlp.experts.gate_up_proj` of shape [num_experts, 2 * moe_intermediate, hid
 `mlp.experts.down_proj`. The checkpoint, and so an archive, holds one tensor per expert.
 transformers declares the assembly as a `WeightConverter`: source patterns with a `*` for the
 expert index, one target pattern, and operations, a stack along a new first axis and, when
-several patterns share a target, a join along an axis. This module reads such a declaration,
-plans every merged parameter of a model and assembles each one piece by piece into a tensor
-allocated once, so a model never holds two copies of a layer.
+several patterns share a target, a join along an axis. Qwen4 keeps the n-gram embedding of its
+peripheral vocabulary as shards, which its converter concatenates along an axis. This module
+reads such a declaration, plans every merged parameter of a model and assembles each one piece
+by piece into a tensor allocated once, so a model never holds two copies of a layer.
 
-Only that shape of declaration is carried out. Any other converter is left alone: a parameter
-it would have filled stays on the meta device, and the loader refuses it there.
+Only those shapes of declaration are carried out. Any other converter is left alone: a
+parameter it would have filled stays on the meta device, and the loader refuses it there.
 """
 from __future__ import annotations
 
@@ -26,41 +27,70 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MergeDeclaration:
-    """How one kind of parameter is assembled: `patterns` stacked per expert, then joined along `join_dim`."""
+    """How one kind of parameter is assembled.
+
+    `patterns` are stacked per expert, then joined along `join_dim`; or, with `axis` set, the
+    pieces of one pattern are laid end to end along it, `count_attribute` naming the config
+    attribute that counts them when the converter does.
+    """
+
     patterns: tuple[str, ...]
     target: str
     join_dim: int | None
+    axis: int | None = None
+    count_attribute: str | None = None
+
+    @property
+    def concatenated(self) -> bool:
+        """Whether the pieces are shards laid end to end rather than stacks of experts."""
+        return self.axis is not None
 
 
 @dataclass(frozen=True)
 class MergedParameter:
     """One parameter of the model and the stored tensors it is assembled from."""
+
     target: str
     sources: tuple[str, ...]
     patterns: tuple[str, ...]
     join_dim: int | None
+    axis: int | None = None
 
     @property
     def group_size(self) -> int:
-        """Stored tensors per pattern: the number of experts."""
+        """Stored tensors per pattern: the number of experts, or 1 for shards."""
         return len(self.sources) // len(self.patterns)
+
+    @property
+    def concatenated(self) -> bool:
+        """Whether the pieces are shards laid end to end rather than stacks of experts."""
+        return self.axis is not None
 
 
 def read_declaration(converter: Any) -> MergeDeclaration | None:
-    """The stacked-expert declaration a converter makes, or None for a converter of another shape."""
+    """The stacked-expert or sharded declaration a converter makes, or None for a converter of another shape."""
     operations = list(getattr(converter, "operations", None) or [])
-    if not operations:
-        return None
-    stack, join = operations[0], operations[1] if len(operations) == 2 else None
-    if type(stack).__name__ != "MergeModulelist" or getattr(stack, "dim", None) != 0:
-        return None
-    if len(operations) not in (1, 2) or (join is not None and type(join).__name__ != "Concatenate"):
-        return None
     sources = converter.source_patterns
     targets = converter.target_patterns
     sources = (sources,) if isinstance(sources, str) else tuple(sources)
     targets = (targets,) if isinstance(targets, str) else tuple(targets)
-    if len(targets) != 1 or not sources or "*" in targets[0] or any(p.count("*") != 1 for p in sources):
+    if not operations or len(targets) != 1 or not sources or "*" in targets[0] or any(p.count("*") != 1 for p in sources):
+        return None
+    first, rest = operations[0], operations[1:]
+    if type(first).__name__ == "Concatenate" and not rest and len(sources) == 1:
+        # The shards of one tensor, laid end to end: how Qwen4 keeps its n-gram embedding.
+        count = getattr(first, "num_shards_attribute", None)
+        return MergeDeclaration(
+            patterns=sources,
+            target=targets[0],
+            join_dim=None,
+            axis=int(first.dim),
+            count_attribute=count if isinstance(count, str) else None,
+        )
+    stack, join = first, rest[0] if len(rest) == 1 else None
+    if type(stack).__name__ != "MergeModulelist" or getattr(stack, "dim", None) != 0:
+        return None
+    if len(operations) not in (1, 2) or (join is not None and type(join).__name__ != "Concatenate"):
         return None
     if (join is None) != (len(sources) == 1):
         return None
@@ -91,32 +121,72 @@ def _prefix_for(name: str, target: str) -> str | None:
     return None
 
 
+def _shards(
+    prefix: str,
+    declaration: MergeDeclaration,
+    name: str,
+    shape: torch.Size,
+    resolve: Callable[[str], str | None],
+    counts: Callable[[MergeDeclaration, str], int | None] | None,
+) -> list[str]:
+    """The names of a concatenated parameter's shards: as many as `counts` says, else as many as are stored."""
+    if not 0 <= declaration.axis < len(shape):
+        raise ValueError(f"{name!r} has {len(shape)} axes; its shards would be laid along axis {declaration.axis}")
+    pattern = prefix + declaration.patterns[0]
+    count = counts(declaration, name) if counts is not None else None
+    if count is not None:
+        if count < 1:
+            raise ValueError(f"{name!r} is said to be assembled from {count} shards")
+        return [pattern.replace("*", str(i)) for i in range(count)]
+    wanted = []
+    while resolve(pattern.replace("*", str(len(wanted)))):
+        wanted.append(pattern.replace("*", str(len(wanted))))
+    return wanted
+
+
 def plan_merges(
     parameters: Iterable[tuple[str, torch.Size]],
     declarations: Iterable[MergeDeclaration],
     resolve: Callable[[str], str | None],
+    counts: Callable[[MergeDeclaration, str], int | None] | None = None,
 ) -> list[MergedParameter]:
-    """Every parameter a declaration fills, with the stored names of its pieces.
+    """Every parameter a declaration fills from pieces the archive stores apart, with their stored names.
 
-    `parameters` are the model's (name, shape); the number of pieces is the first axis of the
-    shape. `resolve` maps a name in the model's own terms to the name the archive stores it
-    under, or to None when the archive does not have it.
+    `parameters` are the model's (name, shape). A stacked parameter takes one piece an expert,
+    the first axis of its shape. A concatenated one takes as many shards as `counts(declaration,
+    name)` says, and when that is None as many as the archive has: shard 0, 1, ... until one is
+    lacking. `resolve` maps a name in the model's own terms to the name the archive stores it
+    under, or to None when the archive does not have it; a parameter the archive stores whole is
+    not merged, whatever a declaration says of it. Anything false counts as None, so a set's
+    membership does for `resolve`.
     """
     plans = []
     for name, shape in parameters:
+        if resolve(name):
+            continue
         for declaration in declarations:
             prefix = _prefix_for(name, declaration.target)
             if prefix is None or shape[0] == 0:
                 continue
-            wanted = [prefix + pattern.replace("*", str(i)) for pattern in declaration.patterns for i in range(shape[0])]
+            if declaration.concatenated:
+                wanted = _shards(prefix, declaration, name, shape, resolve, counts)
+                beyond = prefix + declaration.patterns[0].replace("*", str(len(wanted)))
+                if wanted and resolve(beyond):
+                    raise ValueError(
+                        f"{name!r} is assembled from {len(wanted)} shards, and the archive has one more, {beyond!r}"
+                    )
+            else:
+                wanted = [prefix + pattern.replace("*", str(i)) for pattern in declaration.patterns for i in range(shape[0])]
+            if not wanted:
+                raise ValueError(f"{name!r} is assembled from shards of {prefix + declaration.patterns[0]!r}, and the archive has none")
             stored = [resolve(piece) for piece in wanted]
-            lacking = [piece for piece, found in zip(wanted, stored) if found is None]
+            lacking = [piece for piece, found in zip(wanted, stored) if not found]
             if lacking:
                 raise ValueError(
                     f"{name!r} is assembled from {len(wanted)} stored tensors, and the archive lacks "
                     f"{len(lacking)} of them, starting with {', '.join(lacking[:3])}."
                 )
-            plans.append(MergedParameter(name, tuple(stored), declaration.patterns, declaration.join_dim))
+            plans.append(MergedParameter(name, tuple(stored), declaration.patterns, declaration.join_dim, declaration.axis))
             break
     return plans
 
@@ -136,6 +206,36 @@ def piece_width(piece: torch.Size, shape: torch.Size, join_dim: int | None, offs
         elif size != shape[axis + 1]:
             raise ValueError(f"a piece is {tuple(piece)}, the parameter expects {shape[axis + 1]} along axis {axis + 1}")
     return piece[join_dim - 1] if join_dim is not None else 0
+
+
+def piece_span(piece: torch.Size, shape: torch.Size, axis: int, offset: int) -> int:
+    """The shard's width along `axis`, after checking that it fits the parameter.
+
+    A shard has the parameter's shape, and along `axis` it fills `shape[axis]` from `offset`
+    onwards.
+    """
+    if len(piece) != len(shape):
+        raise ValueError(f"a shard has shape {tuple(piece)}, the parameter has {len(shape)} axes")
+    for dim, size in enumerate(piece):
+        if dim == axis:
+            if offset + size > shape[axis]:
+                raise ValueError(f"shards fill {offset + size} of axis {axis}, which holds {shape[axis]}")
+        elif size != shape[dim]:
+            raise ValueError(f"a shard is {tuple(piece)}, the parameter expects {shape[dim]} along axis {dim}")
+    return piece[axis]
+
+
+def place_shard(out: torch.Tensor, shard: torch.Tensor, merged: MergedParameter, shape: torch.Size, offset: int) -> int:
+    """Copy one shard into the parameter at `offset` along the axis; returns the shard's width there."""
+    shard = shard.to(device=out.device, dtype=out.dtype)
+    try:
+        found = piece_span(shard.shape, shape, merged.axis, offset)
+    except ValueError as error:
+        raise ValueError(f"the stored shards of {merged.target!r} do not fit it: {error}") from None
+    index = [slice(None)] * shard.dim()
+    index[merged.axis] = slice(offset, offset + found)
+    out[tuple(index)].copy_(shard)
+    return found
 
 
 def place(
@@ -186,12 +286,23 @@ def assemble(
 ) -> torch.Tensor:
     """Build the parameter of `shape` from its stored pieces, one piece in memory at a time per process.
 
-    Each pattern's pieces are stacked along the first axis in expert order; the pattern groups
+    A concatenated parameter is its shards laid end to end along its axis, in order. Otherwise
+    each pattern's pieces are stacked along the first axis in expert order; the pattern groups
     are joined along `join_dim`, gate before up for `gate_up_proj`. The patterns stay in order,
     because the second one starts where the first one's pieces end along the joined axis. With
     `workers` the parameter lives in shared memory while forked processes fill it, a range of
-    experts each, and is copied into private memory at the end.
+    experts each, and is copied into private memory at the end; shards are laid in this process.
     """
+    if merged.concatenated:
+        out = torch.empty(shape, device=device, dtype=dtype)
+        offset = 0
+        for source in merged.sources:
+            offset += place_shard(out, synthesize(source), merged, shape, offset)
+        if offset != shape[merged.axis]:
+            raise ValueError(
+                f"the stored shards of {merged.target!r} fill {offset} of axis {merged.axis}, which holds {shape[merged.axis]}"
+            )
+        return out
     out = torch.empty(shape, device=device, dtype=dtype)
     if workers is not None:
         out = out.share_memory_()

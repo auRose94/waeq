@@ -313,6 +313,42 @@ class EquationWeightStore:
             return self._synthesize_entry(entry, x, device=device, dtype=dtype, extrapolate=extrapolate, pooled=self._workers > 1)
         return self._synthesize_standalone(entry, device=device, dtype=dtype, pooled=self._workers > 1)
 
+    def synthesize_rows(
+        self,
+        tensor_name: str,
+        rows: torch.Tensor,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float16,
+    ) -> torch.Tensor:
+        """Some rows of a two-dimensional tensor stored on pages, as `synthesize_tensor` gives them.
+
+        Only the pages the rows lie on are read and decoded, in runs of neighbouring pages: for
+        an embedding too large to hold (Qwen4's n-gram table is 41 GB), the rows a context asks
+        for. Anything but a page-coded matrix is decoded whole and indexed.
+        """
+        entry, member = self.lookup(tensor_name)
+        if member is not None or entry.codec != "spline_quantile" or len(entry.shape) != 2:
+            return self.synthesize_tensor(tensor_name, device=device, dtype=dtype)[rows.to(device)]
+        started = time.perf_counter()
+        page, cols = int(entry.meta["page_size"]), entry.shape[1]
+        sorted_rows, order = torch.sort(rows.to("cpu", dtype=torch.long))
+        first = sorted_rows * cols
+        starts, ends = first // page, (first + cols - 1) // page
+        pages = torch.unique(torch.cat([starts, ends]))
+        values = torch.cat(
+            [
+                decode_tensor(self.reader.read_pages(entry.name, int(pages[lo]), int(pages[hi - 1]) + 1), device=device, dtype=dtype)
+                for lo, hi in _runs(pages)
+            ]
+        )
+        # the page a row starts on is the `rank`-th of those read; a row that runs on past a page
+        # has its next pages right behind it, because every page it lies on was read
+        position = torch.searchsorted(pages, starts)[:, None] * page + (first % page)[:, None] + torch.arange(cols)[None, :]
+        out = values[position.reshape(-1).to(device)].reshape(len(sorted_rows), cols)[order]
+        self._account(out, int(pages.numel()) * (page * int(entry.meta["bits"]) // 8 + int(entry.meta["num_knots"]) * 2), started)
+        return out
+
     def synthesize_tensor_sequential(
         self,
         tensor_name: str,
@@ -580,6 +616,8 @@ class EquationEmbedding(nn.Module):
         embedding_dim: int,
         padding_idx: int | None = None,
         compute_dtype: torch.dtype = torch.float16,
+        shards: tuple[tuple[str, int], ...] | None = None,
+        device: torch.device | str = "cpu",
     ) -> None:
         super().__init__()
         self._store = store
@@ -589,6 +627,15 @@ class EquationEmbedding(nn.Module):
         self.padding_idx = padding_idx
         self.compute_dtype = compute_dtype
         self._weight_memo: dict[str, tuple[tuple, torch.Tensor]] | None = None
+        # An embedding the checkpoint keeps in row shards: (stored name, rows), in order. The
+        # table is never held; each call decodes the rows it asks for.
+        self.shards = shards
+        self._stand_in = torch.empty((0, embedding_dim), dtype=compute_dtype, device=device)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        """What the table would be held in, empty: a model may ask its embedding for the device."""
+        return self._stand_in
 
     def set_weight_caching(self, enabled: bool) -> None:
         """Memoize the embedding weight, or drop the memo (no reset when already enabled)."""
@@ -598,6 +645,8 @@ class EquationEmbedding(nn.Module):
             self._weight_memo = None
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.shards is not None:
+            return self._from_shards(input_ids)
         key = (self.compute_dtype, input_ids.device)
         w = _memoized_weight(
             self._weight_memo,
@@ -610,11 +659,32 @@ class EquationEmbedding(nn.Module):
         )
         return F.embedding(input_ids, w, padding_idx=self.padding_idx)
 
+    def _from_shards(self, input_ids: torch.Tensor) -> torch.Tensor:
+        rows, inverse = torch.unique(input_ids.reshape(-1), return_inverse=True)
+        table = torch.empty((rows.numel(), self.embedding_dim), device=input_ids.device, dtype=self.compute_dtype)
+        base = 0
+        for source, count in self.shards:
+            here = (rows >= base) & (rows < base + count)
+            if here.any():
+                table[here] = self._store.synthesize_rows(source, rows[here] - base, device=input_ids.device, dtype=self.compute_dtype)
+            base += count
+        out = table[inverse.reshape(input_ids.shape)]
+        if self.padding_idx is not None:
+            out = out.masked_fill((input_ids == self.padding_idx).unsqueeze(-1), 0.0)
+        return out
+
     def extra_repr(self) -> str:
         return (
             f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
             f"weight={self.weight_name!r}"
         )
+
+
+def _runs(values: torch.Tensor) -> Iterator[tuple[int, int]]:
+    """[start, end) of every run of consecutive integers in the sorted 1-D tensor."""
+    breaks = (torch.diff(values) != 1).nonzero().flatten().tolist()
+    starts = [0, *[int(at) + 1 for at in breaks]]
+    return iter(zip(starts, [*starts[1:], len(values)]))
 
 
 def _set_submodule(root: nn.Module, path: str, new_module: nn.Module) -> None:
@@ -666,14 +736,20 @@ def stored_name_map(model: nn.Module, stored_names: Iterable[str]) -> dict[str, 
     return {key: stored for key, stored in renamed if key in state_keys}
 
 
-def _reject_unstored_weights(model: nn.Module, store: EquationWeightStore, waeq_path: str | os.PathLike[str]) -> None:
-    """Refuse an archive that leaves a Linear or Embedding weight of `model` without a stored tensor."""
+def _reject_unstored_weights(
+    model: nn.Module, store: EquationWeightStore, waeq_path: str | os.PathLike[str], merged: Iterable[str] = ()
+) -> None:
+    """Refuse an archive that leaves a Linear or Embedding weight of `model` without a stored tensor.
+
+    A weight in `merged` is filled from several stored tensors and does not need one of its own.
+    """
+    assembled = set(merged)
     missing = [
         name
         for mod_name, mod in model.named_modules()
         if isinstance(mod, (nn.Linear, nn.Embedding))
         for name in [f"{mod_name}.weight" if mod_name else "weight"]
-        if not store.has_tensor(name)
+        if name not in assembled and not store.has_tensor(name)
     ]
     if not missing:
         return
@@ -717,22 +793,49 @@ def _native_archive(store: EquationWeightStore) -> Any | None:
     return None if store._native is False else store._native
 
 
-def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore, device: torch.device, dtype: torch.dtype) -> int:
-    """Fill the parameters transformers assembles from several stored tensors: a layer's stacked experts.
+def _merge_plans(model: nn.Module, store: EquationWeightStore) -> list[MergedParameter]:
+    """The parameters of `model` that transformers assembles from pieces the archive stores apart.
 
-    Returns how many were filled; 0 for an architecture that keeps one tensor per parameter.
-    The Rust module of WoEQ fills them when it is installed and reads every piece: its threads
-    decode each piece straight into its slot, in this process. Otherwise, with more than one
-    worker, forked processes decode the pieces several experts at a time; with one worker, this
-    process does, on one torch thread, because the decode's operations are too small for torch's
-    intra-op threads to pay for themselves.
+    How many shards a concatenated one has is read from the model's config when its converter
+    names the attribute, on the text config when the model keeps one there.
     """
     declarations = merge_declarations(model)
     if not declarations:
-        return 0
+        return []
     rename = _checkpoint_key_renamer(model)
     stored_by_model_name = {rename(stored): stored for stored in store.reader.tensor_names}
-    plans = plan_merges(((name, param.shape) for name, param in model.named_parameters()), declarations, stored_by_model_name.get)
+    config = model.config
+
+    def counts(declaration: MergedParameter, name: str) -> int | None:
+        attribute = declaration.count_attribute
+        if attribute is None:
+            return None
+        for holder in (config, getattr(config, "text_config", None)):
+            value = getattr(holder, attribute, None)
+            if value is not None:
+                return int(value)
+        return None
+
+    return plan_merges(
+        ((name, param.shape) for name, param in model.named_parameters()), declarations, stored_by_model_name.get, counts
+    )
+
+
+def _materialize_merged_parameters(
+    model: nn.Module, store: EquationWeightStore, device: torch.device, dtype: torch.dtype, plans: list[MergedParameter]
+) -> int:
+    """Fill the parameters transformers assembles from several stored tensors: a layer's stacked
+    experts, or a parameter the checkpoint keeps in shards.
+
+    `plans` are the parameters to fill, as `_merge_plans` gives them. Returns how many were
+    filled. The Rust module of WoEQ fills the stacked ones when it is installed and reads every
+    piece: its threads decode each piece straight into its slot, in this process. Shards are laid
+    in this process. Otherwise, with more than one worker, forked processes decode the pieces
+    several experts at a time; with one worker, this process does, on one torch thread, because
+    the decode's operations are too small for torch's intra-op threads to pay for themselves.
+    """
+    if not plans:
+        return 0
 
     def install(plan: MergedParameter, value: torch.Tensor) -> None:
         # the skeleton is on the meta device, so the parameter is replaced rather than filled
@@ -746,12 +849,14 @@ def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore,
         value = assemble(plan, model.get_parameter(plan.target).shape, piece, device=device, dtype=dtype, workers=workers)
         install(plan, value)
 
+    stacked = [plan for plan in plans if not plan.concatenated]
+    done = 0
     native = _native_archive(store) if device.type == "cpu" and dtype in NATIVE_DTYPES else None
-    if native is not None and not all(plan.join_dim in CONTIGUOUS_JOINS for plan in plans):
+    if native is not None and not all(plan.join_dim in CONTIGUOUS_JOINS for plan in stacked):
         native = None  # a join the Rust module cannot write in place; the Python assembly can
-    if native is not None:
+    if native is not None and stacked:
         # asked before anything is decoded, so that a fall-back never wastes a parameter's work
-        lacking = native.unsupported([source for plan in plans for source in plan.sources])
+        lacking = native.unsupported([source for plan in stacked for source in plan.sources])
         if lacking:
             warnings.warn(
                 f"the Rust decoder does not read {len(lacking)} of the stacked experts' stored pieces, "
@@ -759,27 +864,30 @@ def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore,
                 stacklevel=2,
             )
         else:
-            for plan in plans:
+            for plan in stacked:
                 shape = model.get_parameter(plan.target).shape
                 install(plan, native_fill(plan, shape, native, dtype=dtype, workers=store.workers))
-            return len(plans)
+            done = len(stacked)
+            plans = [plan for plan in plans if plan.concatenated]
+    if not plans:
+        return done
 
     filled = 0
-    if store.workers > 1 and FORK_AVAILABLE and device.type == "cpu":
+    if store.workers > 1 and FORK_AVAILABLE and device.type == "cpu" and any(not plan.concatenated for plan in plans):
         try:
             # one pool for the whole model, so its processes start once
             with PieceWorkers(piece, store.workers) as workers:
                 for plan in plans:
-                    build(plan, workers)
+                    build(plan, None if plan.concatenated else workers)
                     filled += 1
-            return filled
+            return done + filled
         except WorkersStalled as stalled:
             warnings.warn(f"{stalled}; the remaining stacked parameters load in this process", stacklevel=2)
             workers.abort()
     with _one_torch_thread():
         for plan in plans[filled:]:
             build(plan, None)
-    return len(plans)
+    return done + len(plans)
 
 
 @contextmanager
@@ -795,7 +903,6 @@ def _one_torch_thread() -> Iterator[None]:
 
 def _materialize_remaining_meta_tensors(
     model: nn.Module,
-    hf_config: Any,
     store: EquationWeightStore,
     device: torch.device,
     dtype: torch.dtype,
@@ -817,10 +924,12 @@ def _materialize_remaining_meta_tensors(
         has_meta_buf = any(b.is_meta for _, b in mod.named_buffers(recurse=False))
         if not has_meta_buf:
             continue
-        # Try clean re-instantiation for RotaryEmbedding modules (restores exact inv_freq)
+        # Try clean re-instantiation for RotaryEmbedding modules (restores exact inv_freq), on the
+        # model's own config: a checkpoint of a vision-language model carries a composite config, whose
+        # text part is the one the module was built on (Qwen4's frequencies come out zero otherwise)
         if "rotary" in type(mod).__name__.lower():
             try:
-                rebuilt = type(mod)(config=hf_config).to(device)
+                rebuilt = type(mod)(config=model.config).to(device)
                 _set_submodule(model, mod_name, rebuilt)
                 continue
             except Exception:
@@ -830,11 +939,61 @@ def _materialize_remaining_meta_tensors(
             if not buf.is_meta:
                 continue
             full_name = f"{mod_name}.{buf_name}" if mod_name else buf_name
-            if store.has_tensor(full_name):
-                val = store.synthesize_tensor(full_name, device=device, dtype=buf.dtype)
+            if buf.is_floating_point():
+                if store.has_tensor(full_name):
+                    val = store.synthesize_tensor(full_name, device=device, dtype=buf.dtype)
+                else:
+                    val = torch.zeros(buf.shape, device=device, dtype=buf.dtype)
             else:
-                val = torch.zeros(buf.shape, device=device, dtype=buf.dtype)
+                val = _integer_buffer(model, mod, mod_name, buf_name, buf, store, device=device)
             mod.register_buffer(buf_name, val, persistent=buf_name in mod._buffers)
+
+
+def _integer_buffer(
+    model: nn.Module, mod: nn.Module, mod_name: str, buf_name: str, meta: torch.Tensor, store: EquationWeightStore, *, device: torch.device
+) -> torch.Tensor:
+    """An integer buffer of the model left on the meta device: the model's own value for it.
+
+    The archive keeps a 1-D tensor as float16, which holds an integer only up to 2048 without
+    loss, and the head offsets of Qwen4's n-gram embedding run to 160 million: so a stored copy
+    is never rounded back. As for a new model, the model's initializer fills the buffer, with the
+    module's parameters kept out of its reach on the meta device. A buffer it leaves alone is
+    an exact copy from the archive when there is one, and zeros otherwise.
+    """
+    full_name = f"{mod_name}.{buf_name}" if mod_name else buf_name
+
+    def initialized(fill: int) -> torch.Tensor:
+        mod.register_buffer(buf_name, torch.full(meta.shape, fill, device=device, dtype=meta.dtype), persistent=True)
+        with torch.no_grad():
+            model._init_weights(mod)
+        return getattr(mod, buf_name)
+
+    with _parameters_on_meta(mod):
+        fills = [initialized(fill) for fill in (0, 1, 2)]
+    if all(torch.equal(fills[0], other) for other in fills[1:]):
+        return fills[0]
+    if not store.has_tensor(full_name):
+        return torch.zeros(meta.shape, device=device, dtype=meta.dtype)
+    stored = store.synthesize_tensor(full_name, device=device, dtype=torch.float32)
+    if not torch.equal(stored.to(meta.dtype).to(stored.dtype), stored):
+        raise ValueError(
+            f"{full_name!r} is an integer buffer of {type(model).__name__} that the model does not compute, and the "
+            f"archive keeps as float16, which rounds it; it cannot be loaded exactly from {store.reader.path}."
+        )
+    return stored.to(meta.dtype)
+
+
+@contextmanager
+def _parameters_on_meta(module: nn.Module) -> Iterator[None]:
+    """Stand the module's own parameters on the meta device, so that nothing writes them; put them back after."""
+    parameters = list(module.named_parameters(recurse=False))
+    for name, param in parameters:
+        setattr(module, name, nn.Parameter(torch.empty(param.shape, device="meta", dtype=param.dtype), requires_grad=False))
+    try:
+        yield
+    finally:
+        for name, param in parameters:
+            setattr(module, name, param)
 
 
 def _sample_next_token(
@@ -959,13 +1118,52 @@ class EquationCausalLM:
             with torch.device("meta"):
                 model = AutoModelForCausalLM.from_config(hf_config)
             store.stored_names = stored_name_map(model, reader.tensor_names)
-            _reject_unstored_weights(model, store, waeq_path)
+            plans = _merge_plans(model, store)
+
+            # An embedding the checkpoint keeps in row shards is not assembled (Qwen4's n-gram
+            # table is 41 GB): the module synthesizes the rows a context asks for.
+            shards_by_target: dict[str, tuple[tuple[str, int], ...]] = {}
+            kept = []
+            for plan in plans:
+                owner, _, leaf = plan.target.rpartition(".")
+                module = model.get_submodule(owner)
+                if plan.concatenated and plan.axis == 0 and leaf == "weight" and isinstance(module, nn.Embedding):
+                    shards = tuple((source, store.reader.get_entry(source).shape[0]) for source in plan.sources)
+                    held = sum(count for _, count in shards)
+                    if held != module.num_embeddings:
+                        raise ValueError(
+                            f"{plan.target!r} has {module.num_embeddings} rows, and the archive's shards hold {held}"
+                        )
+                    shards_by_target[plan.target] = shards
+                else:
+                    kept.append(plan)
+            plans = kept
+            merged = {plan.target for plan in plans} | set(shards_by_target)
+            _reject_unstored_weights(model, store, waeq_path, merged)
 
             eq_linears: list[EquationLinear] = []
             # Replace nn.Linear and nn.Embedding modules with live equation synthesizers
             for mod_name, mod in list(model.named_modules()):
+                w_name = f"{mod_name}.weight" if mod_name else "weight"
+                if isinstance(mod, nn.Embedding) and w_name in shards_by_target:
+                    _set_submodule(
+                        model,
+                        mod_name,
+                        EquationEmbedding(
+                            store,
+                            w_name,
+                            mod.num_embeddings,
+                            mod.embedding_dim,
+                            padding_idx=mod.padding_idx,
+                            compute_dtype=eff_dtype,
+                            shards=shards_by_target[w_name],
+                            device=dev,
+                        ),
+                    )
+                    continue
+                elif w_name in merged:
+                    continue  # assembled from stored pieces below, as one whole parameter
                 if isinstance(mod, nn.Linear):
-                    w_name = f"{mod_name}.weight" if mod_name else "weight"
                     b_name = f"{mod_name}.bias" if mod_name else "bias"
                     bias_tensor = (
                         store.synthesize_tensor(b_name, device=dev, dtype=eff_dtype)
@@ -985,7 +1183,6 @@ class EquationCausalLM:
                     _set_submodule(model, mod_name, eq_mod)
                     eq_linears.append(eq_mod)
                 elif isinstance(mod, nn.Embedding):
-                    w_name = f"{mod_name}.weight" if mod_name else "weight"
                     eq_emb = EquationEmbedding(
                         store=store,
                         weight_name=w_name,
@@ -996,8 +1193,8 @@ class EquationCausalLM:
                     )
                     _set_submodule(model, mod_name, eq_emb)
 
-            _materialize_merged_parameters(model, store, dev, eff_dtype)
-            _materialize_remaining_meta_tensors(model, hf_config, store, dev, eff_dtype)
+            _materialize_merged_parameters(model, store, dev, eff_dtype, plans)
+            _materialize_remaining_meta_tensors(model, store, dev, eff_dtype)
             # Reset stats so initialization of 1D norms/biases isn't counted as inference traffic
             store.stats.reset()
 
