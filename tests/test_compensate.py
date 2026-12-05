@@ -4,32 +4,39 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
 
 from waeq.cli import main as cli_main
-from waeq.codecs import decode_tensor, encode_tensor
+from waeq.codecs import decode_tensor, decode_trajectory_at, encode_tensor
+from waeq.codecs.entropy_levels import encode_entropy_levels
 from waeq.codecs.quantile_curve import encode_quantile_curve
 from waeq.codecs.spline_quantile import encode_spline_quantile
 from waeq.compensate import (
     Compensator,
     HessianStore,
     PageQuantizer,
+    UniformQuantizer,
     calibration_batches_from_texts,
     check_compensation_config,
     collect_input_hessians,
     gptq_indices,
     linear_name_of_tensor,
+    make_quantizer,
     output_error,
 )
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
+from waeq.entropy import canonical_table, decode_stream
 from waeq.math_ops import _lloyd_max_centroids, fit_spline_quantile_pages, unpack_bits
 from waeq.runtime import EquationCausalLM
+from waeq.safetensors_io import SafeTensorsModelSource
 from waeq.types import CodecConfig
 
 PAGE_CODECS = ("spline_quantile", "quantile_curve")
+GPTQ_PAGE_CODECS = (*PAGE_CODECS, "entropy_levels")
 
 
 def _config(sub_codec: str = "spline_quantile", bits: int = 4, **overrides) -> CodecConfig:
@@ -130,11 +137,87 @@ def test_page_quantizer_nearest_matches_the_page_codec(sub_codec: str) -> None:
     assert torch.allclose(quantizer.value(nearest, page_ids), decode_tensor(blob, "cpu", torch.float32))
 
 
-@pytest.mark.parametrize("sub_codec", PAGE_CODECS)
+def _stored_cells(arrays: dict, meta: dict) -> torch.Tensor:
+    """The cells an entropy_levels stream stores, read from it.
+
+    `arrays` and `meta` are a tensor blob's, or those of one basis of a trajectory's.
+    """
+    table = canonical_table(np.frombuffer(arrays["code_lengths"], dtype=np.uint8).astype(np.int64))
+    starts = np.frombuffer(arrays["segment_offsets"], dtype="<u4").astype(np.int64).tolist()
+    page = int(meta["page_size"])
+    per, total = int(meta["pages_per_segment"]) * page, int(meta["num_pages"]) * page
+    cells, at = [], 0
+    for segment, start in enumerate(starts):
+        stop = starts[segment + 1] if segment + 1 < len(starts) else len(arrays["stream"])
+        count = min(per, total - at)
+        cells.append(decode_stream(arrays["stream"][start:stop], table, count))
+        at += count
+    return torch.from_numpy(np.concatenate(cells)) if cells else torch.zeros(0, dtype=torch.int64)
+
+
+def test_uniform_quantizer_nearest_matches_the_page_codec() -> None:
+    torch.manual_seed(2)
+    weight = torch.randn(37, 300)  # 11,100 elements: 2 elements of padding
+    config = _config("entropy_levels")
+    quantizer = UniformQuantizer(weight, config)
+    page_ids = quantizer.page_ids_all()
+    nearest = quantizer.assign(weight, page_ids)
+
+    blob = encode_entropy_levels("w", weight, config)
+    flat = nearest.reshape(-1)
+    # the cells the codec takes, the padding's with them; and the codec's reconstruction of them
+    assert torch.equal(_stored_cells(blob.arrays, blob.meta), torch.cat([flat, flat[-1:].expand(quantizer.pad)]))
+    assert torch.equal(quantizer.value(nearest, page_ids), decode_tensor(blob, "cpu", torch.float32))
+    # its grid is the codec's
+    assert encode_entropy_levels("w", weight, config, indices=nearest, grid=quantizer.grid) == blob
+
+
+def test_uniform_quantizer_assigns_the_cell_a_brute_force_search_finds() -> None:
+    torch.manual_seed(8)
+    weight = torch.randn(9, 300)
+    quantizer = UniformQuantizer(weight, _config("entropy_levels"))
+    grid = quantizer.grid
+    given = quantizer.assign(weight, quantizer.page_ids_all()).reshape(-1).tolist()
+    scale = quantizer.scale.tolist()
+    # the runs of the grid; 0 is an edge, as no cell spans it
+    edges = [(cell + grid.first) * grid.step for cell in range(grid.centroids.size + 1)]
+    assert len(set(given)) > 10  # the weights are spread over the grid
+    for i, (value, page) in enumerate(zip(weight.reshape(-1).tolist(), quantizer.page_ids_all().reshape(-1).tolist())):
+        unit = value / scale[page]
+        inside = [cell for cell in range(grid.centroids.size) if edges[cell] <= unit < edges[cell + 1]]
+        expected = inside[0] if inside else (0 if unit < edges[0] else grid.centroids.size - 1)
+        if given[i] != expected:  # on an edge, to within the rounding of two divisions: either neighbour
+            assert abs(given[i] - expected) == 1
+            assert min(abs(unit - edge) for edge in edges) < 1e-4 * grid.step
+
+
+def test_uniform_quantizer_holds_to_the_cells_at_the_ends_and_gives_a_zero_page_zeros() -> None:
+    torch.manual_seed(9)
+    weight = torch.randn(4, 256)
+    weight[2] = 0.0
+    quantizer = UniformQuantizer(weight, _config("entropy_levels"))
+    last = quantizer.centroids.numel() - 1
+    far = torch.tensor([[-1e30], [1e30]])  # as far as error feedback would never move a weight
+    assert quantizer.assign(far, torch.zeros(2, 1, dtype=torch.long)).flatten().tolist() == [0, last]
+    page = quantizer.page_ids_all()[2]
+    cells = quantizer.assign(weight[2], page)
+    assert torch.all(cells == -quantizer.first) and torch.all(quantizer.value(cells, page) == 0)
+    # what it is for
+    with pytest.raises(ValueError, match="entropy_levels page codec"):
+        UniformQuantizer(weight, _config("spline_quantile"))
+    with pytest.raises(ValueError, match="2D weight"):
+        UniformQuantizer(weight[0], _config("entropy_levels"))
+    with pytest.raises(ValueError, match="PageQuantizer is for"):
+        PageQuantizer(weight, _config("entropy_levels"))
+    assert isinstance(make_quantizer(weight, _config("quantile_curve")), PageQuantizer)
+    assert isinstance(make_quantizer(weight, _config("entropy_levels")), UniformQuantizer)
+
+
+@pytest.mark.parametrize("sub_codec", GPTQ_PAGE_CODECS)
 def test_gptq_with_identity_hessian_is_nearest_rounding(sub_codec: str) -> None:
     torch.manual_seed(3)
     weight = torch.randn(48, 320)
-    quantizer = PageQuantizer(weight, _config(sub_codec))
+    quantizer = make_quantizer(weight, _config(sub_codec))
     result = gptq_indices(weight, torch.eye(320), quantizer)
     nearest = quantizer.assign(weight, quantizer.page_ids_all())
     assert torch.equal(result.indices, nearest)
@@ -155,6 +238,29 @@ def test_gptq_lowers_output_error_on_correlated_inputs() -> None:
     )
     # every index is a valid level
     assert int(result.indices.min()) >= 0 and int(result.indices.max()) < 16
+
+
+@pytest.mark.parametrize("bits", [3, 4, 6])
+def test_gptq_on_entropy_levels_lowers_output_error_and_the_archive_holds_the_cells_it_chose(bits: int) -> None:
+    torch.manual_seed(4)
+    weight = torch.randn(64, 512)
+    hessian = _correlated_hessian(512, 4096, rho=0.9)
+    config = _config("entropy_levels", bits=bits)
+    quantizer = UniformQuantizer(weight, config)
+    result = gptq_indices(weight, hessian, quantizer)
+    # 6 bits is here for the cells nothing falls in under nearest rounding: error feedback moves
+    # weights into those, and their level was once counted from the wrong place
+    assert result.output_error < 0.5 * result.nearest_output_error
+    page_ids = quantizer.page_ids_all()
+    assert result.output_error == pytest.approx(
+        output_error(weight, quantizer.value(result.indices, page_ids), hessian), rel=1e-4
+    )
+    assert int(result.indices.min()) >= 0 and int(result.indices.max()) < quantizer.centroids.numel()
+    # the archive holds those cells, and the levels they were chosen against
+    blob = encode_entropy_levels("w", weight, config, indices=result.indices, grid=quantizer.grid)
+    assert torch.equal(_stored_cells(blob.arrays, blob.meta)[: weight.numel()].reshape(weight.shape), result.indices)
+    assert torch.equal(decode_tensor(blob, "cpu", torch.float32), quantizer.value(result.indices, page_ids))
+    assert abs(blob.meta["mean_code_bits"] - bits) < 0.01  # the code is made from the cells it chose
 
 
 def test_act_order_keeps_indices_in_column_order() -> None:
@@ -279,8 +385,9 @@ def test_linear_name_of_tensor() -> None:
     [
         dict(compensate="awq"),
         dict(compensate="gptq", hybrid_sub_codec="dct_block"),
-        dict(compensate="gptq", trajectory_ratio=0.5),
+        dict(compensate="gptq", hybrid_sub_codec="entropy_levels", trajectory_ratio=0.5),
         dict(compensate="imatrix", trajectory_mode="chebyshev"),
+        dict(compensate="imatrix", hybrid_sub_codec="entropy_levels"),  # one grid a tensor: no curve to weight
     ],
 )
 def test_check_rejects_unsupported_compensation_configs(overrides: dict) -> None:
@@ -290,8 +397,10 @@ def test_check_rejects_unsupported_compensation_configs(overrides: dict) -> None
 
 def test_check_accepts_the_supported_compensation_configs() -> None:
     check_compensation_config(_config(compensate="gptq"))
+    check_compensation_config(_config(compensate="gptq", hybrid_sub_codec="entropy_levels"))
     check_compensation_config(_config(compensate="imatrix", hybrid_sub_codec="quantile_curve"))
     check_compensation_config(CodecConfig(codec="spline_quantile", compensate="gptq"))
+    check_compensation_config(CodecConfig(codec="entropy_levels", compensate="gptq"))
     check_compensation_config(_config(hybrid_sub_codec="dct_block"))  # none: anything goes
 
 
@@ -313,6 +422,14 @@ def test_compensator_falls_back_to_nearest_without_calibration_data() -> None:
     imatrix.store.put("blk.fc", torch.eye(64) * 3.0)
     kwargs = imatrix.page_kwargs("blk.fc.weight", weight)
     assert torch.allclose(kwargs["column_weights"], torch.ones(64))
+
+    # on entropy-coded levels the grid comes with the cells: the codec stores the levels they were chosen against
+    uniform = Compensator(_config("entropy_levels", compensate="gptq"), HessianStore())
+    uniform.store.put("blk.fc", _correlated_hessian(64, 512, 0.9))
+    kwargs = uniform.page_kwargs("blk.fc.weight", weight)
+    assert set(kwargs) == {"indices", "grid"}
+    blob = encode_entropy_levels("w", weight, _config("entropy_levels"), **kwargs)
+    assert torch.equal(_stored_cells(blob.arrays, blob.meta), kwargs["indices"].reshape(-1))
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +474,49 @@ def test_encode_with_compensation_round_trips(tmp_path: Path, tiny_hf_llama_fact
         assert res.generated_tokens > 0
 
 
+def test_an_archive_with_gptq_on_entropy_levels_holds_the_cells_it_chose(tmp_path: Path, tiny_hf_llama_factory) -> None:
+    src_dir = tiny_hf_llama_factory(tmp_path / "src", tied=True)
+    base = dict(codec="hybrid", trajectory_mode="spline", trajectory_ratio=1.0, hybrid_sub_codec="entropy_levels",
+                bits=4, page_size=256)
+    rtn = encode_safetensors_model(
+        src_dir, tmp_path / "rtn.waeq", CodecConfig(**base), device="cpu", compute_metrics=False,
+    ).manifest
+    cache = tmp_path / "h"
+    config = CodecConfig(**base, compensate="gptq", calibration_samples=2, calibration_length=32)
+    manifest = encode_safetensors_model(
+        src_dir, tmp_path / "gptq.waeq", config,
+        device="cpu", compute_metrics=False, calibration_texts=[_CALIB_TEXT], hessian_cache=cache, keep_hessians=True,
+    ).manifest
+    assert manifest.sha256 != rtn.sha256
+    assert abs(manifest.payload_bytes - rtn.payload_bytes) < 0.01 * rtn.payload_bytes  # cells moved, the rate barely
+    comp = manifest.summary_metrics["compensation"]
+    assert comp["mode"] == "gptq" and comp["compensated_tensors"] == 28 and comp["skipped_tensors"] == 1
+    assert 0 < comp["output_error_vs_nearest"] < 1.0
+
+    # one matrix over again, from the statistics the encode kept: the archive holds the cells gptq chose
+    name = "model.layers.1.mlp.up_proj.weight"
+    weight = SafeTensorsModelSource(src_dir).get_tensor(name).float()
+    hessian = torch.load(cache / "model__layers__1__mlp__up_proj.pt", weights_only=True)
+    quantizer = UniformQuantizer(weight, CodecConfig(**base))
+    chosen = gptq_indices(weight, hessian, quantizer).indices
+    assert not torch.equal(chosen, quantizer.assign(weight, quantizer.page_ids_all()))
+    with WaeqReader(tmp_path / "gptq.waeq") as reader:
+        blob = reader.read_blob(reader.lookup_member(name)[0])
+    assert blob.meta["sub_codec"] == "entropy_levels"
+    prefix = "basis_1."
+    basis = {key[len(prefix):]: data for key, data in blob.arrays.items() if key.startswith(prefix)}
+    stored = _stored_cells(basis, blob.meta["sub_metas"][1])[: weight.numel()].reshape(weight.shape)
+    assert torch.equal(stored, chosen)
+    # and so at the levels they were chosen against, which is what the layer is given
+    assert torch.equal(decode_trajectory_at(blob, 1.0, dtype=torch.float32),
+                       quantizer.value(chosen, quantizer.page_ids_all()))
+
+    with EquationCausalLM.from_waeq(tmp_path / "gptq.waeq", device="cpu", residency="compact",
+                                    verify_checksum=True) as lm:
+        res = lm.generate("once upon a time", max_new_tokens=4, do_sample=False)
+        assert res.generated_tokens > 0
+
+
 def test_encode_rejects_compensation_it_cannot_do(tmp_path: Path, tiny_hf_llama_factory) -> None:
     src_dir = tiny_hf_llama_factory(tmp_path / "src", tied=True)
     config = _config(hybrid_sub_codec="dct_block", compensate="gptq")
@@ -364,14 +524,15 @@ def test_encode_rejects_compensation_it_cannot_do(tmp_path: Path, tiny_hf_llama_
         encode_safetensors_model(src_dir, tmp_path / "x.waeq", config, calibration_texts=[_CALIB_TEXT])
 
 
-def test_cli_encode_with_compensation(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
+@pytest.mark.parametrize("sub_codec", ["spline_quantile", "entropy_levels"])
+def test_cli_encode_with_compensation(tmp_path: Path, capsys, tiny_hf_llama_factory, sub_codec: str) -> None:
     src_dir = tiny_hf_llama_factory(tmp_path / "src", tied=True)
     text_file = tmp_path / "calib.txt"
     text_file.write_text(_CALIB_TEXT, encoding="utf-8")
     archive = tmp_path / "gptq.waeq"
     rc = cli_main([
         "encode", str(src_dir), str(archive),
-        "--codec", "hybrid", "--hybrid-sub-codec", "spline_quantile", "--bits", "4", "--page-size", "256",
+        "--codec", "hybrid", "--hybrid-sub-codec", sub_codec, "--bits", "4", "--page-size", "256",
         "--compensate", "gptq", "--act-order", "--calib-text-file", str(text_file),
         "--calib-samples", "2", "--calib-length", "32",
         "--hessian-cache", str(tmp_path / "h"), "--device", "cpu", "--quiet",

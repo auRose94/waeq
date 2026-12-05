@@ -62,10 +62,13 @@ class CodecConfig:
             - "none": round to the nearest level of its page (default).
             - "gptq": column-wise error feedback; each column's rounding error is pushed onto
               the columns not yet quantized so the layer's output cancels it. Matrices of an
-              identity trajectory or of a per-tensor codec, spline_quantile/quantile_curve pages.
+              identity trajectory or of a per-tensor codec, spline_quantile/quantile_curve pages
+              or entropy_levels ones.
             - "imatrix": importance-weighted Lloyd-Max codebooks, weighted by diag(H) of the
-              input second moments; no column loop.
-            Only the level indices change; decoding and the archive layout are the same.
+              input second moments; no column loop. Not for entropy_levels, whose levels are
+              not fitted.
+            Only the level indices change, so decoding needs nothing extra; with entropy_levels
+              the stream follows the cells, and its length moves by a little.
         gptq_blocksize: Columns processed per block in the lazy error-feedback update.
         gptq_damp: Damping added to the Hessian diagonal, as a fraction of its mean.
         gptq_act_order: Quantize columns by decreasing input energy instead of left to right.

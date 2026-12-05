@@ -1,9 +1,9 @@
 # Entropy-coded levels: the plan
 
-**Status:** 2026-12-05. Phases 1 and 2 are done, as commits on the branch `entropy-levels`; the
-other phases are not started. The decisions below stand as recommended. Each phase is a commit
-on that branch, leaves the suite green, and leaves every archive that does not ask for the new
-codec byte for byte what it is today.
+**Status:** 2026-12-05. Phases 1, 2 and 3 are done, as commits on the branch `entropy-levels`;
+the other phases are not started. The decisions below stand as recommended. Each phase is a
+commit on that branch, leaves the suite green, and leaves every archive that does not ask for
+the new codec byte for byte what it is today.
 
 ## The idea in one paragraph
 
@@ -63,8 +63,8 @@ with or without `ghost_knots` and `pin_ends`) or as a standalone tensor codec.
 | Array | dtype | Holds |
 |---|---|---|
 | `scale` | float16, one per page | the page's RMS |
-| `centroids` | float32, one per cell | the mean unit value of each cell |
-| `code_lengths` | uint8, one per cell | the Huffman code length of each cell (0: a cell nothing falls in) |
+| `centroids` | float32, one per cell | the mean unit value of each cell; the middle of the cell where no weight falls |
+| `code_lengths` | uint8, one per cell | the Huffman code length of each cell (0: a cell no weight is stored in) |
 | `stream` | uint8 | the codes, most significant bit first |
 | `segment_offsets` | uint32, one per segment | where each segment starts in `stream` |
 
@@ -76,7 +76,8 @@ Encoding a tensor:
 1. Cut it into pages of 512 as every page codec does; `scale` is each page's RMS in float16.
 2. Divide by the scale. One step for the whole tensor, in these units, chosen so that the mean
    Huffman code length hits the target rate (a bisection, encoder side only).
-3. A weight's cell is `floor(unit / step)`. `centroids` are the mean unit value of each cell.
+3. A weight's cell is `floor(unit / step)`, unless error compensation chose it (Phase 3).
+   `centroids` are the mean unit value of each cell.
 4. One Huffman table per tensor, canonical: codes assigned shortest first, then by cell number.
 5. The stream is cut into **byte-aligned segments of 64 pages** (32,768 weights, about 13.8 KB at
    4.25 bits), each decodable on its own.
@@ -89,6 +90,11 @@ Rules that need writing down once, here, because both languages must agree:
 - **A page whose RMS is zero** (or underflows float16) is stored with `scale` 0 and every weight
   in cell 0. It decodes to exactly 0.
 - **A weight pushed outside the cells by GPTQ** is clamped to the last cell.
+- **A cell nothing falls in takes the middle of its own run as its level**, so the table of
+  levels is finite and monotone. Such a cell has no code and nothing decodes to it, until GPTQ
+  moves a weight into it, which is what the rule is for. Phase 3 found the midpoint counted
+  from zero rather than from where the grid starts, which is wrong wherever the lowest cell is
+  not 0, as it is not for weights on both sides of zero.
 - **The stream's last byte is padded with zero bits**; the decoder reads `num_pages * page_size`
   symbols per segment and ignores the rest.
 - **A lone used level takes one bit.** A code length of 0 is how the table says a cell is unused,
@@ -103,8 +109,8 @@ Rules that need writing down once, here, because both languages must agree:
 **Why segments and not one stream per tensor:** WoEQ's threads split a tensor into page chunks
 that are each decoded on their own, its Python module's `decode_into_many` relies on that, and a
 single Huffman stream can only be read from its start. Segments keep every existing parallel
-path. They also make a Python decoder possible without a loop over a billion symbols: all the
-segments of a tensor can be decoded in lockstep, one vectorized step per symbol position.
+path. They would also make a vectorized Python decoder possible, with all the segments of a
+tensor decoded in lockstep; that one was not written (Phase 2), speed being left to Rust and HIP.
 
 ## Decisions to make before Phase 1
 
@@ -163,8 +169,8 @@ touches only those two files. (It was: 38 passed, the whole suite 314 passed and
   to the bit; a WoEQ that does not know the codec opens the archive and leaves its tensors to
   Python; `encode`, `inspect`, `generate`, `eval` and `verify` run from the command line.
 - What it settled: a cell nothing falls in takes its midpoint, so the table of cells stays finite
-  and monotone. The decoder is the plain one of Phase 1: speed was left to Rust and HIP, and no
-  vectorized Python decoder was written.
+  and monotone (counted from the wrong place until Phase 3 found it). The decoder is the plain
+  one of Phase 1: speed was left to Rust and HIP, and no vectorized Python decoder was written.
 - Measured on Qwen2.5-1.5B-Instruct, with WoEQ off the path. The archive is 757 MiB at 4.034
   bits/param (the shipped 4-bit archive is 797 MiB at 4.25), every one of the 197 page-coded
   tensors at the 4.000 code bits asked for. The encode takes 14 minutes, most of it the encoder's
@@ -178,18 +184,55 @@ followed by `waeq generate` runs end to end **without** WoEQ installed; the arch
 bits/param plus tables; and the time to load the 1.5B through `decoder="python"` is written
 down. (It was: the suite green with and without WoEQ's module, 340 passed with it on the path.)
 
-### Phase 3: GPTQ on the new levels (S to M)
+### Phase 3: GPTQ on the new levels (S to M). Done
 
-- `src/waeq/compensate.py`: a `UniformQuantizer` beside `PageQuantizer` with the same four
-  methods `gptq_indices` calls (`assign`, `value`, `page_ids_for_column`, `page_ids_all`);
-  `COMPENSATED_PAGE_CODECS` gains the codec; `Compensator.page_kwargs` picks the quantizer by
-  page codec. No new calibration code: the Hessian cache is reused as it is.
-- The encoder computes the code table from the indices it is given, and records the rate it
-  achieved (GPTQ moves it a little: 4.252 against 4.250 bits/param in the harness).
-- Tests in `tests/test_compensate.py`: `assign` against a brute-force nearest cell; clamp at the
-  end cells; an archive encoded with `--compensate gptq` decodes to the indices GPTQ chose.
+- `src/waeq/compensate.py`: a `UniformQuantizer` beside `PageQuantizer`, both under a `Quantizer`
+  base class that holds the page arithmetic they share (`page_ids`, `page_ids_for_column`,
+  `page_ids_all`). The new quantizer fits the grid the codec would fit, from the same stored
+  scales and the same values in units of them, so its nearest cells are the codec's own, to the
+  bit, and its level for a cell is the decoder's. `make_quantizer` picks by page codec;
+  `COMPENSATED_PAGE_CODECS` gains the codec; `imatrix` is refused for it, as it weights the
+  fitting of a page's curve and these levels are one grid. No new calibration code.
+- `fit_levels` in `src/waeq/entropy.py`, a pure function: the step `find_step` gives, the first
+  cell and the level of each cell, as a `LevelGrid`. The codec fits its grid through it, and
+  takes two keyword arguments: `indices`, cells chosen outside it in place of the nearest ones,
+  and `grid`, the grid they were chosen from. The compensator hands back both, so the grid is
+  fitted once.
+- What it settled: the archive stores the levels GPTQ chose against, the grid's, and not the
+  means of the cells as GPTQ left them. That is the arrangement the harness measured, and it is
+  how the page codecs behave, their curves fitted before any index is chosen. The Huffman code
+  is made from the cells GPTQ chose, so `mean_code_bits` is the rate achieved.
+- What it found: the level of a cell nothing falls in was counted from zero rather than from
+  where the grid starts (the rule above, and a commit of its own). GPTQ moved a tensor's largest
+  weight into the empty cell beside it, the level came back 70 cells away, and at 6 bits its
+  output error stood above nearest rounding's. With the level right, GPTQ lowers the output
+  error more on these levels than on the page curves at every rate tried: at an input
+  correlation of 0.5, to 0.52, 0.49 and 0.50 of nearest at 3, 4 and 6 bits, where the page
+  curves give 0.76, 0.71 and 0.53.
+- Tests, in `tests/test_compensate.py`: the quantizer's nearest cells are the cells the codec
+  stores, and its reconstruction of them the codec's, to the bit; `assign` is the cell a
+  brute-force search over the grid's runs finds, and holds to the end cells; a page of zeros
+  gives zeros; under an identity Hessian GPTQ is nearest rounding, on either quantizer; GPTQ
+  lowers the output error at 3, 4 and 6 bits and the blob holds the cells it chose; an archive
+  of the tiny model encoded with `--compensate gptq` holds, for a matrix taken up again by hand,
+  the cells `gptq_indices` gives from the statistics the encode kept, and decodes to the levels
+  they were chosen against; `imatrix` is refused for the codec; the command line takes it. In
+  `tests/test_entropy_levels.py`: the codec given the nearest cells writes the blob it would
+  have written, and cells chosen otherwise are stored as given, on the grid's levels, and coded
+  by what is stored; cells off the grid are refused.
+- Measured on Qwen2.5-1.5B-Instruct, with WoEQ off the path: the encode takes 11 minutes, 281 s
+  of it the calibration passes (32 blocks of WikiText, the statistics held in memory), and
+  writes 757.6 MiB at 4.04 bits/param. All 196 matrices are compensated; the embedding is left
+  to nearest rounding, as no Linear sees it. The output error is 0.218 of nearest rounding's
+  (6.6 dB lower), where the shipped 4-bit pages with the same GPTQ give 0.260 (5.85 dB), each
+  against its own nearest. In the matrices sampled, GPTQ moved the cell of 18 to 25% of the
+  weights, by at most 4 cells. The code takes 4.00275 bits a weight against the 4.00000 asked
+  for, the piece furthest from its target 0.017 bits over, so the stream is 0.068% longer,
+  531,168 bytes. GPTQ filled 201 cells that nearest rounding leaves empty, and left 231 empty
+  that nearest rounding uses.
 
 Done when CI is green and the encode of the 1.5B with compensation runs through the new codec.
+(It was: the suite green with and without WoEQ's module, 354 passed with it on the path.)
 
 ### Phase 4: measure it through the real pipeline, and write it down (M)
 

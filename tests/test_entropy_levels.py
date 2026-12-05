@@ -14,15 +14,18 @@ from waeq.codecs import (
     encode_tensor,
     encode_trajectory,
 )
+from waeq.codecs.base import pad_to_pages
 from waeq.codecs.entropy_levels import (
     PAGES_PER_SEGMENT,
     decode_entropy_levels,
     encode_entropy_levels,
+    page_scales,
+    unit_values,
 )
 from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
-from waeq.entropy import find_step
+from waeq.entropy import cell_indices, find_step, fit_levels, huffman_lengths
 from waeq.eval import compare_source_vs_waeq
 from waeq.native import native_module
 from waeq.runtime import EquationCausalLM
@@ -157,6 +160,50 @@ def test_a_cell_nothing_falls_in_takes_its_own_midpoint() -> None:
     assert empty.size > 50 and empty[0] > used[used < empty[0]].max() and empty[-1] < used[used > empty[-1]].min()
     np.testing.assert_allclose(means[empty], (empty + first + 0.5) * step, rtol=1e-6)
     assert np.all(np.diff(means) > 0)
+
+
+def test_the_codec_takes_cells_chosen_for_it_with_the_grid_they_came_from() -> None:
+    w = _gaussian(13, (37, 300))  # 11,100 weights: 43 pages of 256 and 68 of padding
+    config = CodecConfig(codec="entropy_levels", bits=4, page_size=256)
+    plain = encode_tensor("w", w, config)
+    pages, pad = pad_to_pages(w.reshape(-1), config.page_size)
+    scale = page_scales(pages.numpy())
+    grid = fit_levels(unit_values(pages.numpy(), scale).reshape(-1), 4.0)
+    nearest = torch.from_numpy(cell_indices(unit_values(pages.numpy(), scale), grid.step)[0][: w.numel()])
+
+    # the nearest cells handed back, with the grid or without it: the blob the codec would have made
+    assert encode_entropy_levels("w", w, config, indices=nearest, grid=grid) == plain
+    assert encode_entropy_levels("w", w, config, indices=nearest) == plain
+
+    # cells chosen another way are stored as given, on the grid's levels, and coded by what is stored
+    moved = torch.where(nearest < grid.centroids.size - 1, nearest + 1, nearest - 1)
+    other = encode_entropy_levels("w", w, config, indices=moved, grid=grid)
+    stored = _cells_by_hand(other)
+    assert np.array_equal(stored[: w.numel()], moved.numpy())
+    assert stored[w.numel():].tolist() == [int(moved[-1])] * pad  # the padding repeats the last, as the weights do
+    assert other.arrays["centroids"] == plain.arrays["centroids"] and other.arrays["scale"] == plain.arrays["scale"]
+    counts = np.bincount(stored, minlength=grid.centroids.size)
+    lengths = huffman_lengths(counts)
+    assert other.meta["mean_code_bits"] == pytest.approx(float((lengths * counts).sum() / stored.size))
+    assert abs(other.meta["mean_code_bits"] - 4.0) < 0.05  # the rate moved with the cells, and not by much
+    # so a weight comes back at the level its cell was chosen against: the grid's, times its page's scale
+    levels = grid.centroids[stored].reshape(pages.shape[0], pages.shape[1]) * scale.astype(np.float32)
+    expected = torch.from_numpy(levels.reshape(-1)[: w.numel()].reshape(w.shape).copy())
+    assert torch.equal(decode_entropy_levels(other, dtype=torch.float32), expected)
+
+    # cells off the grid, or the wrong number of them, are refused
+    for bad in (grid.centroids.size, -1):
+        off = moved.clone()
+        off[3] = bad
+        with pytest.raises(ValueError, match="between 0 and"):
+            encode_entropy_levels("w", w, config, indices=off)
+    with pytest.raises(ValueError, match="weights of the tensor"):
+        encode_entropy_levels("w", w, config, indices=nearest[:-1])
+    with pytest.raises(ValueError, match="weights of the tensor"):  # more than the weights and their padding
+        encode_entropy_levels("w", w, config, indices=torch.cat([nearest, nearest[: pad + 1]]))
+    # cells for the padding too are taken as they come: given the codec's own, the blob is the codec's
+    padded = encode_entropy_levels("w", w, config, indices=torch.cat([nearest, nearest[-1:].expand(pad)]), grid=grid)
+    assert padded == plain
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

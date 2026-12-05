@@ -280,3 +280,33 @@ def find_step(unit: np.ndarray, target_bits: float) -> float:
         else:
             high = mid
     return high
+
+
+@dataclass(frozen=True)
+class LevelGrid:
+    """One uniform grid over a tensor's values, and the level of each of its cells.
+
+    `first` is the number of the lowest cell a value falls in; cells are counted from it.
+    `centroids` holds a cell's level in the values' own units: the mean of the values that fall
+    in the cell.
+    """
+
+    step: float
+    first: int
+    centroids: np.ndarray  # float32, one a cell
+
+
+def fit_levels(unit: np.ndarray, target_bits: float) -> LevelGrid:
+    """The grid of the step `find_step` gives `unit` at `target_bits`, with the level of each cell.
+
+    A cell's level is the mean of the values that fall in it, the level of least squared error
+    within the cell. A cell nothing falls in takes the middle of its own run of the grid, so the
+    table stays finite and monotone: there is a level for any cell a weight may be moved to.
+    """
+    unit = np.asarray(unit).reshape(-1)
+    step = find_step(unit, target_bits)
+    cells, first = cell_indices(unit, step)
+    counts = np.bincount(cells)
+    sums = np.bincount(cells, weights=unit.astype(np.float64))
+    centroids = np.where(counts > 0, sums / np.maximum(counts, 1), (np.arange(counts.size) + first + 0.5) * step)
+    return LevelGrid(step=step, first=first, centroids=centroids.astype(np.float32))

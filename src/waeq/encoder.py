@@ -127,8 +127,8 @@ def _encode_page_tensor(
 ) -> EncodedBlob:
     """Encode one standalone tensor with the same codec dispatch as encode_tensor.
 
-    The three per-page codecs accept an executor and fit their pages in chunks on the
-    pool (byte-identical results); `page_kwargs` (compensation) takes the whole-tensor
+    The per-page codecs accept an executor, and the curve ones fit their pages in chunks on
+    the pool (byte-identical results); `page_kwargs` (compensation) takes the whole-tensor
     path inside them. Every other codec is dispatched unchanged.
     """
     codec_name = config.codec
@@ -143,7 +143,7 @@ def _encode_page_tensor(
     if codec_name == "dct_block":
         return encode_dct_block(name, tensor, config, executor=executor)
     if codec_name == "entropy_levels":
-        return encode_entropy_levels(name, tensor, config, executor=executor)
+        return encode_entropy_levels(name, tensor, config, executor=executor, **page_kwargs)
     return encode_tensor(name, tensor, config, **page_kwargs)
 
 

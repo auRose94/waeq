@@ -15,8 +15,11 @@ layer rarely sees is cheap and one on a dominant channel is expensive. Two modes
             indices.
 
 Both need the page codec to see the real layer tensors (an identity trajectory) and to
-quantize weights one by one (quantile-curve pages; DCT pages mix 16 weights into a
-coefficient). Decoding needs none of this: it reads the same curves and coordinates as before.
+quantize weights one by one (quantile-curve pages or entropy-coded levels; DCT pages mix 16
+weights into a coefficient). With entropy-coded levels the grid and the mean of its cells are
+fitted first, as the codec fits them, and gptq moves weights between the cells; the Huffman code
+is then made from the cells it chose, so the rate moves by a little. Decoding needs none of
+this: it reads the same curves, coordinates and cells as before.
 """
 from __future__ import annotations
 
@@ -30,10 +33,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch import nn
 
 from waeq.codecs.base import pad_to_pages
+from waeq.codecs.entropy_levels import page_scales, target_code_bits, unit_values
+from waeq.entropy import LevelGrid, fit_levels
 from waeq.math_ops import (
     chebyshev_eval_clenshaw,
     fit_quantile_curve_pages,
@@ -44,7 +50,8 @@ from waeq.math_ops import (
 from waeq.types import CodecConfig
 
 COMPENSATION_MODES = ("none", "gptq", "imatrix")
-COMPENSATED_PAGE_CODECS = ("spline_quantile", "quantile_curve")
+CURVE_PAGE_CODECS = ("spline_quantile", "quantile_curve")
+COMPENSATED_PAGE_CODECS = (*CURVE_PAGE_CODECS, "entropy_levels")
 DEFAULT_CALIBRATION_LABEL = "wikitext-103-valid"
 
 
@@ -58,8 +65,10 @@ def check_compensation_config(config: CodecConfig) -> None:
 
     Compensation chooses a level for a weight of one real layer tensor, so the page codec
     must see the layer tensors themselves: an identity spline trajectory (every layer kept)
-    or a per-tensor codec, with quantile-curve pages (DCT pages mix 16 weights of
-    different input channels into every coefficient, so there is no per-channel importance).
+    or a per-tensor codec, with quantile-curve pages or entropy-coded levels (DCT pages mix
+    16 weights of different input channels into every coefficient, so there is no per-channel
+    importance). `imatrix` weights the fitting of a page's curve, so it needs the first two;
+    the levels of entropy-coded pages are one grid for the tensor, and they take `gptq`.
     """
     mode = config.compensate
     if mode not in COMPENSATION_MODES:
@@ -71,6 +80,8 @@ def check_compensation_config(config: CodecConfig) -> None:
             f"error compensation supports the {COMPENSATED_PAGE_CODECS} page codecs, "
             f"not {page_codec_of(config)!r}"
         )
+    if mode == "imatrix" and page_codec_of(config) == "entropy_levels":
+        raise ValueError("entropy_levels pages compensate with gptq only: imatrix weights the fitting of a page's curve")
     if config.codec == "hybrid" and not (
         config.trajectory_mode == "spline" and config.trajectory_ratio >= 1.0
     ):
@@ -83,7 +94,34 @@ def check_compensation_config(config: CodecConfig) -> None:
 _ASSIGN_CHUNK = 1 << 20
 
 
-class PageQuantizer:
+class Quantizer:
+    """The levels of one matrix's page codec, as `gptq_indices` asks for them.
+
+    A weight lies in a page by its row-major index, and `page_ids`, `page_ids_for_column` and
+    `page_ids_all` say which page. A subclass knows its codec's levels: `assign` gives the level
+    nearest a value and `value` the level an index decodes to, both exactly as the codec stores
+    and decodes them, so the error that is fed back is the error the archive will have.
+    """
+
+    rows: int
+    cols: int
+    page_size: int
+    device: torch.device
+
+    def page_ids(self, flat_index: torch.Tensor) -> torch.Tensor:
+        """Page of each flat index (row * cols + column)."""
+        return flat_index // self.page_size
+
+    def page_ids_for_column(self, col: int) -> torch.Tensor:
+        """Page of every row's weight in input channel `col`, shape (rows,)."""
+        return (torch.arange(self.rows, device=self.device) * self.cols + col) // self.page_size
+
+    def page_ids_all(self) -> torch.Tensor:
+        """Page of every weight, shape (rows, cols)."""
+        return self.page_ids(torch.arange(self.rows * self.cols, device=self.device)).reshape(self.rows, self.cols)
+
+
+class PageQuantizer(Quantizer):
     """The per-page quantile curves of one matrix, fitted once, with level lookup on demand.
 
     The curves are exactly what the page codec would fit (`spline_quantile` or
@@ -93,12 +131,10 @@ class PageQuantizer:
     def __init__(self, weight: torch.Tensor, config: CodecConfig) -> None:
         if weight.ndim != 2:
             raise ValueError(f"PageQuantizer expects a 2D weight, got shape {tuple(weight.shape)}")
-        if page_codec_of(config) not in COMPENSATED_PAGE_CODECS:
-            raise ValueError(
-                f"error compensation supports the {COMPENSATED_PAGE_CODECS} page codecs, "
-                f"not {page_codec_of(config)!r}"
-            )
+        if page_codec_of(config) not in CURVE_PAGE_CODECS:
+            raise ValueError(f"PageQuantizer is for the {CURVE_PAGE_CODECS} page codecs, not {page_codec_of(config)!r}")
         w = weight.detach().float()
+        self.device = w.device
         self.rows, self.cols = int(w.shape[0]), int(w.shape[1])
         pages, self.pad = pad_to_pages(w.reshape(-1), config.page_size)
         self.page_size = int(pages.shape[1])
@@ -121,18 +157,6 @@ class PageQuantizer:
             levels = chebyshev_eval_clenshaw(coeffs, u_grid)
         self.levels = levels.contiguous()  # (num_pages, num_levels) float32
         self.monotone = bool(torch.all(self.levels[:, 1:] >= self.levels[:, :-1]).item())
-
-    def page_ids(self, flat_index: torch.Tensor) -> torch.Tensor:
-        """Page of each flat index (row * cols + column)."""
-        return flat_index // self.page_size
-
-    def page_ids_for_column(self, col: int) -> torch.Tensor:
-        """Page of every row's weight in input channel `col`, shape (rows,)."""
-        return (torch.arange(self.rows, device=self.levels.device) * self.cols + col) // self.page_size
-
-    def page_ids_all(self) -> torch.Tensor:
-        """Page of every weight, shape (rows, cols)."""
-        return self.page_ids(torch.arange(self.rows * self.cols, device=self.levels.device)).reshape(self.rows, self.cols)
 
     def assign(self, values: torch.Tensor, page_ids: torch.Tensor) -> torch.Tensor:
         """Index of the nearest level of each value's page; `values` and `page_ids` share a shape.
@@ -158,6 +182,62 @@ class PageQuantizer:
         return self.levels[page_ids].gather(-1, indices.unsqueeze(-1)).squeeze(-1)
 
 
+class UniformQuantizer(Quantizer):
+    """The entropy-coded levels of one matrix: a float16 scale a page and one uniform grid, as
+    `entropy_levels` stores them.
+
+    The grid is the one the codec fits for the tensor, from the same stored scales and the same
+    values in units of them, so `assign` gives the cells the codec would store, and `value` the
+    level the decoder gives a cell: its mean times the page's scale, one float32 multiply.
+    """
+
+    def __init__(self, weight: torch.Tensor, config: CodecConfig) -> None:
+        if weight.ndim != 2:
+            raise ValueError(f"UniformQuantizer expects a 2D weight, got shape {tuple(weight.shape)}")
+        if page_codec_of(config) != "entropy_levels":
+            raise ValueError(f"UniformQuantizer is for the entropy_levels page codec, not {page_codec_of(config)!r}")
+        w = weight.detach().float()
+        self.device = w.device
+        self.rows, self.cols = int(w.shape[0]), int(w.shape[1])
+        pages, self.pad = pad_to_pages(w.reshape(-1), config.page_size)
+        self.page_size = int(pages.shape[1])
+        self.num_pages = int(pages.shape[0])
+        stored = np.zeros((self.num_pages, 1), dtype=np.float16)
+        self.grid = LevelGrid(step=1.0, first=0, centroids=np.zeros(0, dtype=np.float32))
+        if self.num_pages:
+            stored = page_scales(pages.cpu().numpy())
+            self.grid = fit_levels(unit_values(pages.cpu().numpy(), stored).reshape(-1), target_code_bits(config))
+        self.scale = torch.from_numpy(stored.astype(np.float32).reshape(-1)).to(self.device)
+        # What a weight is divided by to bring it into its page's units: the stored scale, or 1
+        # for a page whose scale is 0, whose weights keep their own values as their units.
+        self.divisor = torch.from_numpy(np.where(stored > 0, stored, 1).astype(np.float32).reshape(-1)).to(self.device)
+        self.step, self.first = self.grid.step, self.grid.first
+        self.centroids = torch.from_numpy(self.grid.centroids).to(self.device)  # (cells,) float32
+
+    def assign(self, values: torch.Tensor, page_ids: torch.Tensor) -> torch.Tensor:
+        """The cell of each value, counted from the lowest cell: floor(unit / step), held to the
+        cells there are. `values` and `page_ids` share a shape.
+
+        A value beyond the grid's ends, as the columns error feedback has moved can be, takes
+        the cell at that end.
+        """
+        unit = values.reshape(-1) / self.divisor[page_ids.reshape(-1)]
+        # held to a range an integer can hold before the conversion, not only to the cells after it
+        cells = torch.floor((unit / self.step).clamp_(-1e12, 1e12)).to(torch.int64) - self.first
+        return cells.clamp_(0, self.centroids.numel() - 1).reshape(values.shape)
+
+    def value(self, indices: torch.Tensor, page_ids: torch.Tensor) -> torch.Tensor:
+        """The level of each index for its weight's page: the cell's mean times the page's scale."""
+        return (self.centroids[indices.reshape(-1)] * self.scale[page_ids.reshape(-1)]).reshape(indices.shape)
+
+
+def make_quantizer(weight: torch.Tensor, config: CodecConfig) -> Quantizer:
+    """The quantizer of the page codec that `config` encodes matrices with."""
+    if page_codec_of(config) == "entropy_levels":
+        return UniformQuantizer(weight, config)
+    return PageQuantizer(weight, config)
+
+
 @dataclass(frozen=True)
 class GPTQResult:
     """Level indices chosen by error feedback, plus a few diagnostics."""
@@ -172,7 +252,7 @@ class GPTQResult:
 def gptq_indices(
     weight: torch.Tensor,
     hessian: torch.Tensor,
-    quantizer: PageQuantizer,
+    quantizer: Quantizer,
     *,
     blocksize: int = 128,
     percdamp: float = 0.01,
@@ -182,7 +262,9 @@ def gptq_indices(
 
     Columns are quantized left to right (or by decreasing diag(H) with `act_order`); after a
     column is quantized its error, scaled by the Cholesky factor of H^-1, is subtracted from
-    the columns still to come so that their rounding cancels it in the layer's output.
+    the columns still to come so that their rounding cancels it in the layer's output. The
+    levels are the quantizer's, which are its codec's: `quantizer.value` of the indices
+    returned is what an archive decodes to.
     """
     if weight.ndim != 2:
         raise ValueError("gptq_indices expects a 2D weight")
@@ -506,14 +588,17 @@ class Compensator:
         if self.config.compensate == "imatrix":
             self.used.append(tensor_name)
             return {"column_weights": self.column_weights(hessian)}
-        quantizer = PageQuantizer(weight, config or self.config)
+        quantizer = make_quantizer(weight, config or self.config)
         result = gptq_indices(
             weight, hessian, quantizer,
             blocksize=self.config.gptq_blocksize, percdamp=self.config.gptq_damp, act_order=self.config.gptq_act_order,
         )
         self.results[tensor_name] = result
         self.used.append(tensor_name)
-        return {"indices": result.indices}
+        kwargs: dict = {"indices": result.indices}
+        if isinstance(quantizer, UniformQuantizer):
+            kwargs["grid"] = quantizer.grid  # the levels the cells were chosen against are the ones the archive stores
+        return kwargs
 
     def trajectory_kwargs(
         self,

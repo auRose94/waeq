@@ -12,6 +12,10 @@ The stream is cut into byte-aligned segments of 64 pages, each decodable on its 
 what lets WoEQ's threads split a tensor as they split the other codecs'. Decoding is one float32
 multiply a weight, the cell's mean times the page's scale, so Python and Rust agree by
 construction. The format is written out in docs/entropy-levels.md.
+
+Error compensation (waeq.compensate) can choose the cells in place of the codec. It fits the
+grid as the codec would and picks cells on it; the codec is handed both, keeps the grid's levels,
+and makes the code from the cells it was given.
 """
 from __future__ import annotations
 
@@ -30,12 +34,13 @@ from waeq.codecs.base import (
     unpad_from_pages,
 )
 from waeq.entropy import (
+    LevelGrid,
     canonical_codes,
     canonical_table,
     cell_indices,
     decode_stream,
     encode_stream,
-    find_step,
+    fit_levels,
     huffman_lengths,
     mean_bits,
     segment_offsets,
@@ -53,6 +58,42 @@ def target_code_bits(config: CodecConfig) -> float:
     return target
 
 
+def page_scales(values: np.ndarray) -> np.ndarray:
+    """Each page's RMS as it is stored, float16, a column of its own: (pages, page) in, (pages, 1) out.
+
+    The scale is used as it is stored, so the decoder's product is the encoder's.
+    """
+    rms = np.sqrt(np.square(values.astype(np.float64)).mean(axis=1)).astype(np.float16)
+    return rms[:, None]
+
+
+def unit_values(values: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """A page's weights in units of its own scale, in float32.
+
+    A page whose scale is 0, its weights being zero or too small for float16, keeps its own
+    values: they take the cell of value 0, and come back as zeros, which is what a zero scale
+    makes of any level.
+    """
+    return values / np.where(scale > 0, scale, 1).astype(np.float32)
+
+
+def indices_to_cells(indices: torch.Tensor, slots: int, pad: int, num_cells: int) -> np.ndarray:
+    """Cells chosen outside the codec, one to a slot of the tensor's pages.
+
+    They cover the tensor's weights in row-major order, counted from the grid's lowest cell, and
+    may already cover the padding. The padding repeats the last of them, as the weights repeat
+    their last value, so cells chosen as the nearest ones give the codec what it would have taken.
+    """
+    cells = indices.detach().reshape(-1).to(torch.int64).cpu().numpy()
+    if not slots - pad <= cells.size <= slots:
+        raise ValueError(f"got {cells.size} cells for the {slots - pad} weights of the tensor")
+    if cells.size and (int(cells.min()) < 0 or int(cells.max()) >= num_cells):
+        raise ValueError(f"cells must lie between 0 and {num_cells - 1}, got {int(cells.min())} to {int(cells.max())}")
+    if cells.size < slots:
+        cells = np.concatenate([cells, np.full(slots - cells.size, cells[-1])])
+    return cells
+
+
 def encode_entropy_levels(
     name: str,
     tensor: torch.Tensor,
@@ -60,11 +101,21 @@ def encode_entropy_levels(
     *,
     executor: ThreadPoolExecutor | None = None,
     chunk_pages: int = DEFAULT_CHUNK_PAGES,
+    indices: torch.Tensor | None = None,
+    grid: LevelGrid | None = None,
 ) -> EncodedBlob:
-    """Encode a tensor as a scale a page, a uniform grid of cells and their Huffman-coded indices.
+    """Encode a tensor as a scale a page, a uniform grid of cells and the Huffman-coded cell of each weight.
 
     A page whose RMS is zero, or too small for float16, is stored with scale 0 and its weights in
     the cell of value 0; it comes back as zeros.
+
+    `indices` (tensor-shaped cell indices, in row-major order) are cells chosen outside the codec,
+    in place of the nearest ones: error compensation hands back these. They are counted from the
+    grid's lowest cell and must lie on the grid. `grid` is the grid they were chosen from, where
+    the chooser has fitted it; otherwise the codec fits it here, as it does for the nearest cells.
+    Either way the levels stored are the grid's, so a weight comes back at the level its cell was
+    chosen against; and the code is made from the cells actually stored, so `mean_code_bits` is
+    the rate achieved: a chooser that moves weights between cells moves it a little.
 
     `executor` and `chunk_pages` are taken as every page codec takes them and not used: the step
     and the code belong to the whole tensor, so there is nothing to split, and the bytes are the
@@ -80,18 +131,17 @@ def encode_entropy_levels(
     lengths = np.zeros(0, dtype=np.uint8)
     stream, offsets, first, rate = b"", np.zeros(0, dtype=np.uint32), 0, 0.0
     if num_pages:
-        values = pages.numpy()  # (pages, page) float32
-        # The scale is used as it is stored, so the decoder's product is the encoder's.
-        scale = np.sqrt(np.square(values.astype(np.float64)).mean(axis=1)).astype(np.float16)[:, None]
-        unit = values / np.where(scale > 0, scale, 1).astype(np.float32)  # a zero page keeps its own values
-        step = find_step(unit.reshape(-1), target)
-        cells, first = cell_indices(unit, step)
-        counts = np.bincount(cells)
-        sums = np.bincount(cells, weights=unit.reshape(-1).astype(np.float64))
-        # A cell nothing falls in takes its own midpoint, counted from where the grid starts: the
-        # table stays finite and monotone, and the cell has no code, so nothing decodes to it.
-        centroids = np.where(counts > 0, sums / np.maximum(counts, 1), (np.arange(counts.size) + first + 0.5) * step)
-        centroids = centroids.astype(np.float32)
+        scale = page_scales(pages.numpy())
+        unit = unit_values(pages.numpy(), scale)
+        fitted = fit_levels(unit.reshape(-1), target) if grid is None else grid
+        first, centroids = fitted.first, fitted.centroids
+        # the nearest cells, or the ones chosen on this grid
+        cells = (
+            cell_indices(unit, fitted.step)[0]
+            if indices is None
+            else indices_to_cells(indices, num_pages * page_len, pad, centroids.size)
+        )
+        counts = np.bincount(cells, minlength=centroids.size)
         lengths = huffman_lengths(counts)
         rate = mean_bits(lengths, counts)
         codes = canonical_codes(lengths)
