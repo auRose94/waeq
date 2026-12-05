@@ -1,8 +1,9 @@
 # Entropy-coded levels: the plan
 
-**Status:** proposal, 2026-12-05. Nothing here is built yet. Each phase is one branch and one
-pull request, leaves `main` green, and leaves every archive that does not ask for the new codec
-byte for byte what it is today.
+**Status:** 2026-12-05. Phase 1 is done, uncommitted in the working tree; the other phases are not
+started. The decisions below stand as recommended. Each phase is one branch and one pull request,
+leaves `main` green, and leaves every archive that does not ask for the new codec byte for byte
+what it is today.
 
 ## The idea in one paragraph
 
@@ -90,6 +91,10 @@ Rules that need writing down once, here, because both languages must agree:
 - **A weight pushed outside the cells by GPTQ** is clamped to the last cell.
 - **The stream's last byte is padded with zero bits**; the decoder reads `num_pages * page_size`
   symbols per segment and ignores the rest.
+- **A lone used level takes one bit.** A code length of 0 is how the table says a cell is unused,
+  so a level that is the only one used cannot also have length 0: the decoder, holding only the
+  lengths, could not tell a constant tensor from an empty one. It costs 1 bit a weight, and only
+  for a tensor whose weights are all one value (an all-zero matrix of 1536 by 1536 takes 288 KB).
 - **The rate knob.** `bits` is the target mean code length in bits per weight, so `--bits 4`
   gives 4.03 bits/param once the scales are counted. A float field, `code_bits`, overrides it
   for anything between the widths (4.219 gives the 4.25 of the table above). It is written to the
@@ -114,26 +119,37 @@ segments of a tensor can be decoded in lockstep, one vectorized step per symbol 
 
 Sizes are relative: S is an afternoon, M is a few sessions, L is open-ended.
 
-### Phase 1: the coder and the rate search as pure functions (S)
+### Phase 1: the coder and the rate search as pure functions (S). Done
 
-Nothing in the package changes yet.
+Nothing in the package uses it yet.
 
-- New `src/waeq/entropy.py`: `huffman_lengths(counts)`, `canonical_codes(lengths)`,
-  `encode_stream(indices, codes, lengths)`, `decode_stream(data, table, count)`,
-  `segment_offsets(...)`, `find_step(unit, target_bits)`, `mean_bits(lengths, counts)`.
-- New `tests/test_entropy.py`: the Kraft sum is exactly 1; encode then decode returns the
-  indices on random and skewed data; one cell; all codes one length; a single-symbol alphabet;
-  the stream's byte length is exactly the ceiling of the total code length; `find_step` lands
-  on its target; every function gives the same bytes when run twice.
+- New `src/waeq/entropy.py`: `huffman_lengths(counts)`, `mean_bits(lengths, counts)`,
+  `canonical_order(lengths)`, `canonical_codes(lengths)`, `canonical_table(lengths)`,
+  `encode_stream(symbols, codes, lengths)`, `decode_stream(data, table, count)`,
+  `segment_offsets(lengths)`, `cell_counts(unit, step)`, `find_step(unit, target_bits)`.
+- New `tests/test_entropy.py`, 38 tests: the code lengths are as short as any prefix code's
+  (against a brute force over every tree, for small alphabets); the Kraft sum is exactly 1;
+  encode then decode returns the symbols on random and skewed data, and the decoder reads what an
+  independent bit-by-bit reader reads, on random bytes too; the stream takes exactly the code
+  lengths in bytes and pads with zeros; a stream that ends early is refused by name;
+  `find_step` lands on the finest grid within its target, brackets it from both sides of a step
+  of 1, and stops where no grid can do better.
+- What the tests settled: a lone used level takes one bit (see the rules above).
+- What it costs, on one thread of the dev machine: `find_step` makes about 36 passes over a
+  tensor's values, 0.3 s for a 1536 by 1536 matrix and 2 s for a 1536 by 8960 one, so about
+  2.5 minutes for the whole 1.5B unless tensors are searched in parallel. The stream encoder
+  runs at 25 M weights/s. The decoder is deliberately the plain one, 2.6 M weights/s (ten minutes
+  for the 1.5B), fine for tests and too slow to load a model with.
 
 Done when `PYTHONPATH=src python3 -m pytest tests/test_entropy.py -q` is green and `git diff`
-touches only those two files.
+touches only those two files. (It was: 38 passed, the whole suite 314 passed and 5 skipped.)
 
 ### Phase 2: the codec in Python, read and write (M)
 
 - New `src/waeq/codecs/entropy_levels.py`: `encode_entropy_levels` (takes `indices=` from
-  compensation, as the other page codecs do) and `decode_entropy_levels`, vectorized over the
-  segments.
+  compensation, as the other page codecs do) and `decode_entropy_levels`. Its decoder is the
+  lockstep one over segments from the start: Phase 1's plain decoder is too slow to load with,
+  and the two are held to each other by a test.
 - `CodecConfig` (`src/waeq/types.py`): the float field `code_bits`, default 0, recorded in
   `to_dict` only when set.
 - Register it in the five places that list the page codecs by name: `TENSOR_CODECS` in
@@ -149,8 +165,7 @@ touches only those two files.
 Done when CI is green; `waeq encode SRC out.waeq --hybrid-sub-codec entropy_levels --bits 4`
 followed by `waeq generate` runs end to end **without** WoEQ installed; the archive is 4.03
 bits/param plus tables; and the time to load the 1.5B through `decoder="python"` is written
-down (aiming at minutes: if the plain per-segment loop is far slower, switch to the lockstep
-decode).
+down.
 
 ### Phase 3: GPTQ on the new levels (S to M)
 
