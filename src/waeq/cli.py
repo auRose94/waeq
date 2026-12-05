@@ -144,7 +144,9 @@ def _cmd_encode(args: argparse.Namespace) -> int:
             f"  WAEQ payload: {_fmt_bytes(m.payload_bytes)} (file {_fmt_bytes(out_file_size)})\n"
             f"  Compression:  {m.compression_ratio:.2f}x ({m.bits_per_param:.2f} bits/param)"
         )
-        if m.summary_metrics:
+        # only what was computed: --skip-metrics leaves the metrics out, and a compensated encode
+        # still has its compensation summary in the same dictionary
+        if "global_rmse" in m.summary_metrics:
             print(
                 f"  Global RMSE:  {m.summary_metrics['global_rmse']:.6f} | "
                 f"Weighted Cosine: {m.summary_metrics['weighted_cosine_sim']:.6f}"

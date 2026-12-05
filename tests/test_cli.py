@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from waeq.cli import _codec_config, build_parser, main as cli_main
+from waeq.container import WaeqReader
 
 
 def test_cli_encode_inspect_generate_eval_bench(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
@@ -140,3 +141,21 @@ def test_cli_takes_the_entropy_levels_codec_and_its_rate(tmp_path: Path, capsys,
     assert cli_main(["verify", str(src_dir), str(waeq_path), "--json", "--device", "cpu"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert rows and all(row["misplaced"] == [] for row in rows)
+
+
+@pytest.mark.parametrize("compensate", ["none", "gptq"])
+def test_cli_encode_without_metrics_prints_the_summary_it_has(tmp_path: Path, capsys, tiny_hf_llama_factory,
+                                                             compensate: str) -> None:
+    src_dir = tiny_hf_llama_factory(tmp_path / "src", tied=True)
+    text_file = tmp_path / "calib.txt"
+    text_file.write_text("once upon a time the fox ran fast through the forest. " * 80, encoding="utf-8")
+    args = ["encode", str(src_dir), str(tmp_path / "no_metrics.waeq"), "--skip-metrics", "--device", "cpu", "--quiet"]
+    if compensate == "gptq":
+        args += ["--compensate", "gptq", "--calib-text-file", str(text_file), "--calib-samples", "2", "--calib-length", "32"]
+    assert cli_main(args) == 0
+    out = capsys.readouterr().out
+    assert "Compression:" in out and "Global RMSE" not in out
+    # the compensation's own summary is not a metric of the archive, and prints either way
+    assert ("Compensation: gptq on 28 tensors" in out) == (compensate == "gptq")
+    with WaeqReader(tmp_path / "no_metrics.waeq") as reader:
+        assert reader.verify_checksum()
