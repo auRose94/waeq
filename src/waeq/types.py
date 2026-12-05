@@ -12,17 +12,23 @@ class CodecConfig:
     Attributes:
         codec: Primary codec identifier. One of:
             - "hybrid": cross-layer trajectory W(x) whose keyframes/coeffs use a per-page
-              equation sub-codec ("quantile_curve", "spline_quantile", or "dct_block")
+              equation sub-codec ("quantile_curve", "spline_quantile", "dct_block", or "entropy_levels")
             - "quantile_curve": Chebyshev inverse-CDF curve per page + bit-packed coordinates
             - "spline_quantile": monotone PCHIP cubic Hermite inverse-CDF spline per page
             - "dct_block": blockwise 2D DCT-II transform + quantile-curve quantization
+            - "entropy_levels": a float16 scale a page, one uniform grid of cells per tensor and
+              their Huffman-coded indices; `bits` is then the mean code length asked for
             - "chebyshev": direct spatial per-page Chebyshev polynomial fit
             - "spline": direct spatial per-page natural cubic spline knot fit
             - "dct": index-free low-pass 2D DCT-II cosine equation
             - "layer_chebyshev": cross-layer Chebyshev trajectory W(x) across depth
             - "layer_spline": cross-layer natural cubic spline trajectory W(x) across depth
             - "passthrough": lossless fp16 storage
-        bits: Coordinate/coefficient quantization bit-width (1..8).
+        bits: Coordinate/coefficient quantization bit-width (1..8). For "entropy_levels", the mean
+            code length a weight is asked for, where `code_bits` is 0.
+        code_bits: For "entropy_levels", the mean code length a weight is asked for, any positive
+            number: the rates between the widths (4.219 is the 4.25 bits/param of a 4-bit archive
+            with its page curves). 0 leaves it to `bits`. Recorded in the manifest only when set.
         degree: Polynomial degree for Chebyshev codecs (or curve degree in quantile_curve).
         page_size: Number of elements per 1D page (used by chebyshev, spline, quantile codecs).
         num_knots: Number of spline knots per page (for spline / spline_quantile).
@@ -35,7 +41,7 @@ class CodecConfig:
         trajectory_ratio: Fraction of layer count kept for cross-layer degree/knots (0 < r <= 1).
         trajectory_mode: Underlying cross-layer basis for hybrid ("spline" or "chebyshev").
         hybrid_sub_codec: Per-keyframe equation codec inside `hybrid`
-            ("quantile_curve", "spline_quantile", or "dct_block").
+            ("quantile_curve", "spline_quantile", "dct_block", or "entropy_levels").
         x_spacing: Page coordinates along the layer axis: "uniform" (x = layer index),
             "arc_length" (cumulative inter-layer L2 distance), or "chebyshev_lobatto"
             (cosine-spaced; required for well-conditioned Chebyshev depth fits at L > ~50).
@@ -73,6 +79,7 @@ class CodecConfig:
 
     codec: str = "hybrid"
     bits: int = 4
+    code_bits: float = 0.0
     degree: int = 7
     page_size: int = 512
     num_knots: int = 8
@@ -129,6 +136,9 @@ class CodecConfig:
             "calibration_seed": self.calibration_seed,
             "calibration_layers_per_pass": self.calibration_layers_per_pass,
         }
+        if self.code_bits > 0:
+            # Left out at 0, so an archive that does not set it keeps the manifest it had.
+            config["code_bits"] = self.code_bits
         if self.ghost_knots or self.pin_ends:
             # Left out when off, so an archive that does not use them keeps the manifest it
             # had, the one WoEQ's encoder writes.

@@ -1,9 +1,9 @@
 # Entropy-coded levels: the plan
 
-**Status:** 2026-12-05. Phase 1 is done, uncommitted in the working tree; the other phases are not
-started. The decisions below stand as recommended. Each phase is one branch and one pull request,
-leaves `main` green, and leaves every archive that does not ask for the new codec byte for byte
-what it is today.
+**Status:** 2026-12-05. Phases 1 and 2 are done, as commits on the branch `entropy-levels`; the
+other phases are not started. The decisions below stand as recommended. Each phase is a commit
+on that branch, leaves the suite green, and leaves every archive that does not ask for the new
+codec byte for byte what it is today.
 
 ## The idea in one paragraph
 
@@ -144,28 +144,39 @@ Nothing in the package uses it yet.
 Done when `PYTHONPATH=src python3 -m pytest tests/test_entropy.py -q` is green and `git diff`
 touches only those two files. (It was: 38 passed, the whole suite 314 passed and 5 skipped.)
 
-### Phase 2: the codec in Python, read and write (M)
+### Phase 2: the codec in Python, read and write (M). Done
 
-- New `src/waeq/codecs/entropy_levels.py`: `encode_entropy_levels` (takes `indices=` from
-  compensation, as the other page codecs do) and `decode_entropy_levels`. Its decoder is the
-  lockstep one over segments from the start: Phase 1's plain decoder is too slow to load with,
-  and the two are held to each other by a test.
-- `CodecConfig` (`src/waeq/types.py`): the float field `code_bits`, default 0, recorded in
-  `to_dict` only when set.
-- Register it in the five places that list the page codecs by name: `TENSOR_CODECS` in
-  `src/waeq/codecs/__init__.py`, `_HYBRID_SUB_CODECS` in `src/waeq/codecs/layer_trajectory.py`,
-  `_PAGE_DECODERS` and `_hybrid_sub_blob` in `src/waeq/runtime.py`, the page dispatch in
-  `src/waeq/encoder.py`, and `--hybrid-sub-codec` in `src/waeq/cli.py` (plus `--code-bits`).
-- Tests: decode of encode equals an independent reference written out in the test; a container
-  round trip; `hybrid` over it at `trajectory_ratio` 1.0 and 0.5, with `ghost_knots` and
-  `pin_ends` on; the runtime loads a small archive and its weights are the codec's bits; a zero
-  page; a tensor that is not a whole number of pages; the manifest-key test in
-  `tests/test_codecs.py` still passes unchanged.
+- New `src/waeq/codecs/entropy_levels.py`: `encode_entropy_levels` and `decode_entropy_levels`,
+  in the format above. Registered in `TENSOR_CODECS`, `_HYBRID_SUB_CODECS`, the runtime's
+  `_PAGE_DECODERS` and the encoder's page dispatch; `--hybrid-sub-codec entropy_levels` and
+  `--code-bits` on the command line; two presets in `waeq bench`. `CodecConfig.code_bits` is
+  recorded only when set, so the 26 default manifest keys are what they were.
+- Tests: `tests/test_entropy_levels.py` (18 cases) and one each in the container, the command-line and
+  the entropy test files. A reader written from the format alone holds the decoder to the
+  definition, and the blob is checked against it: each page's float16 RMS, every weight's cell,
+  each cell's mean, a code exactly where a weight falls, the segments. On Gaussian data, at the
+  size of a 4-bit archive the codec reconstructs 3.7 dB better than the shipped one. A page of
+  zeros comes back as zeros, and a tensor of one value takes one bit a weight. An identity
+  trajectory over it is the tensors page-coded one by one; a fitted one carries it, and
+  `ghost_knots` with `pin_ends` still free the end layers (22 and 27 dB against 8 and 12). An
+  archive round-trips through the container; the weight the runtime hands a layer is the codec's
+  to the bit; a WoEQ that does not know the codec opens the archive and leaves its tensors to
+  Python; `encode`, `inspect`, `generate`, `eval` and `verify` run from the command line.
+- What it settled: a cell nothing falls in takes its midpoint, so the table of cells stays finite
+  and monotone. The decoder is the plain one of Phase 1: speed was left to Rust and HIP, and no
+  vectorized Python decoder was written.
+- Measured on Qwen2.5-1.5B-Instruct, with WoEQ off the path. The archive is 757 MiB at 4.034
+  bits/param (the shipped 4-bit archive is 797 MiB at 4.25), every one of the 197 page-coded
+  tensors at the 4.000 code bits asked for. The encode takes 14 minutes, most of it the encoder's
+  metrics pass decoding every tensor in Python (`--skip-metrics` leaves it out). A cold load
+  takes 0.2 s and the first token 635 s: the plain reader decodes the 1.5B once, at 2.84 M
+  weights a second. After that the weights are cached and it generates at 12.5 tokens a second,
+  at a peak of 8.1 GiB.
 
 Done when CI is green; `waeq encode SRC out.waeq --hybrid-sub-codec entropy_levels --bits 4`
 followed by `waeq generate` runs end to end **without** WoEQ installed; the archive is 4.03
 bits/param plus tables; and the time to load the 1.5B through `decoder="python"` is written
-down.
+down. (It was: the suite green with and without WoEQ's module, 340 passed with it on the path.)
 
 ### Phase 3: GPTQ on the new levels (S to M)
 
@@ -189,6 +200,9 @@ Done when CI is green and the encode of the 1.5B with compensation runs through 
   coding" bullet under Limitations replaced by what is true then; the page-codec table in "What
   equation means here" gains a row. RESEARCH_LOG: a session entry. Version 0.9.0.
 
+With the Python decoder at about nine minutes a model (Phase 2), each archive here costs about
+that in evaluation; taking Phase 5 first makes it seconds.
+
 Done when the numbers through archives agree with the harness within its standard errors, or the
 difference is understood and written down.
 
@@ -210,7 +224,8 @@ difference is understood and written down.
 
 Done when `cargo test --release` is green with the new golden tensors; the timings are recorded;
 and the WoEQ build installed before this phase lists the new tensors in `unsupported`, so waeq's
-`decoder="auto"` falls back to Python for them rather than failing.
+`decoder="auto"` falls back to Python for them rather than failing (Phase 2 checked the installed
+build: it lists the seven trajectories and the embedding, and keeps the norms).
 
 ### Phase 6: every rate, everywhere (M)
 

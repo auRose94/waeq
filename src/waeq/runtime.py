@@ -40,6 +40,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from waeq.codecs import decode_tensor, decode_trajectory_at
 from waeq.codecs.base import resolve_workers, torch_thread_pool
 from waeq.codecs.dct_block import decode_dct_block
+from waeq.codecs.entropy_levels import decode_entropy_levels
 from waeq.codecs.layer_trajectory import (
     _basis_weights_at_x,
     combine_basis,
@@ -61,6 +62,7 @@ _PAGE_DECODERS = {
     "quantile_curve": decode_quantile_curve,
     "spline_quantile": decode_spline_quantile,
     "dct_block": decode_dct_block,
+    "entropy_levels": decode_entropy_levels,
 }
 
 

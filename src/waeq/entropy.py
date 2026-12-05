@@ -194,11 +194,13 @@ def segment_offsets(lengths: np.ndarray) -> np.ndarray:
     return np.concatenate(([0], np.cumsum(lengths)[:-1])).astype(np.uint32)
 
 
-def cell_counts(unit: np.ndarray, step: float) -> tuple[np.ndarray, int]:
-    """How many of `unit` fall in each cell of a uniform grid of width `step`, and the first cell's number.
+def cell_indices(unit: np.ndarray, step: float) -> tuple[np.ndarray, int]:
+    """The cell of each of `unit`, counted from the lowest one, and that lowest cell's number.
 
     A value's cell is floor(unit / step): the grid starts at 0, so a cell never spans zero. The
-    first cell is the lowest one a value falls in, negative when values do.
+    first cell is the lowest one a value falls in, negative when values do. The division is made
+    in the values' own precision, so an encoder that uses this gives the cells the rate was
+    found on.
     """
     if not step > 0:
         raise ValueError(f"step must be positive, got {step}")
@@ -209,7 +211,13 @@ def cell_counts(unit: np.ndarray, step: float) -> tuple[np.ndarray, int]:
         raise ValueError("the values span more cells than a 64-bit integer counts at this step")
     cells = cells.astype(np.int64)
     first = int(cells.min())
-    return np.bincount(cells - first), first
+    return cells - first, first
+
+
+def cell_counts(unit: np.ndarray, step: float) -> tuple[np.ndarray, int]:
+    """How many of `unit` fall in each cell of a uniform grid of width `step`, and the first cell's number."""
+    cells, first = cell_indices(unit, step)
+    return np.bincount(cells), first
 
 
 def _coarsest(counts: np.ndarray, first: int) -> bool:

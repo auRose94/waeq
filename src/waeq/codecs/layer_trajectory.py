@@ -16,7 +16,8 @@ across the layer axis X:
   3. hybrid: Fits a cross-layer trajectory (spline or chebyshev), then encodes each
      keyframe/coefficient tensor with a per-page equation sub-codec:
      "quantile_curve" (Chebyshev inverse-CDF), "spline_quantile" (monotone PCHIP),
-     or "dct_block" (blockwise 2D DCT-II + quantile curve).
+     "dct_block" (blockwise 2D DCT-II + quantile curve), or "entropy_levels" (a uniform
+     grid of cells and their Huffman-coded indices).
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ import torch
 
 from waeq.codecs.base import array_to_bytes, bytes_to_tensor, make_blob, torch_dtype_name
 from waeq.codecs.dct_block import decode_dct_block, encode_dct_block
+from waeq.codecs.entropy_levels import decode_entropy_levels, encode_entropy_levels
 from waeq.codecs.quantile_curve import decode_quantile_curve, encode_quantile_curve
 from waeq.codecs.spline_quantile import decode_spline_quantile, encode_spline_quantile
 from waeq.math_ops import (
@@ -45,6 +47,7 @@ _HYBRID_SUB_CODECS = {
     "quantile_curve": (encode_quantile_curve, decode_quantile_curve),
     "spline_quantile": (encode_spline_quantile, decode_spline_quantile),
     "dct_block": (encode_dct_block, decode_dct_block),
+    "entropy_levels": (encode_entropy_levels, decode_entropy_levels),
 }
 
 

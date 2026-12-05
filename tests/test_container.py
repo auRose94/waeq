@@ -170,3 +170,21 @@ def test_container_round_trips_a_trajectory_with_false_knots_and_pinned_ends(tmp
         for x in (-0.5, 0.0, 1.0, 8.0, 15.0, 15.5):
             assert torch.equal(decode_trajectory_at(read, x, device="cpu", dtype=torch.float32),
                                decode_trajectory_at(blob, x, device="cpu", dtype=torch.float32)), x
+
+
+def test_container_round_trips_the_entropy_levels_codec(tmp_path: Path) -> None:
+    # The codec's arrays are typed byte blobs the container already carries, so it asks nothing of the format.
+    torch.manual_seed(3)
+    cfg = CodecConfig(codec="entropy_levels", bits=4, code_bits=4.219, page_size=128)
+    blob = encode_tensor("model.layers.0.mlp.down_proj.weight", torch.randn(40, 192, dtype=torch.float32) * 0.05, cfg)
+    writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama", "hidden_size": 40})
+    writer.add_blob(blob, kind="tensor")
+    out_path = tmp_path / "entropy.waeq"
+    writer.finalize(out_path)
+
+    with WaeqReader(out_path) as reader:
+        assert reader.verify_checksum() is True
+        assert reader.manifest.codec_config == cfg  # code_bits included, as it was set
+        read = reader.read_blob(reader.manifest.entries[0])
+        assert read.arrays == blob.arrays and read.meta == blob.meta and read.array_dtypes == blob.array_dtypes
+        assert torch.equal(decode_tensor(read, dtype=torch.float32), decode_tensor(blob, dtype=torch.float32))

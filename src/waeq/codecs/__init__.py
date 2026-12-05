@@ -10,6 +10,7 @@ import torch
 from waeq.codecs.chebyshev import decode_chebyshev, encode_chebyshev
 from waeq.codecs.dct import decode_dct, encode_dct
 from waeq.codecs.dct_block import decode_dct_block, encode_dct_block
+from waeq.codecs.entropy_levels import decode_entropy_levels, encode_entropy_levels
 from waeq.codecs.layer_trajectory import (
     calibrate_trajectory_x_spots,
     decode_trajectory_all,
@@ -36,6 +37,7 @@ TENSOR_CODECS: dict[str, tuple[TensorEncoder, TensorDecoder]] = {
     "quantile_curve": (encode_quantile_curve, decode_quantile_curve),
     "spline_quantile": (encode_spline_quantile, decode_spline_quantile),
     "dct_block": (encode_dct_block, decode_dct_block),
+    "entropy_levels": (encode_entropy_levels, decode_entropy_levels),
 }
 
 TRAJECTORY_CODECS: dict[str, TrajectoryEncoder] = {

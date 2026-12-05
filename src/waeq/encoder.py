@@ -19,6 +19,7 @@ from waeq.codecs import (
 )
 from waeq.codecs.base import resolve_workers, torch_thread_pool
 from waeq.codecs.dct_block import encode_dct_block
+from waeq.codecs.entropy_levels import encode_entropy_levels
 from waeq.codecs.layer_trajectory import encode_hybrid_trajectory
 from waeq.codecs.passthrough import encode_passthrough
 from waeq.codecs.quantile_curve import encode_quantile_curve
@@ -141,6 +142,8 @@ def _encode_page_tensor(
         return encode_spline_quantile(name, tensor, config, executor=executor, **page_kwargs)
     if codec_name == "dct_block":
         return encode_dct_block(name, tensor, config, executor=executor)
+    if codec_name == "entropy_levels":
+        return encode_entropy_levels(name, tensor, config, executor=executor)
     return encode_tensor(name, tensor, config, **page_kwargs)
 
 

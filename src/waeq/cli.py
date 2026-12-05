@@ -52,6 +52,7 @@ def _codec_config(args: argparse.Namespace) -> CodecConfig:
     return CodecConfig(
         codec=args.codec,
         bits=args.bits,
+        code_bits=getattr(args, "code_bits", 0.0),
         degree=args.degree,
         page_size=args.page_size,
         num_knots=args.num_knots,
@@ -444,6 +445,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         ("chebyshev-spatial", CodecConfig(codec="chebyshev", degree=15, page_size=64)),
         ("spline-spatial", CodecConfig(codec="spline", num_knots=16, page_size=64)),
         ("dct-lowpass-25pct", CodecConfig(codec="dct", dct_keep_ratio=0.25, bits=8)),
+        ("entropy-levels-4b", CodecConfig(codec="entropy_levels", bits=4, page_size=512)),
+        ("entropy-levels-4.22b", CodecConfig(codec="entropy_levels", bits=4, code_bits=4.219, page_size=512)),
     ]
     rows = benchmark_codecs_on_source(
         args.source,
@@ -539,7 +542,11 @@ def _cmd_export_gguf(args: argparse.Namespace) -> int:
 
 def _add_codec_arguments(parser: argparse.ArgumentParser, *, default_sub_codec: str = "quantile_curve") -> None:
     parser.add_argument("--codec", choices=ALL_CODECS, default="hybrid")
-    parser.add_argument("--bits", type=int, default=4)
+    parser.add_argument("--bits", type=int, default=4,
+                        help="bits per coordinate; for entropy_levels the mean code length a weight is asked for")
+    parser.add_argument("--code-bits", type=float, default=0.0,
+                        help="entropy_levels: the mean code length a weight is asked for, any positive number, "
+                             "in place of --bits (4.219 is the 4.25 bits/param of a 4-bit archive with its page curves)")
     parser.add_argument("--degree", type=int, default=7)
     parser.add_argument("--page-size", type=int, default=512)
     parser.add_argument("--num-knots", type=int, default=8)
@@ -551,7 +558,8 @@ def _add_codec_arguments(parser: argparse.ArgumentParser, *, default_sub_codec: 
                        help="dct_block: per-page quantile curve (auto: pchip at 6+ bits, chebyshev below)")
     parser.add_argument("--trajectory-ratio", type=float, default=1.0)
     parser.add_argument("--trajectory-mode", choices=("spline", "chebyshev"), default="spline")
-    parser.add_argument("--hybrid-sub-codec", choices=("quantile_curve", "spline_quantile", "dct_block"),
+    parser.add_argument("--hybrid-sub-codec",
+                        choices=("quantile_curve", "spline_quantile", "dct_block", "entropy_levels"),
                         default=default_sub_codec)
     parser.add_argument("--x-spacing", choices=("uniform", "arc_length", "chebyshev_lobatto"), default="uniform")
     parser.add_argument("--extrapolate", choices=("clamp", "linear", "cubic"), default="linear")

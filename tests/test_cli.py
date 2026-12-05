@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from waeq.cli import build_parser, main as cli_main
+from waeq.cli import _codec_config, build_parser, main as cli_main
 
 
 def test_cli_encode_inspect_generate_eval_bench(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
@@ -111,3 +111,32 @@ def test_cli_takes_the_spline_end_options(tmp_path: Path, capsys, tiny_hf_llama_
     # knots as pages, which is an interpolation and not a fit, so the encoder refuses it.
     with pytest.raises(ValueError, match="ghost_knots needs at most three fewer knots than samples"):
         cli_main(["encode", str(src_dir), str(tmp_path / "never.waeq"), "--ghost-knots", "1", *common])
+
+
+def test_cli_takes_the_entropy_levels_codec_and_its_rate(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
+    config = _codec_config(build_parser().parse_args(
+        ["encode", "a", "b", "--hybrid-sub-codec", "entropy_levels", "--code-bits", "4.219"]))
+    assert (config.hybrid_sub_codec, config.bits, config.code_bits) == ("entropy_levels", 4, 4.219)
+    assert _codec_config(build_parser().parse_args(["encode", "a", "b"])).code_bits == 0.0
+    assert build_parser().parse_args(["encode", "a", "b", "--codec", "entropy_levels"]).codec == "entropy_levels"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["encode", "a", "b", "--hybrid-sub-codec", "no_such_codec"])
+
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "entropy.waeq"
+    # the archive carries its tokenizer, so generate needs nothing but the archive
+    assert cli_main(["encode", str(src_dir), str(waeq_path), "--hybrid-sub-codec", "entropy_levels", "--code-bits", "4.219",
+                     "--page-size", "256", "--device", "cpu", "--quiet"]) == 0
+    capsys.readouterr()
+    assert cli_main(["inspect", str(waeq_path), "--json"]) == 0
+    config = json.loads(capsys.readouterr().out)["codec_config"]
+    assert config["hybrid_sub_codec"] == "entropy_levels" and config["code_bits"] == 4.219
+    assert cli_main(["generate", str(waeq_path), "--prompt", "once upon a time", "--max-new-tokens", "2",
+                     "--greedy", "--device", "cpu", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["generated_tokens"] > 0
+    assert cli_main(["eval", str(src_dir), str(waeq_path), "--text", "once upon a time the fox ran fast through the forest",
+                     "--device", "cpu", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["mean_logit_cos"] > 0.9
+    assert cli_main(["verify", str(src_dir), str(waeq_path), "--json", "--device", "cpu"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert rows and all(row["misplaced"] == [] for row in rows)

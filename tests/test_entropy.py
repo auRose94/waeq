@@ -11,6 +11,7 @@ from waeq.entropy import (
     canonical_order,
     canonical_table,
     cell_counts,
+    cell_indices,
     decode_stream,
     encode_stream,
     find_step,
@@ -218,6 +219,18 @@ def test_cell_counts_bucket_negative_values_downwards_from_zero() -> None:
         cell_counts(np.ones(10), 0.0)
     with pytest.raises(ValueError, match="more cells"):
         cell_counts(np.array([1e300, -1e300]), 1.0)
+
+
+def test_cell_indices_count_from_the_lowest_cell_and_say_which_it_is() -> None:
+    values = np.array([-1.2, -0.3, 0.0, 0.7, 1.9])
+    cells, first = cell_indices(values, 0.5)
+    assert first == -3 and np.array_equal(cells, [0, 2, 3, 4, 6])
+    empty, first = cell_indices([], 0.5)
+    assert empty.size == 0 and first == 0
+    with pytest.raises(ValueError, match="step must be positive"):
+        cell_indices(values, -0.5)
+    # the counts are the same cells counted
+    np.testing.assert_array_equal(np.bincount(cells), cell_counts(values, 0.5)[0])
 
 
 @pytest.mark.parametrize("target", [2.0, 3.0, 4.0, 4.219, 5.5])
