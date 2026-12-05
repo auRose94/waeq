@@ -8,7 +8,11 @@ across the layer axis X:
   1. layer_chebyshev: W(x) = sum_{k=0}^D C_k * T_k(x_norm)
   2. layer_spline: Natural C^2 cubic spline through K <= L optimal keyframe tensors
      with selectable extrapolation ("clamp", "linear", "cubic") and X spacing
-     ("uniform" or "arc_length").
+     ("uniform" or "arc_length"). With ghost_knots=1 a fitted false keyframe sits one
+     page step beyond each end, so the spline is straight there instead of at the first
+     and last page; the false pages are stored like the others (K + 2 basis tensors).
+     With pin_ends the first and last keyframes are the first and last pages themselves,
+     not fitted compromises, and only the other keyframes are fitted.
   3. hybrid: Fits a cross-layer trajectory (spline or chebyshev), then encodes each
      keyframe/coefficient tensor with a per-page equation sub-codec:
      "quantile_curve" (Chebyshev inverse-CDF), "spline_quantile" (monotone PCHIP),
@@ -160,6 +164,8 @@ def _fit_basis_tensors(
     x_spacing: str = "uniform",
     extrapolate: str = "linear",
     layer_indices: list[int] | None = None,
+    ghost_knots: int = 0,
+    pin_ends: bool = False,
 ) -> tuple[list[torch.Tensor], dict]:
     """Fit cross-layer trajectory basis tensors along layer axis X."""
     num_layers = len(tensors)
@@ -169,6 +175,15 @@ def _fit_basis_tensors(
     x_max = float(x_coords[-1].item())
 
     k_keep = _trajectory_count(num_layers, ratio)
+    asked = ", ".join(n for n, on in (("ghost_knots", ghost_knots), ("pin_ends", pin_ends)) if on)
+    if asked:
+        if mode != "spline":
+            raise ValueError(f"{asked} needs trajectory_mode='spline': only a spline trajectory has knots")
+        if k_keep >= num_layers:
+            raise ValueError(
+                f"{asked} needs trajectory_ratio < 1.0, got {k_keep} knots for {num_layers} pages: "
+                "at 1.0 every page is its own knot and is kept exactly"
+            )
 
     common_meta = {
         "num_layers": num_layers,
@@ -208,15 +223,21 @@ def _fit_basis_tensors(
                 flat_stack,
                 k_keep,
                 x=x_coords.to(flat_stack.device),
+                ghost_knots=ghost_knots,
+                pin_ends=pin_ends,
             )
-            basis_tensors = [y_knots[:, k].reshape(layer_shape) for k in range(k_keep)]
+            basis_tensors = [y_knots[:, k].reshape(layer_shape) for k in range(y_knots.shape[1])]
         meta = {
             **common_meta,
             "trajectory_mode": "spline",
-            "num_knots": k_keep,
-            "num_basis": k_keep,
+            "num_knots": int(x_knots.numel()),
+            "num_basis": int(x_knots.numel()),
             "x_knots": [float(v) for v in x_knots.cpu().tolist()],
         }
+        # Left out when off, so an archive that does not use them keeps the manifest it had.
+        for key, on in (("ghost_knots", ghost_knots), ("pin_ends", pin_ends)):
+            if on:
+                meta[key] = on
         return basis_tensors, meta
 
     raise ValueError(f"Unsupported trajectory_mode: {mode!r} (expected 'spline' or 'chebyshev')")
@@ -277,6 +298,8 @@ def encode_layer_chebyshev(
         x_spacing=config.x_spacing,
         extrapolate=config.extrapolate,
         layer_indices=layer_indices,
+        ghost_knots=config.ghost_knots,
+        pin_ends=config.pin_ends,
     )
     arrays = {
         f"basis_{k}": array_to_bytes(bt, "float16")
@@ -308,6 +331,8 @@ def encode_layer_spline(
         x_spacing=config.x_spacing,
         extrapolate=config.extrapolate,
         layer_indices=layer_indices,
+        ghost_knots=config.ghost_knots,
+        pin_ends=config.pin_ends,
     )
     arrays = {
         f"basis_{k}": array_to_bytes(bt, "float16")
@@ -371,6 +396,8 @@ def encode_hybrid_trajectory(
         x_spacing=config.x_spacing,
         extrapolate=config.extrapolate,
         layer_indices=layer_indices,
+        ghost_knots=config.ghost_knots,
+        pin_ends=config.pin_ends,
     )
     arrays: dict[str, tuple[bytes, tuple[int, ...], str]] = {}
     sub_metas: list[dict] = []

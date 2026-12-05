@@ -161,6 +161,13 @@ def chebyshev_eval_clenshaw(coeffs: torch.Tensor, x: torch.Tensor) -> torch.Tens
 # Natural Cubic Spline Interpolation, Extrapolation & Optimal Knot Fitting
 # ---------------------------------------------------------------------------
 
+# Condition number of the spline basis beyond which false knots are refused (see
+# cubic_spline_fit_knots). It depends on the knot gap alone, and this is a gap of about 1.14
+# pages: closer than that the false knots come out past a hundred times a page in norm, and a
+# 4-bit page-coded archive cannot carry them (RESEARCH_LOG, Session 31).
+GHOST_KNOT_MAX_COND = 100.0
+
+
 def _natural_cubic_spline_second_deriv_operator(
     x_knots: torch.Tensor,
 ) -> torch.Tensor:
@@ -311,8 +318,37 @@ def cubic_spline_fit_knots(
     y: torch.Tensor,
     num_knots: int,
     x: torch.Tensor | None = None,
+    *,
+    ghost_knots: int = 0,
+    pin_ends: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fit L2-optimal natural cubic spline knot values along the last dimension of y."""
+    """Fit L2-optimal natural cubic spline knot values along the last dimension of y.
+
+    With `ghost_knots` = 1, a fitted false knot sits one page step beyond each end knot
+    (at x[0] - 1 and x[-1] + 1, so at -1 and N when x is not given) and the returned
+    knots are the K + 2 of them. A natural spline is straight (zero second derivative)
+    at its outer knots, and samples that do not end that way pay for it in their end
+    samples: the false knots take the condition instead, so on the samples the fit is
+    the least-squares spline with free end conditions, for two more basis tensors.
+
+    Where the false knots sit changes nothing on the samples, because every C^2 cubic
+    spline on the real knots extends to a natural spline on wider ones, and a second
+    false knot on a side adds nothing, so only 0 and 1 are accepted. A page step is
+    the closest a knot gap ever is here, and on real weights the closer they sit, the
+    smaller the false values.
+
+    The false values grow fast as the knot gap closes on the page step, so the gap has
+    to stay about a seventh wider than it (K/N up to about 0.87): past
+    `GHOST_KNOT_MAX_COND` the fit is refused.
+
+    With `pin_ends`, the first and last knots hold the first and last samples
+    themselves instead of fitted compromises, and only the other knots are fitted.
+
+    Both need fewer knots than samples, `ghost_knots` at least three fewer, so that
+    the false knots still leave a fit to do.
+    """
+    if ghost_knots not in (0, 1):
+        raise ValueError(f"ghost_knots must be 0 or 1, got {ghost_knots!r}")
     n = y.shape[-1]
     if n == 0:
         raise ValueError("Cannot fit empty curve (N=0)")
@@ -325,11 +361,26 @@ def cubic_spline_fit_knots(
         x_work = x.to(device=y.device, dtype=work_dtype)
 
     if k == n:
+        if ghost_knots or pin_ends:
+            raise ValueError(
+                f"{'ghost_knots' if ghost_knots else 'pin_ends'} needs fewer knots than samples, got {k} for {n}: "
+                "every sample is its own knot and is kept exactly"
+            )
         return x_work.clone(), y_work.clone()
     if k == 1:
+        if ghost_knots or pin_ends:
+            raise ValueError(
+                f"{'ghost_knots' if ghost_knots else 'pin_ends'} needs at least two knots: "
+                "the mean of the samples has no ends"
+            )
         xk = x_work.mean().reshape(1)
         yk = y_work.mean(dim=-1, keepdim=True)
         return xk, yk
+    if ghost_knots and k + 2 >= n:
+        raise ValueError(
+            f"ghost_knots needs at most three fewer knots than samples, got {k} for {n}: "
+            "with the two false knots there would be at least as many knots as samples to fit"
+        )
 
     x_knots = torch.linspace(
         float(x_work[0].item()),
@@ -338,9 +389,35 @@ def cubic_spline_fit_knots(
         device=y.device,
         dtype=work_dtype,
     )
-    basis = cubic_spline_basis_matrix(x_knots, x_work)  # (N, K)
-    pinv_b = torch.linalg.pinv(basis)  # (K, N)
-    y_knots = y_work @ pinv_b.T  # (..., K)
+    if ghost_knots:
+        x_knots = torch.cat([x_knots[:1] - 1.0, x_knots, x_knots[-1:] + 1.0])
+    basis = cubic_spline_basis_matrix(x_knots, x_work)  # (N, K) or (N, K + 2)
+    if ghost_knots:
+        # The false knots are levers: the spline bends the end by pushing on them, harder the
+        # closer the knot gap comes to the page step. Past this they are more than a hundred
+        # pages in norm, and the 4-bit page coding of a hybrid archive cannot carry them: the
+        # pages beside the ends then come back worse than without false knots. The condition
+        # number does not depend on the data.
+        cond = float(torch.linalg.cond(basis))
+        if not math.isfinite(cond) or cond > GHOST_KNOT_MAX_COND:
+            raise ValueError(
+                f"ghost_knots makes the spline ill-conditioned (cond {cond:.2e} over "
+                f"{GHOST_KNOT_MAX_COND:.0e} for {k} knots on {n} samples): the knot gap is too "
+                "close to the page step; lower trajectory_ratio or leave ghost_knots off"
+            )
+    if not pin_ends:
+        y_knots = y_work @ torch.linalg.pinv(basis).T  # (..., K) or (..., K + 2)
+        return x_knots, y_knots
+
+    # Hold the end knots at the end samples and fit the rest to what they leave over.
+    total = int(x_knots.numel())
+    ends = (1, total - 2) if ghost_knots else (0, total - 1)
+    free = [j for j in range(total) if j not in ends]
+    held = y_work[..., 0:1] * basis[:, ends[0]] + y_work[..., -1:] * basis[:, ends[1]]  # (..., N)
+    y_knots = torch.empty(y_work.shape[:-1] + (total,), device=y.device, dtype=work_dtype)
+    y_knots[..., ends[0]] = y_work[..., 0]
+    y_knots[..., ends[1]] = y_work[..., -1]
+    y_knots[..., free] = (y_work - held) @ torch.linalg.pinv(basis[:, free]).T
     return x_knots, y_knots
 
 

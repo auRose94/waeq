@@ -1113,3 +1113,64 @@ One bug on the way, caught by a test that was already there: the loader's accoun
 - **A zsh trap, written down so that it does not bite twice:** `path` is tied to `PATH`, so a loop variable of that name empties the command path.
 
 **F. What is next.** Landed on her word ("Commit and push both", "0.8.0", "Upload after CI is green"): waeq 0.8.0 at `056a0c7`, tagged `v0.8.0`, CI green on 3.11 and 3.12; WoEQ through `9b03120`, CI green on x86-64, arm64, the Python module and under QEMU; and the two model cards on the Hub pinned to the release. Then: a waeq CI job that builds WoEQ and runs the suite with the module; and, on her word, the faster Lloyd loop of section D. Queued by her for later: `dct` archives. Not started: Qwen3.8-Flash-Next and the layer-at-a-time loading it needs.
+
+## Session 31 — 2026-12-05 — false pages at the ends of a trajectory: what frees the end pages, and what a copy does
+
+**A. What was asked.** Her word: "Could you make false tensor pages at -1 and L-1 to create knot data that would help pages 0 and L (length) have more accuracy next to it respectively? That way the curve has more reconstruction data to help make the weights accurate." Read as one false page beyond each end of a trajectory, at x = -1 and x = L, stored like its other keyframes. When the fitted false pages turned out to be large (section D) her next word was: "What if you made the false pages copies of the first and last pages, so the data can't conflict as easily?" No number was registered for either.
+
+**B. Where it can act.** A trajectory below ratio 1.0: `layer_spline`, or `hybrid` with `--trajectory-ratio` under 1. At ratio 1.0, which every archive published so far uses, every page is its own keyframe and comes back as stored, and both options refuse it. So this is a finding about depth compression, which Session 24 measured at its floor (6 dB at K/L = 0.75), not about the shipped configuration.
+
+**C. What holds the end pages back.** A natural cubic spline is straight at its outer knots: its second derivative is zero at page 0 and page L-1. Trained weights do not end that way, and the least-squares fit pays for it in the pages nearest each end. A fitted false page one step beyond each end takes the straightness instead, and on the real pages the fit becomes the least-squares spline with free end conditions. Qwen2.5-1.5B-Instruct, 28 layers, K/L = 0.75, three roles averaged (`down_proj`, `o_proj`, `q_proj`, leading 1024x1024 block), SNR in dB of the whole stack and of the five pages from one end inward; the other end is the same (`results/v2_ends_qwen25-1.5b.json`, `benchmarks/bench_ghost_knots.py`):
+
+| `layer_spline` | bits/param | whole stack | page 0 | page 1 | page 2 | page 3 | page 4 | middle |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| as shipped, 21 keyframes | 12.00 | 6.15 | 17.6 | 6.5 | 3.5 | 5.7 | 8.9 | 6.03 |
+| false pages, 23 keyframes | 13.14 | 7.72 | 101.5 | 57.6 | 35.4 | 20.3 | 10.5 | 6.06 |
+| as shipped, 23 keyframes (equal storage) | 13.14 | 7.58 | 22.3 | 10.2 | 5.3 | 4.6 | 6.9 | 8.56 |
+| white control: shipped / false pages | 12.00 / 13.14 | 6.02 / 7.48 | 17.1 / 101.4 | 6.5 / 57.4 | 3.5 / 35.2 | 5.8 / 20.1 | 8.9 / 10.4 | 6.02 / 6.05 |
+
+- **The end pages were not the worst pages, but they were held far below what the data allows**: 17.6 dB as shipped against 6.0 in the middle, and 101.5 dB once the end is free. The four pages next to each end gain too (6.5 to 57.6, 3.5 to 35.4, 5.7 to 20.3, 8.9 to 10.5), and from the fifth page in they are as they were.
+- **It is the spline and not the weights.** A control of unrelated Gaussian pages reproduces every page of the real profile within 0.3 dB. The per-page SNR is the leverage of that page in the least-squares fit, -10 log10(1 - P_ii), which does not depend on the data; the real pages sit a little above it because the weights have a little in common across depth (on `o_proj` a common mean holds 3.6% of the energy, and centred neighbours have cosine -0.02 to -0.05).
+- **How far it reaches depends on the knot gap.** At K/L = 0.5 the end page goes from 9.6 to 30.0 dB and page 1 from 1.9 to 12.5, page 2 gains 0.8; at K/L = 0.25 the end page goes from 4.2 to 10.8 dB and page 1 gains 0.7.
+
+**D. What the false pages are.** They are not layers and not predictions of one. The spline bends its end by pushing on them, so they are levers: on the 1.5B they are 16 to 20 times a real page in norm at K/L = 0.75, 5 to 8 at 0.5 and 2 to 4 at 0.25, with cosine 0.25 with the end page at 0.75 and 0.6 at 0.5 (`o_proj`). Three properties, each now a unit test:
+
+- **Where they sit changes nothing on the real pages.** Every C^2 cubic spline on the real knots extends to a natural spline on wider ones, so the fit on the samples is the same for any position and any number of false knots; only their own values move. A page step beyond the end is the closest a knot gap can be, and the closer they sit the smaller they come out: 16x and 20x a page at a page step against 25x and 32x at a knot gap, with the basis at condition 21 against 32. They sit at x = -1 and x = L, as she asked.
+- **They grow fast as the knot gap closes on the page step**, and the fit stops being usable. At 28 pages a false page is 18x at K/L = 0.75, 57x at 0.86, 127x at 0.89 and 588x at 0.93, where the false knots bring the count of knots up to the count of pages and the fit is an interpolation; at 64 pages that case is 217,000x and the float32 fit is off by 0.39 from the float64 one. The condition number of the basis depends on the knot gap alone (133 at K/L = 0.89 at 28 and at 64 pages), so the encoder guards on it: `GHOST_KNOT_MAX_COND` is 100, the gap of 1.14 pages, K/L up to about 0.87. Past it the false pages cost more than they give: through the 4-bit page codec at K/L = 0.89 (levers 132x) page 1 comes back at 7.8 dB against 15.6 as shipped, where at 0.85 (60x) it is 11.6 against 11.4 and the pages beyond it still gain. At 6 bits every accepted configuration gains.
+- **Two false keyframes are the price**, 4% of the archive at 64 layers and 9% at 28. A second false knot on a side adds nothing and is refused.
+
+**E. Copies: her follow-up, measured.** Her thought was that a copy cannot conflict with the data. Measured on `o_proj` of the 1.5B at K/L = 0.75 in float64 with a one-off script (the benchmark holds the two arms it led to), SNR of pages 0 to 3:
+
+| beyond each end | keyframes | page 0 | page 1 | page 2 | page 3 | whole stack |
+|---|---:|---:|---:|---:|---:|---:|
+| nothing (as shipped) | 21 | 16.7 | 5.6 | 3.7 | 6.1 | 6.09 |
+| a copy, tied to the fitted end keyframe | 21 | 13.7 | 4.8 | 4.1 | 6.6 | 6.08 |
+| a copy of the real end page, end fitted | 23 | 11.7 | 5.0 | 4.4 | 6.8 | 6.11 |
+| the end keyframes pinned to the real end pages | 21 | exact | 5.5 | 3.5 | 5.9 | 6.06 |
+| pinned ends and fitted false pages | 23 | exact | 56.2 | 34.8 | 19.9 | 7.69 |
+| fitted false pages | 23 | 91.9 | 56.2 | 34.8 | 19.9 | 7.69 |
+
+- **A copy makes the end page worse than nothing, by 3 to 5 dB** (the white control agrees: 14.0 and 12.0 against 17.1). A copy does not stop the data conflicting; it asserts one more thing about the end, that the trajectory is flat across it, and the weights do not satisfy it. What the fitted false page has going for it is that it is solved from the data instead of assumed.
+- **The version of the idea that works is to copy the end pages into the end keyframes** (`pin_ends=True`): the first and last keyframes hold the first and last pages themselves instead of fitted compromises, and only the others are fitted. The end pages are then stored as themselves at no cost in bytes, with no lever and nothing to go ill-conditioned, and the pages next to them are fitted a little worse: 0.03 dB in the whole stack at K/L = 0.75 and 0.3 dB at 0.25, where the two pinned keyframes are nearly a third of the seven.
+- **Together they are the best of the two** (`--ghost-knots 1 --pin-ends`): the end pages exact and the four next to them freed. With fitted ends at K/L = 0.5 the end keyframe is only 30 dB from its page, which shows at 6 bits: 27.4 dB through the page codec against 31.2 pinned.
+
+**F. Through the page codec, and at equal storage.** The `hybrid` codec page-codes every keyframe, the false pages included, and the end pages are combinations of large keyframes that partly cancel, so the gain had to be shown to survive storage. Qwen2.5-1.5B-Instruct, three roles averaged:
+
+| K/L = 0.75 | bits/param | whole stack | page 0 | page 1 | page 2 | page 3 | page 4 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 bits, as shipped | 3.19 | 5.99 | 15.3 | 6.3 | 3.4 | 5.6 | 8.6 |
+| 4 bits, pinned ends | 3.19 | 5.97 | 19.3 | 6.2 | 3.3 | 5.4 | 8.5 |
+| 4 bits, false pages | 3.49 | 7.46 | 19.3 | 16.0 | 18.8 | 17.1 | 10.0 |
+| 4 bits, as shipped, equal storage | 3.49 | 7.35 | 17.5 | 9.8 | 5.2 | 4.5 | 6.8 |
+| 6 bits, as shipped | 4.69 | 6.14 | 17.4 | 6.5 | 3.5 | 5.7 | 8.8 |
+| 6 bits, false pages | 5.13 | 7.71 | 31.2 | 27.9 | 29.5 | 20.0 | 10.5 |
+| 6 bits, as shipped, equal storage | 5.13 | 7.56 | 21.7 | 10.2 | 5.3 | 4.6 | 6.9 |
+
+- **The gain survives, to the page codec's own precision.** At 4 bits the end page and the three next to it go from 3 to 15 dB to 16 to 19 dB, the limit of a 4-bit page; at 6 bits to 20 to 31 dB. The middle is as it was.
+- **At equal storage it is a wash, and the sign depends on the model.** The two keyframes that the false pages cost, spent on the natural spline instead, do as well: the false pages come out +0.11 to +0.15 dB ahead on the 1.5B at K/L = 0.75 (+0.05 to +0.07 at 0.5) and 0.15 dB behind on the 32B (0.08 at 0.5), alike through the three codecs. What the false pages do at a fixed size is move accuracy from the middle to the ends: on the 1.5B the middle gives up 2.5 dB for +79, +47, +30 and +16 dB on the four end pages.
+
+**G. Qwen2.5-32B, 64 layers** (`results/v2_ends_qwen25-32b.json`, same three roles). The profile is the 1.5B's and cleaner. `layer_spline` at K/L = 0.75: the end pages go from 19.3 dB to 105.0, page 1 from 4.5 to 55.4, page 2 from 2.7 to 34.1 and page 3 from 6.7 to 20.5, the middle unchanged, for 50 keyframes against 48. Through 4-bit pages: 16.2 / 4.4 / 2.7 / 6.5 to 19.6 / 13.4 / 17.2 / 17.0 dB. Pinned ends cost the same sliver: 6.04 to 6.03 dB, and bring the end pages to the page codec's precision (19.6 dB at 4 bits, 31.5 at 6).
+
+**H. Engineering.** (1) **Nothing in the archive format and nothing in WoEQ.** Both decoders build the spline from whatever `x_knots` the manifest lists, so false knots are a longer knot list and two more basis tensors. A hybrid trajectory with both options decodes bit for bit through `woeq_native` at the knots and within 3.7e-7 between them, where the shipped spline is within 1.1e-7: Python solves in float32, the module in float64. (2) **An archive that uses neither option is byte for byte what it was.** Seven configurations encoded at `HEAD` and with this change give the same payload and the same manifest text; `CodecConfig.to_dict()` and the trajectory metadata record `ghost_knots` and `pin_ends` only when they are set, which keeps the manifest the one WoEQ's encoder writes, and a test pins the twenty-six keys of the default. (3) **The runtime needs nothing either.** The 1.5B encoded at K/L = 0.5 with both options (2.71 bits/param, 132 s) loads with all seven groups carrying them, and the weights the runtime synthesizes, at the knots and between them, are the codec's own decode to the bit. Its greedy continuation is " not not not not not not not not". A model at K/L = 0.5 is a damaged model, as Session 24 records of depth compression; the shipped spline at the same ratio was not generated from here, and that damage is also why there is no model-level number. (4) **The guard was set twice, by measurement.** The first limit, 1e4, protected the float32 fit and let through K/L = 0.89, where a 4-bit archive cannot carry the levers; the range scan of section D moved it to 100. (5) Tests: 276 pass and 5 skip, the five that skipped before. 14 are new: the pure fit (false knots free the end pages; the fit is the same wherever the false knots sit, and a quadratic trajectory comes back exactly; pinned ends; every refusal including the ill-conditioned one), the codecs (manifest, payload, per-page gain, arc-length spacing, through 4- and 6-bit pages, refusal at ratio 1.0 and on a Chebyshev trajectory), a container round trip and the command line.
+
+**I. Not measured.** No model-level run: an archive below ratio 1.0 is a damaged model, and the question these options answer, where a fixed number of keyframes does the least harm, is a per-tensor one. Two dense models of one family, leading 1024x1024 blocks of three roles; the expert groups of a mixture-of-experts model are identity trajectories and out of reach of both options by construction. The copy arms of section E are from a one-off script and are in the log only.

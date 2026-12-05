@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from waeq.cli import main as cli_main
+import pytest
+
+from waeq.cli import build_parser, main as cli_main
 
 
 def test_cli_encode_inspect_generate_eval_bench(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
@@ -86,3 +88,26 @@ def test_cli_verify_reports_match_against_the_source(tmp_path: Path, capsys, tin
     rows = json.loads(capsys.readouterr().out)
     assert rows and all(row["misplaced"] == [] and not row["skipped_reason"] for row in rows)
     assert any(row["kind"] == "trajectory" and row["max_abs_dx"] < 0.01 for row in rows)
+
+
+def test_cli_takes_the_spline_end_options(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
+    args = build_parser().parse_args(["encode", "a", "b", "--trajectory-ratio", "0.75", "--ghost-knots", "1", "--pin-ends"])
+    assert (args.ghost_knots, args.pin_ends) == (1, True)
+    assert build_parser().parse_args(["encode", "a", "b"]).ghost_knots == 0
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["encode", "a", "b", "--ghost-knots", "2"])
+
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "pinned.waeq"
+    common = ["--codec", "hybrid", "--hybrid-sub-codec", "spline_quantile", "--bits", "4", "--page-size", "256",
+              "--trajectory-ratio", "0.5", "--device", "cpu", "--quiet", "--no-tokenizer"]
+    assert cli_main(["encode", str(src_dir), str(waeq_path), "--pin-ends", *common]) == 0
+    capsys.readouterr()
+    assert cli_main(["inspect", str(waeq_path), "--json"]) == 0
+    config = json.loads(capsys.readouterr().out)["codec_config"]
+    assert config["pin_ends"] is True and "ghost_knots" not in config
+
+    # Every group of the tiny model has four pages: two knots and two false ones would be as many
+    # knots as pages, which is an interpolation and not a fit, so the encoder refuses it.
+    with pytest.raises(ValueError, match="ghost_knots needs at most three fewer knots than samples"):
+        cli_main(["encode", str(src_dir), str(tmp_path / "never.waeq"), "--ghost-knots", "1", *common])

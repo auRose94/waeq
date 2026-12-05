@@ -12,7 +12,7 @@ from waeq.codecs import (
     encode_tensor,
     encode_trajectory,
 )
-from waeq.codecs.layer_trajectory import decode_trajectory_basis
+from waeq.codecs.layer_trajectory import _basis_weights_at_x, decode_trajectory_basis
 from waeq.codecs.dct_block import (
     coefficients_to_page_order,
     page_order_to_coefficients,
@@ -352,3 +352,130 @@ def test_x_spot_calibration_with_cached_basis_matches_the_uncached_search() -> N
         assert b.exact_hash_match and b.source_sha256 == a.source_sha256
     with pytest.raises(ValueError, match="basis tensors"):
         calibrate_trajectory_x_spots(blob, layers, basis=basis[:3])
+
+
+def _page_snr_db(source: list[torch.Tensor], recons: list[torch.Tensor]) -> list[float]:
+    return [
+        float(10.0 * torch.log10((s.float() ** 2).sum() / ((s.float() - r) ** 2).sum()))
+        for s, r in zip(source, recons)
+    ]
+
+
+@pytest.mark.parametrize("x_spacing", ["uniform", "arc_length"])
+def test_layer_spline_false_knots_and_pinned_ends(x_spacing: str) -> None:
+    torch.manual_seed(12)
+    layers = [torch.randn(48, 64, dtype=torch.float16) * 0.03 for _ in range(16)]
+    name = "model.layers.*.self_attn.q_proj.weight"
+
+    def encode(**ends: object) -> EncodedBlob:
+        return encode_trajectory(name, layers, CodecConfig(codec="layer_spline", trajectory_ratio=0.5, x_spacing=x_spacing, **ends))
+
+    natural, false, pinned, both = encode(), encode(ghost_knots=1), encode(pin_ends=True), encode(ghost_knots=1, pin_ends=True)
+
+    # The manifest records an end option only when it is used, so an archive that uses neither
+    # has the manifest it had.
+    assert "ghost_knots" not in natural.meta and "pin_ends" not in natural.meta
+    assert false.meta["ghost_knots"] == 1 and "pin_ends" not in false.meta
+    assert pinned.meta["pin_ends"] is True and "ghost_knots" not in pinned.meta
+    assert both.meta["ghost_knots"] == 1 and both.meta["pin_ends"] is True
+
+    # 8 knots, and for the two that have them one false knot a page step beyond each end of the pages
+    assert natural.meta["num_basis"] == pinned.meta["num_basis"] == 8
+    assert false.meta["num_basis"] == both.meta["num_basis"] == 10
+    for blob in (false, both):
+        real, knots = natural.meta["x_knots"], blob.meta["x_knots"]
+        assert knots[0] == -1.0 and knots[-1] == 16.0
+        assert knots[1:-1] == real
+        assert all(b > a for a, b in zip(knots, knots[1:]))
+        # the pages keep their own range: a search over the trajectory still starts where it did
+        assert (blob.meta["x_coords"], blob.meta["x_min"], blob.meta["x_max"]) == (natural.meta["x_coords"], 0.0, 15.0)
+    one_page = layers[0].numel() * 2  # every basis tensor is stored in fp16
+    assert false.payload_bytes == both.payload_bytes == natural.payload_bytes + 2 * one_page
+    assert pinned.payload_bytes == natural.payload_bytes
+
+    snr_natural = _page_snr_db(layers, decode_trajectory_all(natural, dtype=torch.float32))
+    snr_false = _page_snr_db(layers, decode_trajectory_all(false, dtype=torch.float32))
+    recons_pinned = decode_trajectory_all(pinned, dtype=torch.float32)
+    snr_both = _page_snr_db(layers, decode_trajectory_all(both, dtype=torch.float32))
+    assert len(snr_false) == len(recons_pinned) == len(snr_both) == 16
+    # The false knots take the spline's straight-end condition off the end pages; the four pages
+    # next to each end come back better and the middle is as it was.
+    for end in (0, 1, -2, -1):
+        assert snr_false[end] > snr_natural[end] + 5.0
+        assert snr_both[end] > snr_natural[end] + 5.0
+    for a, b in zip(snr_false[5:-5], snr_natural[5:-5]):
+        assert abs(a - b) < 1.0
+    # The end pages are read off their own knot alone; the false pages are not read for them.
+    weights = _basis_weights_at_x(false.meta, 0.0)
+    assert int(torch.count_nonzero(weights.abs() > 1e-7)) == 1 and float(weights[1]) == 1.0
+    # ... and between the first page and its false knot the trajectory is still defined.
+    w_out = decode_trajectory_at(false, -0.5, dtype=torch.float32)
+    assert w_out.shape == layers[0].shape and bool(torch.isfinite(w_out).all())
+    assert decode_trajectory_basis(false, 9).shape == layers[0].shape
+
+    # Pinned ends are the end pages themselves, to the bit.
+    assert torch.equal(recons_pinned[0], layers[0].float()) and torch.equal(recons_pinned[-1], layers[-1].float())
+    assert torch.equal(decode_trajectory_all(both, dtype=torch.float32)[0], layers[0].float())
+
+    def squared_error(recons: list[torch.Tensor]) -> float:
+        return sum(float(((source.float() - r) ** 2).sum()) for source, r in zip(layers, recons))
+
+    # ... and the pages next to them are fitted a little worse, for very little in total.
+    err_natural = squared_error(decode_trajectory_all(natural, dtype=torch.float32))
+    err_pinned = squared_error(recons_pinned)
+    assert err_natural < err_pinned < err_natural * 1.15
+
+
+def test_hybrid_trajectory_keeps_the_end_gain_through_page_coding() -> None:
+    # The false pages are large and partly cancel against their neighbours, so the pages next to
+    # the ends depend on how exactly the false pages are stored.
+    torch.manual_seed(13)
+    layers = [torch.randn(64, 128, dtype=torch.float16) * 0.03 for _ in range(16)]
+
+    def encode(**ends: object) -> EncodedBlob:
+        cfg = CodecConfig(codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+                          trajectory_ratio=0.5, bits=6, page_size=128, **ends)
+        return encode_trajectory("model.layers.*.mlp.down_proj.weight", layers, cfg)
+
+    natural, false, both = encode(), encode(ghost_knots=1), encode(ghost_knots=1, pin_ends=True)
+    assert false.meta["num_basis"] == len(false.meta["sub_metas"]) == 10
+    snr_natural = _page_snr_db(layers, decode_trajectory_all(natural, dtype=torch.float32))
+    snr_false = _page_snr_db(layers, decode_trajectory_all(false, dtype=torch.float32))
+    snr_both = _page_snr_db(layers, decode_trajectory_all(both, dtype=torch.float32))
+    for end in (0, 1, -2, -1):
+        assert snr_false[end] > snr_natural[end] + 5.0
+        assert snr_both[end] > snr_natural[end] + 5.0
+
+
+@pytest.mark.parametrize(
+    ("codec", "mode", "ratio", "message"),
+    [
+        ("layer_spline", "spline", 1.0, "needs trajectory_ratio < 1.0"),
+        ("hybrid", "spline", 1.0, "needs trajectory_ratio < 1.0"),
+        ("layer_chebyshev", "chebyshev", 0.5, "needs trajectory_mode='spline'"),
+        ("hybrid", "chebyshev", 0.5, "needs trajectory_mode='spline'"),
+    ],
+)
+def test_trajectory_end_options_need_a_compressed_spline(codec: str, mode: str, ratio: float, message: str) -> None:
+    # At ratio 1.0 every page is its own knot and is kept exactly, and a Chebyshev trajectory has no knots.
+    torch.manual_seed(14)
+    layers = [torch.randn(32, 48) * 0.03 for _ in range(12)]
+    for ends in ({"ghost_knots": 1}, {"pin_ends": True}, {"ghost_knots": 1, "pin_ends": True}):
+        with pytest.raises(ValueError, match=message):
+            encode_trajectory("g", layers, CodecConfig(codec=codec, trajectory_mode=mode, trajectory_ratio=ratio, bits=4,
+                                                       page_size=128, x_spacing="chebyshev_lobatto", **ends))
+
+
+def test_codec_config_records_the_end_options_only_when_used() -> None:
+    # An archive that uses neither keeps the manifest it had, the one WoEQ's encoder writes.
+    assert list(CodecConfig().to_dict()) == [
+        "codec", "bits", "degree", "page_size", "num_knots", "dct_keep_ratio", "dct_block_size", "dct_page_layout",
+        "dct_curve", "trajectory_ratio", "trajectory_mode", "hybrid_sub_codec", "x_spacing", "extrapolate",
+        "lloyd_iters", "keep_1d_fp16", "keep_embeddings_fp16", "compensate", "gptq_blocksize", "gptq_damp",
+        "gptq_act_order", "calibration", "calibration_samples", "calibration_length", "calibration_seed",
+        "calibration_layers_per_pass",
+    ]
+    used = CodecConfig(ghost_knots=1, pin_ends=True)
+    assert used.to_dict()["ghost_knots"] == 1 and used.to_dict()["pin_ends"] is True
+    assert CodecConfig.from_dict(used.to_dict()) == used
+    assert CodecConfig.from_dict(CodecConfig().to_dict()) == CodecConfig()

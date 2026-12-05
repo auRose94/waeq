@@ -15,6 +15,7 @@ from waeq.math_ops import (
     chebyshev_vandermonde,
     compute_arc_length_coords,
     compute_error_metrics,
+    cubic_spline_basis_matrix,
     cubic_spline_eval,
     cubic_spline_fit_knots,
     dct2,
@@ -221,3 +222,124 @@ def test_arc_length_coords_and_x_spot_calibration() -> None:
     assert err < 1e-3
     assert cos > 0.9999
     assert tensor_fp16_sha256(target) == tensor_fp16_sha256(target.clone())
+
+
+def _spline_pages(x_knots: torch.Tensor, y_knots: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """The fitted spline evaluated at every sample: one reconstructed page per column."""
+    return y_knots @ cubic_spline_basis_matrix(x_knots, x).T
+
+
+def _page_snr_db(y: torch.Tensor, recon: torch.Tensor) -> torch.Tensor:
+    return 10.0 * torch.log10((y * y).sum(dim=0) / ((y - recon) ** 2).sum(dim=0))
+
+
+def test_cubic_spline_fit_knots_false_knots_free_the_end_pages() -> None:
+    # 28 pages of unrelated values, as trained weights are across depth
+    torch.manual_seed(3)
+    x = torch.arange(28, dtype=torch.float64)
+    y = torch.randn(256, 28, dtype=torch.float64) * 0.05
+
+    x_nat, y_nat = cubic_spline_fit_knots(y, 21)
+    x_ghost, y_ghost = cubic_spline_fit_knots(y, 21, ghost_knots=1)
+
+    # one false knot a page step beyond each end, the real knots where they were
+    assert x_ghost.shape == (23,)
+    assert float(x_ghost[0]) == -1.0 and float(x_ghost[-1]) == 28.0
+    assert torch.all(torch.diff(x_ghost) > 0)
+    torch.testing.assert_close(x_ghost[1:-1], x_nat)
+
+    snr_nat = _page_snr_db(y, _spline_pages(x_nat, y_nat, x))
+    snr_ghost = _page_snr_db(y, _spline_pages(x_ghost, y_ghost, x))
+    # the straight-end condition is what limits the end pages: with it lifted they come back
+    # all but exactly, the four pages next to each end come back better, and the rest barely move
+    assert snr_nat[0] < 25.0 and snr_nat[-1] < 25.0
+    assert snr_ghost[0] > 60.0 and snr_ghost[-1] > 60.0
+    assert snr_ghost[1] > snr_nat[1] + 20.0 and snr_ghost[-2] > snr_nat[-2] + 20.0
+    torch.testing.assert_close(snr_ghost[5:-5], snr_nat[5:-5], atol=0.5, rtol=0.0)
+    err_nat = ((y - _spline_pages(x_nat, y_nat, x)) ** 2).sum()
+    err_ghost = ((y - _spline_pages(x_ghost, y_ghost, x)) ** 2).sum()
+    assert err_ghost < err_nat / 1.2
+
+
+def test_false_knots_are_a_free_end_condition_wherever_they_sit() -> None:
+    # A quadratic has curvature at its ends, which a natural spline must set to zero: it comes
+    # back exactly only once the false knots carry the straightness for it.
+    torch.manual_seed(4)
+    x = torch.arange(28, dtype=torch.float64)
+    y = 0.1 * torch.randn(64, 1, dtype=torch.float64) + 0.02 * torch.randn(64, 1, dtype=torch.float64) * x \
+        + 0.004 * torch.randn(64, 1, dtype=torch.float64) * x * x
+    real = torch.linspace(0.0, 27.0, 21, dtype=torch.float64)
+
+    _, y_nat = cubic_spline_fit_knots(y, 21)
+    _, y_ghost = cubic_spline_fit_knots(y, 21, ghost_knots=1)
+    assert (_spline_pages(real, y_nat, x) - y).abs().max() > 1e-4
+    assert (_spline_pages(torch.cat([real[:1] - 1.0, real, real[-1:] + 1.0]), y_ghost, x) - y).abs().max() < 1e-12
+
+    # On the samples the fit is the same whatever the false knots' position and number: every
+    # C^2 cubic spline on the real knots extends to a natural spline on the wider knots.
+    fitted = _spline_pages(torch.cat([real[:1] - 1.0, real, real[-1:] + 1.0]), y_ghost, x)
+    for step in (0.25, 2.5):
+        wide = torch.cat([real[:1] - step, real, real[-1:] + step])
+        basis = cubic_spline_basis_matrix(wide, x)
+        torch.testing.assert_close(y @ torch.linalg.pinv(basis).T @ basis.T, fitted, rtol=1e-9, atol=1e-13)
+    widest = torch.cat([real[:1] - 2.0, real[:1] - 0.5, real, real[-1:] + 0.5, real[-1:] + 2.0])
+    basis = cubic_spline_basis_matrix(widest, x)
+    torch.testing.assert_close(y @ torch.linalg.pinv(basis).T @ basis.T, fitted, rtol=1e-9, atol=1e-13)
+
+
+def test_cubic_spline_fit_knots_pin_ends_keeps_the_end_pages() -> None:
+    torch.manual_seed(5)
+    x = torch.arange(28, dtype=torch.float64)
+    y = torch.randn(256, 28, dtype=torch.float64) * 0.05
+    real = torch.linspace(0.0, 27.0, 14, dtype=torch.float64)
+    wide = torch.cat([real[:1] - 1.0, real, real[-1:] + 1.0])
+
+    x_pinned, y_pinned = cubic_spline_fit_knots(y, 14, pin_ends=True)
+    assert torch.equal(x_pinned, real)
+    # the end knots are the end pages themselves, to the bit, and only the others are fitted
+    assert torch.equal(y_pinned[:, 0], y[:, 0]) and torch.equal(y_pinned[:, -1], y[:, -1])
+    assert not torch.equal(y_pinned[:, 1:-1], cubic_spline_fit_knots(y, 14)[1][:, 1:-1])
+    snr = _page_snr_db(y, _spline_pages(x_pinned, y_pinned, x))
+    assert snr[0] > 250.0 and snr[-1] > 250.0
+    # the pages next to them are fitted a little worse, for very little in total
+    _, y_nat = cubic_spline_fit_knots(y, 14)
+    err_pinned = ((y - _spline_pages(x_pinned, y_pinned, x)) ** 2).sum()
+    err_nat = ((y - _spline_pages(real, y_nat, x)) ** 2).sum()
+    assert err_nat < err_pinned < err_nat * 1.1
+
+    # With false knots as well, the end knots are held and the false ones fitted to what they leave.
+    x_both, y_both = cubic_spline_fit_knots(y, 14, ghost_knots=1, pin_ends=True)
+    assert torch.equal(x_both, wide)
+    assert torch.equal(y_both[:, 1], y[:, 0]) and torch.equal(y_both[:, -2], y[:, -1])
+    assert not torch.equal(y_both[:, 0], y[:, 0]) and not torch.equal(y_both[:, -1], y[:, -1])
+    snr_both = _page_snr_db(y, _spline_pages(x_both, y_both, x))
+    assert snr_both[0] > 250.0 and snr_both[1] > snr[1] + 5.0
+
+
+def test_cubic_spline_fit_knots_refuses_what_it_cannot_fit() -> None:
+    y = torch.randn(8, 12)
+    with pytest.raises(ValueError, match="ghost_knots must be 0 or 1"):
+        cubic_spline_fit_knots(y, 6, ghost_knots=2)
+    with pytest.raises(ValueError, match="ghost_knots must be 0 or 1"):
+        cubic_spline_fit_knots(y, 6, ghost_knots=-1)
+    # every page its own knot, or one knot at the mean: there are no ends to work on
+    with pytest.raises(ValueError, match="ghost_knots needs fewer knots than samples"):
+        cubic_spline_fit_knots(y, 12, ghost_knots=1)
+    with pytest.raises(ValueError, match="pin_ends needs fewer knots than samples"):
+        cubic_spline_fit_knots(y, 12, pin_ends=True)
+    with pytest.raises(ValueError, match="ghost_knots needs at least two knots"):
+        cubic_spline_fit_knots(y, 1, ghost_knots=1)
+    with pytest.raises(ValueError, match="pin_ends needs at least two knots"):
+        cubic_spline_fit_knots(y, 1, pin_ends=True)
+    # as many knots as samples once the false ones are added is an interpolation, not a fit
+    with pytest.raises(ValueError, match="at least as many knots as samples"):
+        cubic_spline_fit_knots(y, 10, ghost_knots=1)
+
+    # The false knots are levers that grow as the knot gap closes on the page step. The condition
+    # number of the basis does not depend on the data, and past the limit the fit is refused: at
+    # 128 pages the gap is 1.10 pages for 116 knots and 1.16 for 110.
+    wide = torch.randn(4, 128)
+    with pytest.raises(ValueError, match="ill-conditioned"):
+        cubic_spline_fit_knots(wide, 116, ghost_knots=1)
+    x_knots, y_knots = cubic_spline_fit_knots(wide, 110, ghost_knots=1)
+    assert x_knots.numel() == 112 and bool(torch.all(torch.isfinite(y_knots)))

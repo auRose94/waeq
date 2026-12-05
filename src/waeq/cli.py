@@ -64,6 +64,8 @@ def _codec_config(args: argparse.Namespace) -> CodecConfig:
         hybrid_sub_codec=args.hybrid_sub_codec,
         x_spacing=args.x_spacing,
         extrapolate=args.extrapolate,
+        ghost_knots=args.ghost_knots,
+        pin_ends=args.pin_ends,
         lloyd_iters=args.lloyd_iters,
         keep_1d_fp16=not getattr(args, "quantize_1d", False),
         keep_embeddings_fp16=getattr(args, "keep_embeddings_fp16", False),
@@ -553,6 +555,13 @@ def _add_codec_arguments(parser: argparse.ArgumentParser, *, default_sub_codec: 
                         default=default_sub_codec)
     parser.add_argument("--x-spacing", choices=("uniform", "arc_length", "chebyshev_lobatto"), default="uniform")
     parser.add_argument("--extrapolate", choices=("clamp", "linear", "cubic"), default="linear")
+    parser.add_argument("--ghost-knots", type=int, choices=(0, 1), default=0,
+                        help="spline trajectory below --trajectory-ratio 1: fit a false page one page step "
+                             "beyond each end and store it like the others, which frees the first and last "
+                             "pages from the spline's straight-end condition")
+    parser.add_argument("--pin-ends", action="store_true",
+                        help="spline trajectory below --trajectory-ratio 1: keep the first and last pages "
+                             "themselves as the end keyframes instead of fitted compromises")
     parser.add_argument("--lloyd-iters", type=int, default=10)
     parser.add_argument("--compensate", choices=COMPENSATION_MODES, default="none",
                         help="choose each weight's level from its layer's input statistics: "

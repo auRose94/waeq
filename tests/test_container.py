@@ -143,3 +143,30 @@ def test_waeq_invalid_magic_rejected(tmp_path: Path) -> None:
     bad.write_bytes(b"BADMAGIC" + b"\x00" * 64)
     with pytest.raises(ValueError, match="Invalid .waeq magic"):
         WaeqReader(bad)
+
+
+def test_container_round_trips_a_trajectory_with_false_knots_and_pinned_ends(tmp_path: Path) -> None:
+    # The decoders build the spline from whatever knots the manifest lists, so the false knots ask
+    # nothing of the format: K + 2 basis tensors and a knot list that runs past both ends of the pages.
+    torch.manual_seed(2)
+    cfg = CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", trajectory_ratio=0.5, ghost_knots=1,
+                      pin_ends=True, bits=4, page_size=128)
+    layers = [torch.randn(32, 64, dtype=torch.float16) * 0.05 for _ in range(16)]
+    blob = encode_trajectory("model.layers.*.self_attn.q_proj.weight", layers, cfg)
+    writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama", "hidden_size": 32})
+    writer.add_blob(blob, kind="trajectory",
+                    member_names=tuple(f"model.layers.{i}.self_attn.q_proj.weight" for i in range(16)))
+    out_path = tmp_path / "ends.waeq"
+    writer.finalize(out_path)
+
+    with WaeqReader(out_path) as reader:
+        assert reader.verify_checksum() is True
+        assert reader.manifest.codec_config == cfg
+        entry, layer_idx = reader.lookup_member("model.layers.15.self_attn.q_proj.weight")
+        assert (entry.kind, layer_idx) == ("trajectory", 15)
+        read = reader.read_blob(entry)
+        assert read.meta["x_knots"][0] == -1.0 and read.meta["x_knots"][-1] == 16.0
+        assert read.meta["num_basis"] == 10 and read.meta["pin_ends"] is True
+        for x in (-0.5, 0.0, 1.0, 8.0, 15.0, 15.5):
+            assert torch.equal(decode_trajectory_at(read, x, device="cpu", dtype=torch.float32),
+                               decode_trajectory_at(blob, x, device="cpu", dtype=torch.float32)), x

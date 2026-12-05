@@ -40,6 +40,14 @@ class CodecConfig:
             "arc_length" (cumulative inter-layer L2 distance), or "chebyshev_lobatto"
             (cosine-spaced; required for well-conditioned Chebyshev depth fits at L > ~50).
         extrapolate: Out-of-domain spline evaluation ("clamp", "linear", or "cubic").
+        ghost_knots: With 1 and a spline trajectory below ratio 1.0, a fitted false keyframe one
+            page step beyond each end of the trajectory (at -1 and L). A natural spline is straight
+            at its outer knots; the false pages take that condition instead of the first and last
+            pages, which they reconstruct far better. Stored like the other keyframes (two more
+            basis tensors).
+        pin_ends: With a spline trajectory below ratio 1.0, the first and last keyframes hold the
+            first and last pages themselves instead of fitted compromises, so the end pages are
+            stored as themselves; the pages next to them are fitted a little worse.
         lloyd_iters: Number of Lloyd-Max centroid refinement steps before curve fitting.
         keep_1d_fp16: Store 1D tensors (norms, biases) losslessly in fp16.
         keep_embeddings_fp16: Optionally keep token embeddings and lm_head in fp16.
@@ -77,6 +85,8 @@ class CodecConfig:
     hybrid_sub_codec: str = "quantile_curve"
     x_spacing: str = "uniform"
     extrapolate: str = "linear"
+    ghost_knots: int = 0
+    pin_ends: bool = False
     lloyd_iters: int = 10
     keep_1d_fp16: bool = True
     keep_embeddings_fp16: bool = False
@@ -91,7 +101,7 @@ class CodecConfig:
     calibration_layers_per_pass: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        config = {
             "codec": self.codec,
             "bits": self.bits,
             "degree": self.degree,
@@ -119,6 +129,14 @@ class CodecConfig:
             "calibration_seed": self.calibration_seed,
             "calibration_layers_per_pass": self.calibration_layers_per_pass,
         }
+        if self.ghost_knots or self.pin_ends:
+            # Left out when off, so an archive that does not use them keeps the manifest it
+            # had, the one WoEQ's encoder writes.
+            if self.ghost_knots:
+                config["ghost_knots"] = self.ghost_knots
+            if self.pin_ends:
+                config["pin_ends"] = self.pin_ends
+        return config
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CodecConfig:
