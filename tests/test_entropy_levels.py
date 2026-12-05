@@ -22,6 +22,7 @@ from waeq.codecs.entropy_levels import (
 from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
+from waeq.entropy import find_step
 from waeq.eval import compare_source_vs_waeq
 from waeq.native import native_module
 from waeq.runtime import EquationCausalLM
@@ -124,6 +125,38 @@ def test_the_blob_holds_what_the_definition_says() -> None:
     assert offsets[0] == 0 and offsets.size == -(-pages // PAGES_PER_SEGMENT)
     assert blob.array_dtypes["segment_offsets"] == "uint32"
     assert blob.meta["num_pages"] == pages
+
+
+def test_a_cell_nothing_falls_in_takes_its_own_midpoint() -> None:
+    def levels_and_empties(w: torch.Tensor, bits: int) -> tuple[np.ndarray, np.ndarray, float, int]:
+        blob = encode_tensor("w", w, CodecConfig(codec="entropy_levels", bits=bits, page_size=256))
+        cells = _cells_by_hand(blob)
+        lengths = _array(blob, "code_lengths", "u1").astype(np.int64)
+        counts = np.bincount(cells, minlength=lengths.size)
+        # the grid is the codec's: the finest whose cells take the rate asked for
+        pages, page = int(blob.meta["num_pages"]), int(blob.meta["page_size"])
+        scale = _array(blob, "scale", "<f2").astype(np.float32)
+        unit = w.numpy().reshape(pages, page) / np.where(scale > 0, scale, 1)[:, None]
+        step, first = find_step(unit.reshape(-1), float(bits)), int(blob.meta["first_cell"])
+        return _array(blob, "centroids", "<f4"), np.bincount(cells, minlength=lengths.size), step, first
+
+    # the sparse tails of a fine grid
+    means, counts, step, first = levels_and_empties(_gaussian(11, (64, 512)), 6)
+    empty = np.flatnonzero(counts == 0)
+    assert counts[0] > 0 and counts[-1] > 0 and 4 <= empty.size < counts.size // 4
+    assert first < 0 < first + counts.size  # the grid starts below zero, so its cells are numbered from below it
+    np.testing.assert_allclose(means[empty], (empty + first + 0.5) * step, rtol=1e-6)
+    assert np.all(np.diff(means) > 0)  # a table of levels is finite and monotone, used cells and unused alike
+
+    # a wide gap between two clusters: the levels step evenly across it
+    rng = np.random.default_rng(12)
+    clusters = np.where(rng.random((16, 512)) < 0.5, 1.0, -1.0) + 0.02 * rng.standard_normal((16, 512))
+    means, counts, step, first = levels_and_empties(torch.from_numpy(clusters.astype(np.float32)), 4)
+    empty = np.flatnonzero(counts == 0)
+    used = np.flatnonzero(counts > 0)
+    assert empty.size > 50 and empty[0] > used[used < empty[0]].max() and empty[-1] < used[used > empty[-1]].min()
+    np.testing.assert_allclose(means[empty], (empty + first + 0.5) * step, rtol=1e-6)
+    assert np.all(np.diff(means) > 0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

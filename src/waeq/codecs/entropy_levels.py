@@ -88,9 +88,9 @@ def encode_entropy_levels(
         cells, first = cell_indices(unit, step)
         counts = np.bincount(cells)
         sums = np.bincount(cells, weights=unit.reshape(-1).astype(np.float64))
-        # A cell nothing falls in takes its midpoint: the table stays finite and monotone, and the
-        # cell has no code, so nothing decodes to it.
-        centroids = np.where(counts > 0, sums / np.maximum(counts, 1), (np.arange(counts.size) + 0.5) * step)
+        # A cell nothing falls in takes its own midpoint, counted from where the grid starts: the
+        # table stays finite and monotone, and the cell has no code, so nothing decodes to it.
+        centroids = np.where(counts > 0, sums / np.maximum(counts, 1), (np.arange(counts.size) + first + 0.5) * step)
         centroids = centroids.astype(np.float32)
         lengths = huffman_lengths(counts)
         rate = mean_bits(lengths, counts)
