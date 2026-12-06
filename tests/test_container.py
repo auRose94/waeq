@@ -82,6 +82,41 @@ def test_waeq_container_roundtrip_and_checksum(tmp_path: Path) -> None:
         assert bad_reader.verify_checksum() is False
 
 
+def test_the_manifest_never_says_infinity(tmp_path: Path) -> None:
+    cfg = CodecConfig(codec="hybrid", trajectory_mode="spline", trajectory_ratio=1.0, bits=4, page_size=128)
+    out_path = tmp_path / "metrics.waeq"
+    writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama"})
+    writer.add_blob(encode_tensor("model.norm.weight", torch.randn(64, dtype=torch.float16), cfg), kind="tensor")
+    infinite = {"global_rmse": float("inf"), "per_tensor": [{"snr_db": float("-inf"), "cosine_sim": float("nan"), "rmse": 0.25}]}
+    writer.finalize(out_path, summary_metrics=infinite)
+
+    raw = out_path.read_bytes()
+    assert b"Infinity" not in raw and b"NaN" not in raw
+    with WaeqReader(out_path) as reader:
+        assert reader.manifest.summary_metrics == {"global_rmse": None, "per_tensor": [{"snr_db": None, "cosine_sim": None, "rmse": 0.25}]}
+
+
+def test_pages_of_a_tensor_decode_as_they_do_in_the_whole(tmp_path: Path) -> None:
+    torch.manual_seed(3)
+    for bits in (3, 4, 6):
+        cfg = CodecConfig(codec="spline_quantile", bits=bits, num_knots=8, page_size=128)
+        weight = torch.randn(10, 600, dtype=torch.float16)  # rows run over pages of 128 elements
+        out_path = tmp_path / f"pages{bits}.waeq"
+        writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama"})
+        writer.add_blob(encode_tensor("w", weight, cfg), kind="tensor")
+        writer.finalize(out_path)
+
+        with WaeqReader(out_path) as reader:
+            whole = decode_tensor(reader.read_blob("w"), device="cpu", dtype=torch.float32).reshape(-1)
+            # 6000 elements are 47 pages of 128, the last one short
+            for first, last in ((0, 1), (3, 7), (46, 47)):
+                pages = decode_tensor(reader.read_pages("w", first, last), device="cpu", dtype=torch.float32)
+                held = whole[first * 128 : last * 128]  # the last page's tail is padding, past the tensor
+                assert torch.equal(pages[: held.numel()], held), (bits, first, last)
+            with pytest.raises(ValueError, match="not pages of a page-coded tensor"):
+                reader.read_pages("w", 46, 48)
+
+
 @pytest.mark.parametrize("positional_reads", [True, False])
 def test_reader_serves_many_threads_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, positional_reads: bool) -> None:
     """Threads share one reader, so a read may not depend on where another thread left the file offset.

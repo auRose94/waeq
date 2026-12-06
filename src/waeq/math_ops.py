@@ -897,13 +897,14 @@ def compute_error_metrics(
     rel_l2 = d_norm / t_norm if t_norm > 0 else (0.0 if d_norm == 0 else float("inf"))
     max_abs = float(diff.abs().max().item()) if diff.numel() > 0 else 0.0
     denom = t_norm * r_norm
-    if denom > 0:
+    if denom > 0 and math.isfinite(denom):
         cos = max(-1.0, min(1.0, float(torch.dot(t, r).item() / denom)))
     else:
         cos = 1.0 if d_norm == 0 else 0.0
     if d_norm == 0.0:
         snr_db = float("inf")
-    elif t_norm == 0.0:
+    # a reconstruction with an infinite value has no ratio to speak of, as a zero target has none
+    elif t_norm == 0.0 or not math.isfinite(d_norm):
         snr_db = float("-inf")
     else:
         snr_db = 20.0 * math.log10(t_norm / d_norm)
