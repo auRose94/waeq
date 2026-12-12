@@ -13,3 +13,7 @@ dist/
 
 # the compiled SPIR-V and host library of the shaders (shader/build.sh rebuilds them)
 shader/build/
+
+# Godot's import cache, and what examples/godot/build.sh writes from the shaders
+examples/godot/.godot/
+examples/godot/waeq/generated/

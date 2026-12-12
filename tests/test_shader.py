@@ -30,6 +30,7 @@ from waeq.encoder import encode_safetensors_model
 from waeq.entropy import cell_indices, fit_levels
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, decode, of_basis, of_entry, weight_bytes, weights
+from waeq.shader.export import AXIS, SPIRV, axis_at, export_godot
 from waeq.shader.model import ShaderCausalLM, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Device, HostError, devices
@@ -325,6 +326,22 @@ def test_the_float_helpers_are_one_copy() -> None:
     assert not re.search(r"^\s*#include", inlined, re.MULTILINE), "an include directive was left in the text"
     assert "precise float exact_div(" in inlined and "uint f32_to_f16_bits(" in inlined
     assert inlined.startswith("#version 450\n")
+
+
+@requires_vulkan
+def test_a_godot_project_is_given_what_it_needs(device, equations, tmp_path: Path) -> None:
+    """For a Godot project: the SPIR-V of every shader as it was built, and the curve axis exactly
+    as the equations upload it to a device, since a script doing double arithmetic could not be
+    held to make it to the bit."""
+    written = export_godot(tmp_path)
+    assert sorted(Path(path).name for path in written) == sorted([f"{name}.spv" for name in SHADERS] + [AXIS])
+    for name in SHADERS:
+        assert (tmp_path / SPIRV / f"{name}.spv").read_bytes() == spirv_path(name).read_bytes(), name
+    axis = (tmp_path / AXIS).read_bytes()
+    assert len(axis) == equations.axis.size
+    assert axis == equations.axis.read(np.empty(len(axis), np.uint8)).tobytes()
+    for bits in range(1, 9):
+        assert axis_at(bits) == equations.axis_at(bits), bits
 
 
 @requires_build

@@ -423,6 +423,7 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 - **No entropy coding.** b-bit coordinates are stored raw. A lossless range coder over them would recover only 4-6% (a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits and 5.71 at 6), and none of that is credited here.
 - **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size) and the Python layer costs 2% (4.42 against 4.52 tokens/s for the 1.5B model in fp32 on CPU); with it off, every forward re-synthesizes the whole model, which is 5.2 s against 0.23 s of matmul per token for the 1.5B (24 ms per matrix, 3 ns per weight). There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
 - **CPU-only validation.** The GPU synthesis path exists and has a parity test, but this round of measurements is CPU because of the host ROCm problem.
+- **The shaders are one architecture, measured on one device.** `waeq.shader` runs a dense Llama-family model (Llama, Mistral, Qwen2) and was measured on one integrated Radeon under RADV, where it does 19 to 28 tokens a second on the 1.5B; the tests also run on lavapipe. A prompt goes in 16 rows at a time, and `entropy_levels` takes 1.2 s a token under `equations` ([shader/README.md](shader/README.md), what is slow). Sliding-window attention is written and untested against a model that has one. There is one sequence at a time, no top-p, no mixture of experts, and no blend of a trajectory's pages.
 - **Text causal LMs at run time, dense or mixture-of-experts.** `EquationCausalLM` builds the architecture from the archive's config with transformers and replaces every `nn.Linear` and `nn.Embedding`, so any dense text causal LM transformers can build from a config runs, hybrid attention included (Qwen3.5 below). A text MoE whose experts transformers stacks into one parameter per layer (Qwen3-MoE, Flint-1.1) runs too: the archive holds one tensor per expert and the loader assembles each stacked parameter from them (Threading). A multimodal checkpoint (GLM-5.3-Flash, Qwen3.8-27B's vision tower) encodes, because grouping is by (role, shape), but only its text model is run.
 - **The loader checks names and refuses gaps.** Archives keep checkpoint names, and checkpoints are not always named like the module tree that loads them (a Qwen3.5 text checkpoint says `model.language_model.layers...`, the model says `model.layers...`); `from_waeq` applies the renaming transformers registers for the architecture, and raises `ValueError` when a linear or embedding weight, a norm or a bias has no stored tensor, instead of zero-filling it (`tests/test_runtime_names.py`).
 - **Encoder memory.** The encoder holds the finished payload in RAM until the archive is finalized and loads a whole layer group at once, so a 32B model needs tens of GB (59-70 GB observed during these encodes, before `--workers` existed; `--workers` cut the 1.5B peak 3.5x but has not been measured on the 32B) and the 321B MoE would not fit either way.
@@ -539,10 +540,29 @@ with EquationCausalLM.from_waeq("model.waeq", verify_checksum=True) as lm:
     print(lm.generate("Once upon a time,", max_new_tokens=64, do_sample=False).generated_text)
 ```
 
+## In compute shaders
+
+```python
+from waeq.shader.model import ShaderCausalLM
+
+with ShaderCausalLM.from_waeq("model.waeq") as lm:
+    print(lm.generate_text("The capital of France is", max_new_tokens=64))
+```
+
+The archive's page equations and the model that reads them, as Vulkan compute shaders: a weight is
+the Python decoders' to the bit, and the logits are torch's in float32 to within its noise. With
+`residency="equations"` the device holds little more than the archive, and evaluates every layer's
+equations anew for each token. On Qwen2.5-1.5B-Instruct, on a Radeon 8060S, that is 19 to 28
+tokens a second from float16 weights and 8 to 9 from a page curve's equations alone; an
+entropy-coded archive takes 1.2 s a token that way.
+[`examples/godot`](examples/godot/README.md) runs the same shaders from GDScript in a game, and
+gives the same tokens. It takes `glslc` and a C compiler (`sh shader/build.sh`);
+[shader/README.md](shader/README.md) has the rest, what is slow included.
 ## Benchmarks
 
 ```bash
 export PYTHONPATH=src:.
+python -m benchmarks.bench_shader ARCHIVE --reference                               # the shaders: load, prefill, tokens a second, against torch fp32
 python -m benchmarks.bench_full_model SRC_DIR OUT_DIR --dtype fp32            # encode + paired eval + 64 timed tokens
 python -m benchmarks.bench_load ARCHIVE SRC_DIR OUT_JSON --workers 16 --decoder native   # from cold: load, first token, tokens a second
 python -m benchmarks.bench_tensor_codecs results/v2_tensor_codecs.json        # per-tensor codec table (--model LABEL=PATH for local checkpoints)
@@ -585,10 +605,14 @@ src/waeq/
   eval.py              paired perplexity, logit parity, codec benchmark harness
   verify.py            locate each archive page on x against a source checkpoint (waeq verify)
   cli.py               the waeq command (encode, inspect, verify, generate, eval, bench, gguf-info, export-gguf, plan-bits)
+  shader/              the compute shaders from Python: vk.py (a Vulkan host through ctypes), build.py, spirv.py,
+                       decode.py (the page equations), model.py (ShaderCausalLM), export.py
 tests/                 pure-function unit tests, container tests, stacked-expert loader tests, end-to-end SafeTensors and CLI tests
 benchmarks/            full-model, per-tensor, X-axis, virtual-depth, MoE-subset and GGUF-interop experiments; probe_bit_sensitivity.py
 results/               their JSON/PNG outputs (the v2_ prefix names this benchmark round; it holds v1, v2 and v3 configs)
-.github/workflows/ci.yml       pytest on Python 3.11 and 3.12
+shader/                the GLSL of the page equations and of a Llama-family decoder layer, the Vulkan host, and its README
+examples/godot/        a Godot 4 project that loads a .waeq and generates on its own rendering device
+.github/workflows/ci.yml       pytest on Python 3.11 and 3.12, and the shader tests on lavapipe
 RESEARCH_LOG.md        pre-registered experiments and findings (the TinyStories pilot and the waeq session)
 ```
 

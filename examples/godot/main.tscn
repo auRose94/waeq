@@ -1,0 +1,149 @@
+[gd_scene format=3 uid="uid://vykf8btvo71l"]
+
+[ext_resource type="Script" uid="uid://cushc3nw2p4qf" path="res://main.gd" id="1_main"]
+
+[sub_resource type="StyleBoxFlat" id="OutputPanel"]
+content_margin_left = 12.0
+content_margin_top = 10.0
+content_margin_right = 12.0
+content_margin_bottom = 10.0
+bg_color = Color(0.09, 0.1, 0.13, 1)
+corner_radius_top_left = 6
+corner_radius_top_right = 6
+corner_radius_bottom_right = 6
+corner_radius_bottom_left = 6
+
+[node name="Main" type="Control" unique_id=1675442018]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_main")
+
+[node name="Margin" type="MarginContainer" parent="." unique_id=1389490971]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/margin_left = 18
+theme_override_constants/margin_top = 14
+theme_override_constants/margin_right = 18
+theme_override_constants/margin_bottom = 14
+
+[node name="Rows" type="VBoxContainer" parent="Margin" unique_id=2139822706]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="Title" type="Label" parent="Margin/Rows" unique_id=222052329]
+layout_mode = 2
+theme_override_font_sizes/font_size = 20
+text = "waeq: a language model in compute shaders"
+
+[node name="ArchiveRow" type="HBoxContainer" parent="Margin/Rows" unique_id=1954465888]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="Label" type="Label" parent="Margin/Rows/ArchiveRow" unique_id=1070711163]
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Archive"
+
+[node name="Archive" type="LineEdit" parent="Margin/Rows/ArchiveRow" unique_id=1851831320]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 13
+placeholder_text = "path/to/model.waeq"
+
+[node name="Load" type="Button" parent="Margin/Rows/ArchiveRow" unique_id=1907284312]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Load"
+
+[node name="PromptRow" type="HBoxContainer" parent="Margin/Rows" unique_id=1580763662]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="Prompt" type="LineEdit" parent="Margin/Rows/PromptRow" unique_id=1734564078]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 15
+text = "The capital of France is"
+
+[node name="Generate" type="Button" parent="Margin/Rows/PromptRow" unique_id=250004007]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 15
+text = "Generate"
+
+[node name="Stop" type="Button" parent="Margin/Rows/PromptRow" unique_id=1663546789]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 15
+disabled = true
+text = "Stop"
+
+[node name="Settings" type="HBoxContainer" parent="Margin/Rows" unique_id=2076674060]
+layout_mode = 2
+theme_override_constants/separation = 14
+
+[node name="TemperatureLabel" type="Label" parent="Margin/Rows/Settings" unique_id=1856465760]
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Temperature"
+
+[node name="Temperature" type="SpinBox" parent="Margin/Rows/Settings" unique_id=1109402370]
+unique_name_in_owner = true
+layout_mode = 2
+max_value = 2.0
+step = 0.1
+
+[node name="TopKLabel" type="Label" parent="Margin/Rows/Settings" unique_id=847109773]
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Top k (0 is all)"
+
+[node name="TopK" type="SpinBox" parent="Margin/Rows/Settings" unique_id=753217270]
+unique_name_in_owner = true
+layout_mode = 2
+max_value = 1000.0
+
+[node name="TokensLabel" type="Label" parent="Margin/Rows/Settings" unique_id=1354446473]
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Tokens"
+
+[node name="Tokens" type="SpinBox" parent="Margin/Rows/Settings" unique_id=781561727]
+unique_name_in_owner = true
+layout_mode = 2
+min_value = 1.0
+max_value = 512.0
+value = 96.0
+
+[node name="Output" type="RichTextLabel" parent="Margin/Rows" unique_id=912670433]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_font_sizes/normal_font_size = 15
+theme_override_styles/normal = SubResource("OutputPanel")
+bbcode_enabled = true
+scroll_following = true
+
+[node name="Status" type="Label" parent="Margin/Rows" unique_id=374735145]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.7, 0.73, 0.8, 1)
+theme_override_font_sizes/font_size = 12
+text = "Load a .waeq archive"
+
+[connection signal="text_submitted" from="Margin/Rows/ArchiveRow/Archive" to="." method="_on_load_pressed"]
+[connection signal="pressed" from="Margin/Rows/ArchiveRow/Load" to="." method="_on_load_pressed"]
+[connection signal="text_submitted" from="Margin/Rows/PromptRow/Prompt" to="." method="_on_generate_pressed"]
+[connection signal="pressed" from="Margin/Rows/PromptRow/Generate" to="." method="_on_generate_pressed"]
+[connection signal="pressed" from="Margin/Rows/PromptRow/Stop" to="." method="_on_stop_pressed"]
