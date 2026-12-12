@@ -48,6 +48,16 @@ SHADERS: dict[str, Shader] = {
     # the division and the float16 conversions of the device and of waeq_float.glsl, for tests
     "conversions": Shader("conversions.comp"),
     "division": Shader("division.comp"),
+    # the model: a Llama-family decoder layer (RMSNorm, rotary attention with grouped queries,
+    # a gated MLP), one recorded batch to a step
+    "embed": Shader("embed.comp"),
+    "linear": Shader("linear.comp"),
+    "linear16": Shader("linear.comp", defines=("M_TILE=16",)),
+    "rmsnorm": Shader("rmsnorm.comp"),
+    "rope": Shader("rope.comp"),
+    "attention": Shader("attention.comp"),
+    "swiglu": Shader("swiglu.comp"),
+    "sample": Shader("sample.comp"),
 }
 
 

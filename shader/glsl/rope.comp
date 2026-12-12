@@ -1,0 +1,63 @@
+#version 450
+
+// Rotary position embedding, and the key and value caches: a workgroup takes a head of one row.
+//
+// HF rotates adjacent coordinates: rotate_half(x) puts the second half of the head before the
+// first, negated, so a coordinate i in the first half and its partner i + head_dim / 2 become
+//   (q_i cos - q_partner sin, q_partner cos + q_i sin)
+// at the angle position * inv_freq[i], with inv_freq[i] = theta^(-2i / head_dim). The rotated
+// queries go to their own buffer. The rotated keys and the values go into the layer's cache at
+// the row of their position, which is what lets a token be decoded from all that came before.
+//
+// The cosine and sine of every angle are a table the host made once, a row a position, in
+// float32 and as torch makes them. A device's own are approximations whose error grows with the
+// argument: on an AMD GPU under RADV a cosine is out by 4e-7 at 4 radians and 3e-4 at 4096,
+// which would turn a long prompt's queries by more the further in they are.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [0] position, [1] rows
+layout(std430, binding = 1) readonly buffer Queries { float values[]; } q;
+layout(std430, binding = 2) readonly buffer Keys { float values[]; } k_raw;
+layout(std430, binding = 3) readonly buffer Values { float values[]; } v_raw;
+layout(std430, binding = 4) buffer Rotated { float values[]; } q_out;
+layout(std430, binding = 5) buffer KeyCache { float values[]; } cache_k;  // bound at this layer's
+layout(std430, binding = 6) buffer ValueCache { float values[]; } cache_v;
+layout(std430, binding = 7) readonly buffer Table { float values[]; } table;  // a position: cos, then sin
+
+layout(push_constant) uniform Push {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint cache_stride;  // floats from one position of a cache to the next
+};
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationIndex;
+    if (m >= params.values[1]) return;
+    uint position = params.values[0] + m;
+    uint half_dim = head_dim / 2u;
+    uint q_at = m * heads * head_dim + head * head_dim;
+    uint kv_at = m * kv_heads * head_dim + head * head_dim;  // a row of k and v is shorter than of q
+    uint angles = position * head_dim;
+    for (uint i = tid; i < half_dim; i += 64u) {
+        float c = table.values[angles + i];
+        float s = table.values[angles + half_dim + i];
+        float a = q.values[q_at + i];
+        float b = q.values[q_at + i + half_dim];
+        q_out.values[q_at + i] = a * c - b * s;
+        q_out.values[q_at + i + half_dim] = b * c + a * s;
+        // one head in each group writes the key and value the group shares
+        if (head < kv_heads) {
+            uint cache_at = position * cache_stride + head * head_dim;
+            float ka = k_raw.values[kv_at + i];
+            float kb = k_raw.values[kv_at + i + half_dim];
+            cache_k.values[cache_at + i] = ka * c - kb * s;
+            cache_k.values[cache_at + i + half_dim] = kb * c + ka * s;
+            cache_v.values[cache_at + i] = v_raw.values[kv_at + i];
+            cache_v.values[cache_at + i + half_dim] = v_raw.values[kv_at + i + half_dim];
+        }
+    }
+}

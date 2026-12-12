@@ -1,0 +1,42 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// RMSNorm: x scaled by the reciprocal root of the mean of its squares, then by the gain. A
+// workgroup takes a row and sums it in a fixed order: each thread over its share, then a tree.
+// The reciprocal root is a root and an exact division, as torch's rsqrt is to within an ULP; a
+// device's own inversesqrt is an approximation.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;
+layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
+layout(std430, binding = 2) readonly buffer Gain { uint words[]; } gain;  // float16, one a hidden unit
+layout(std430, binding = 3) buffer Output { float values[]; } y;
+
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint stride;  // floats from one row to the next
+    uint eps_bits;  // the epsilon, as the bits of a float
+};
+
+shared float s_sum[64];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationIndex;
+    float total = 0.0;
+    for (uint i = tid; i < hidden; i += 64u) {
+        float v = x.values[m * stride + i];
+        total += v * v;
+    }
+    s_sum[tid] = total;
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+    }
+    barrier();
+    float scale = exact_div(1.0, sqrt(s_sum[0] / float(hidden) + uintBitsToFloat(eps_bits)));
+    for (uint i = tid; i < hidden; i += 64u)
+        y.values[m * stride + i] = half_of(gain.words[i >> 1u], i & 1u) * (x.values[m * stride + i] * scale);
+}

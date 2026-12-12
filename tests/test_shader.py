@@ -4,16 +4,23 @@ A weight is the Python decoder's to the bit only if every operation in it rounds
 Sums and products do on any conforming device; division and the conversion to float16 do not
 (the AMD Radeon 8060S under RADV divides to within a ULP and truncates to float16), so the
 shaders make both out of sums and products, and these tests hold them to NumPy's.
+
+The model built from them is held to torch running the archive's decoded weights in float32:
+its logits to within float32 noise, and its greedy tokens the same.
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from transformers import LlamaConfig, LlamaForCausalLM
 
+from conftest import build_tiny_hf_llama_checkpoint
 from waeq.codecs import decode_tensor, encode_tensor
 from waeq.codecs.base import pad_to_pages
 from waeq.codecs.entropy_levels import encode_entropy_levels, page_scales, unit_values
@@ -23,7 +30,8 @@ from waeq.encoder import encode_safetensors_model
 from waeq.entropy import cell_indices, fit_levels
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, decode, of_basis, of_entry, weight_bytes, weights
-from waeq.shader.spirv import pack, push_constant_bytes, push_constant_layout
+from waeq.shader.model import ShaderCausalLM, read_shape
+from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
 
@@ -325,3 +333,260 @@ def test_the_shaders_are_compute_shaders() -> None:
 
     for name in SHADERS:
         assert entry_point(spirv_path(name).read_bytes()) == ("compute", "main"), name
+
+
+# The model
+
+
+@dataclass(frozen=True)
+class TinyModel:
+    """The tiny Llama in an archive, its config, and the weights the Python decoders give it."""
+
+    archive: Path
+    config: LlamaConfig
+    state: dict[str, torch.Tensor]
+
+
+def _encode_tiny(directory: Path, sub_codec: str, bits: int) -> TinyModel:
+    source = build_tiny_hf_llama_checkpoint(directory / "source", tied=True)
+    archive = directory / "tiny.waeq"
+    encode_safetensors_model(
+        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec=sub_codec, bits=bits, page_size=512), device="cpu"
+    )
+    state: dict[str, torch.Tensor] = {}
+    with WaeqReader(archive) as reader:
+        for name in reader.tensor_names:
+            entry, k = reader.lookup_member(name)
+            blob = reader.read_blob(entry)
+            state[name] = (
+                decode_tensor(blob, dtype=torch.float16) if k is None else decode_trajectory_basis(blob, k).to(torch.float16)
+            )
+    return TinyModel(archive, LlamaConfig.from_pretrained(source), state)
+
+
+TINY = [("spline_quantile", 6), ("quantile_curve", 4), ("entropy_levels", 4)]
+
+
+@pytest.fixture(scope="session")
+def tiny_archives(tmp_path_factory) -> dict[tuple[str, int], TinyModel]:
+    return {(codec, bits): _encode_tiny(tmp_path_factory.mktemp(f"tiny_{codec}"), codec, bits) for codec, bits in TINY}
+
+
+def _evaluated_bytes(model: TinyModel) -> int:
+    """The float16 bytes of the tensors an archive keeps as pages, which the device holds apart
+    from it under `weights`; the rest lie in it as plain float16 and are read where they lie."""
+    with WaeqReader(model.archive) as reader:
+        pages = {name for name in reader.tensor_names if reader.lookup_member(name)[0].codec != "passthrough"}
+    return sum(t.numel() for name, t in model.state.items() if name in pages) * 2
+
+
+# a token; a row short of a chunk; a chunk and one row; two chunks; and a ragged tail
+PROMPTS = [[1], [2, 3], [1, 5, 7, 8, 9, 3, 12], [3] * 17, list(range(20, 52)), (list(range(4, 30)) * 2)[:50]]
+NEW_TOKENS = 12
+
+
+@pytest.fixture(scope="session")
+def reference(tiny_archives) -> dict[tuple[str, int], tuple[list[np.ndarray], list[list[int]]]]:
+    """torch with each archive's weights in float32: the logits of every prompt, and what follows it greedily."""
+    out = {}
+    for which, model in tiny_archives.items():
+        net = LlamaForCausalLM(model.config).float()
+        net.load_state_dict(model.state, strict=False)
+        net.eval()
+        with torch.no_grad():
+            logits = [net(torch.tensor([prompt])).logits[0].numpy() for prompt in PROMPTS]
+            greedy = [
+                net.generate(torch.tensor([prompt]), max_new_tokens=NEW_TOKENS, do_sample=False)[0].tolist()[len(prompt) :]
+                for prompt in PROMPTS
+            ]
+        out[which] = (logits, greedy)
+    return out
+
+
+RESIDENCY_CASES = [(residency, codec, bits) for residency in ("weights", "equations") for codec, bits in TINY]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("residency, codec, bits", RESIDENCY_CASES)
+def test_the_model_is_torch_with_its_decoded_weights(device, tiny_archives, reference, residency: str, codec: str, bits: int):
+    """The logits of every prompt to within float32 noise of torch's, and the same greedy tokens
+    after it, with the weights evaluated at load and evaluated anew by every step."""
+    model = tiny_archives[(codec, bits)]
+    logits, greedy = reference[(codec, bits)]
+    with ShaderCausalLM.from_waeq(model.archive, device=device, residency=residency) as lm:
+        # under `equations` the embedding alone is evaluated at load: each layer's pages wait in the archive
+        assert lm.weights_bytes == _evaluated_bytes(model) if residency == "weights" else lm.weights_bytes == 128 * 64 * 2
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
+
+
+MATRIX_CASES = [(64, 64), (128, 64), (64, 128), (100, 70), (64, 130), (66, 130), (192, 1536), (1536, 192)]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("kernel", ["linear", "linear16"])
+def test_a_layer_s_matrix_multiplies_as_numpy_does(device, kernel: str):
+    """y = x W^T + bias + residual from float16 weights: a token in the first row, and sixteen
+    rows at once in the wide shader, over sizes that end inside a tile and across many."""
+    rng = np.random.default_rng(0)
+    params = device.buffer(32)
+    params.write(np.array([0, 16, 0, 0, 0, 0, 0, 0], np.uint32))
+    rows = 16 if kernel == "linear16" else 1
+    for inputs, outputs in MATRIX_CASES:
+        x = rng.standard_normal((16, inputs)).astype(np.float32)
+        w = (rng.standard_normal((outputs, inputs)) * 0.1).astype(np.float16)
+        bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+        residual = rng.standard_normal((rows, outputs)).astype(np.float32)
+        x_b, w_b, y_b, bias_b, residual_b = [device.buffer(array.nbytes) for array in (x, w, residual, bias, residual)]
+        for buffer, array in zip((x_b, w_b, bias_b, residual_b), (x, w, bias, residual)):
+            buffer.write(array)
+        device.begin()
+        device.dispatch(
+            kernel,
+            (params, x_b, w_b, y_b, bias_b, residual_b),
+            {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3},
+            x=(outputs + 63) // 64,
+        )
+        device.submit()
+        want = x[:rows] @ w.astype(np.float32).T + bias.astype(np.float32) + residual
+        np.testing.assert_allclose(y_b.read(np.empty((rows, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+
+
+def _sample(device: Device, logits: np.ndarray, *, temperature: float, top_k: int, seed: int, steps: int) -> tuple[list[int], np.ndarray]:
+    """The sampler on fixed logits, run `steps` times from one recording as a decoder step runs
+    it: the tokens chosen, and the parameters block it left."""
+    params, values, tokens = device.buffer(32), device.buffer(4 * len(logits)), device.buffer(16)
+    params.write(np.zeros(8, np.uint32))
+    tokens.write(np.zeros(4, np.uint32))
+    values.write(np.array(logits, np.float32))
+    device.begin()
+    device.dispatch(
+        "sample",
+        (params, values, tokens),
+        {"vocab": len(logits), "temperature_bits": float_bits(np.float32(temperature)), "top_k": top_k, "seed": seed},
+    )
+    device.submit()
+    one = np.empty(1, np.uint32)
+    chosen = [int(tokens.read(one)[0])]
+    for _ in range(steps - 1):
+        device.replay()
+        chosen.append(int(tokens.read(one)[0]))
+    return chosen, params.read(np.empty(8, np.uint32))
+
+
+SAMPLER_STEPS = 800
+
+
+@requires_vulkan
+def test_the_sampler_draws_from_the_top_k_under_the_temperature(device):
+    """The sampler on fixed logits, 800 recorded steps at a time, as a decoder step runs it.
+
+    Four tokens carry the weights 1:2:4:8 and the rest nothing: the heaviest is taken when cold,
+    the four in proportion when warm, and only the heaviest two when two are asked for. Ties
+    share a rank, as in torch's top_k. A seed replays its draws, and a step leaves the position
+    and the step one further.
+    """
+    weights = np.array([1.0, 2.0, 4.0, 8.0])
+    logits = np.full(8, -np.inf, np.float32)
+    logits[1:5] = np.log(weights)
+    steps = SAMPLER_STEPS
+    assert set(_sample(device, logits, temperature=0.0, top_k=0, seed=0, steps=8)[0]) == {4}
+    # a tie takes the lowest index, as torch.argmax takes it
+    assert _sample(device, np.zeros(8, np.float32), temperature=0.0, top_k=0, seed=0, steps=1)[0] == [0]
+
+    def none(*kept: int) -> list[float]:
+        """A weight for every token: 1 for those kept, 0 for the rest."""
+        return [1.0 if t in kept else 0.0 for t in range(8)]
+
+    def share(values: np.ndarray, temperature: float, top_k: int, expected: list[float], seed: int = 1) -> list[int]:
+        """The tokens chosen lie within four standard deviations of `steps` times their share."""
+        chosen, state = _sample(device, values, temperature=temperature, top_k=top_k, seed=seed, steps=steps)
+        counts = np.array([chosen.count(t) for t in range(len(values))], dtype=np.float64)
+        part = np.array(expected) / sum(expected)
+        off = np.abs(counts - steps * part)
+        allowed = 4 * np.sqrt(steps * part * (1 - part))
+        assert (off <= allowed).all(), f"taken {counts[(off > allowed)]}, expected {np.round((steps * part)[off > allowed], 1)}"
+        assert state[0] == steps and state[4] == steps, "a step leaves the position and the step one further"
+        return chosen
+
+    # every token kept, at two temperatures: 1:2:4:8, and their square roots
+    warm = share(logits, 1.0, 0, [0, 1, 2, 4, 8, 0, 0, 0])
+    assert warm == _sample(device, logits, temperature=1.0, top_k=0, seed=1, steps=steps)[0], "a seed replays its draws"
+    share(logits, 2.0, 0, [0, 1, 2**0.5, 2, 8**0.5, 0, 0, 0])
+    # the three heaviest at half the temperature: their weights squared
+    share(logits, 0.5, 3, [0, 0, 4, 16, 64, 0, 0, 0])
+    # the heaviest two only, in their proportion; and the heaviest alone
+    share(logits, 1.0, 2, [0, 0, 0, 4, 8, 0, 0, 0])
+    share(logits, 1.0, 1, none(4))
+    # ties share a rank: the two equal to the largest are both in at 1 or at 2
+    tied = np.full(8, -np.inf, np.float32)
+    tied[[1, 2, 3]] = [3.0, 3.0, 0.0]
+    share(tied, 1.0, 1, none(1, 2))
+    share(tied, 1.0, 2, none(1, 2))
+    share(tied, 1.0, 3, [0, 1, 1, np.exp(-3.0), 0, 0, 0, 0])
+    # a vocabulary wider than the 64 threads, its tokens past a thread's first: 4 to 2
+    wide = np.full(150, -np.inf, np.float32)
+    wide[[3, 70, 140]] = np.log([1.0, 4.0, 2.0])
+    share(wide, 1.0, 2, [4.0 if t == 70 else 2.0 if t == 140 else 0.0 for t in range(150)])
+
+
+@requires_vulkan
+def test_generation_takes_what_it_is_asked_and_stops_where_it_should(device, tiny_archives):
+    prompt = PROMPTS[2]
+    with ShaderCausalLM.from_waeq(tiny_archives[TINY[0]].archive, device=device, max_positions=40) as lm:
+        greedy = lm.generate(prompt, 30)
+        # the likeliest of the top_k is the likeliest token, however warm
+        assert lm.generate(prompt, 30, temperature=1.0, top_k=1) == greedy
+        # the first generation after the step is recorded again for new settings is the one a
+        # replay of it gives: recording runs the batch once, before there is a prompt to spoil
+        warm = lm.generate(prompt, 30, temperature=1.0, top_k=8, seed=5)
+        assert warm == lm.generate(prompt, 30, temperature=1.0, top_k=8, seed=5)
+        assert warm[len(prompt) :] != greedy[len(prompt) :], "a seed is never drawn"
+        # a token in `stop` ends the generation, and it is the last of what comes back
+        assert lm.generate(prompt, 30, stop=[greedy[len(prompt)]]) == prompt + [greedy[len(prompt)]]
+        # 40 positions take the prompt's 7 tokens and 33 of its own; the 34th is never read back
+        assert len(lm.generate(prompt, 100)) == 7 + 34
+        with pytest.raises(ValueError, match="new tokens"):
+            lm.generate(prompt, 0)
+        with pytest.raises(ValueError, match="positions"):
+            lm.generate([1] * 41, 1)
+        with pytest.raises(ValueError, match="tokens 0 to"):
+            lm.generate([999], 1)
+        with pytest.raises(ValueError, match="at least one token"):
+            lm.generate([], 1)
+    with pytest.raises(ValueError, match="residency"):
+        ShaderCausalLM.from_waeq(tiny_archives[TINY[0]].archive, device=device, residency="pages")
+
+
+def _saying(reader: WaeqReader, **config) -> SimpleNamespace:
+    """The reader of an archive whose manifest says what a test wants about its model."""
+    return SimpleNamespace(
+        manifest=replace(reader.manifest, model_config={**reader.manifest.model_config, **config}),
+        lookup_member=reader.lookup_member,
+    )
+
+
+def test_the_shape_is_read_from_the_archive(tiny_archives):
+    with WaeqReader(tiny_archives[TINY[0]].archive) as reader:
+        shape = read_shape(reader)
+        assert (shape.layers, shape.hidden, shape.intermediate, shape.vocab) == (4, 64, 128, 128)
+        assert (shape.heads, shape.kv_heads, shape.head_dim, shape.q_width, shape.kv_width) == (4, 2, 16, 64, 32)
+        assert (shape.eps, shape.rope_theta, shape.window) == (1e-6, 10000.0, 0)
+
+
+@pytest.mark.parametrize(
+    "config, refused_because",
+    [
+        ({"hidden_act": "gelu_pytorch_tanh"}, "silu"),
+        ({"rope_scaling": {"rope_type": "yarn", "factor": 4.0}}, "rotate"),
+        ({"layer_types": ["full_attention", "sliding_attention"] * 2}, "every layer alike"),
+        ({"vocab_size": 1000}, "1000 tokens"),
+        ({"num_key_value_heads": 3}, "whole heads"),
+    ],
+)
+def test_what_the_shaders_do_not_run_is_refused_by_the_config_alone(tiny_archives, config: dict, refused_because: str):
+    """Before a device is touched: an archive whose model is not what the shaders know is refused."""
+    with WaeqReader(tiny_archives[TINY[0]].archive) as reader:
+        with pytest.raises((NotImplementedError, ValueError), match=refused_because):
+            read_shape(_saying(reader, **config))

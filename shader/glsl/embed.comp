@@ -1,0 +1,23 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// The rows of the embedding matrix that the tokens name, widened to the hidden state.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;
+layout(std430, binding = 1) readonly buffer Tokens { uint ids[]; } tokens;
+layout(std430, binding = 2) readonly buffer Embedding { uint words[]; } table;  // float16, a row `hidden` wide
+layout(std430, binding = 3) buffer Hidden { float values[]; } x;
+
+layout(push_constant) uniform Push {
+    uint hidden;
+};
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint row = tokens.ids[m];
+    for (uint i = gl_LocalInvocationIndex; i < hidden; i += 64u)
+        x.values[m * hidden + i] = half_of(table.words[row * (hidden / 2u) + (i >> 1u)], i & 1u);
+}

@@ -1,0 +1,105 @@
+#version 450
+
+// Attention from the caches: a workgroup takes a head of one row.
+//
+// The row's token is at position `last`, and attends to every position up to and including its
+// own. The scores q . k_j are written to a scratch row of their own, then the softmax is taken
+// over them with two tree reductions (the largest, then the sum of the exponentials), and each
+// output coordinate is the sum of the value coordinates under those weights, in order of
+// position. A head reads the cache of its group: heads share keys and values when the model has
+// fewer of them than of queries. A sliding window, where the model has one, cuts the positions
+// before `last` - window + 1.
+//
+// A reduction leaves its result in thread 0's slot of the shared array, and every thread reads
+// it there. The array is shared by all of them, so a barrier stands between that read and the
+// next stage writing its own values into the same slots.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [0] position, [1] rows
+layout(std430, binding = 1) readonly buffer Queries { float values[]; } q;  // [rows][heads * head_dim]
+layout(std430, binding = 2) readonly buffer KeyCache { float values[]; } cache_k;  // bound at this layer's
+layout(std430, binding = 3) readonly buffer ValueCache { float values[]; } cache_v;
+layout(std430, binding = 4) buffer Scores { float values[]; } scores;  // [rows][heads][score_stride]
+layout(std430, binding = 5) buffer Output { float values[]; } attn_out;  // [rows][heads * head_dim]
+
+layout(push_constant) uniform Push {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint cache_stride;  // floats from one position of a cache to the next
+    uint score_stride;  // floats from one head's scores to the next
+    uint scale_bits;  // 1 / sqrt(head_dim), as the bits of a float
+    uint window;  // a sliding window's width, or 0 for none
+};
+
+shared float s_reduce[64];
+
+// As a constant expression: -1.0 / 0.0 is refused by the compiler.
+#define NEG_INFINITY uintBitsToFloat(0xFF800000u)
+
+// The largest of the 64 values, left in thread 0's slot.
+void reduce_max() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < stride)
+            s_reduce[gl_LocalInvocationIndex] = max(s_reduce[gl_LocalInvocationIndex], s_reduce[gl_LocalInvocationIndex + stride]);
+    }
+    barrier();
+}
+
+// The sum of the 64 values, added as a tree in a fixed order, left in thread 0's slot.
+void reduce_sum() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < stride)
+            s_reduce[gl_LocalInvocationIndex] += s_reduce[gl_LocalInvocationIndex + stride];
+    }
+    barrier();
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationIndex;
+    uint rows = params.values[1];
+    if (m >= rows) return;
+    uint last = params.values[0] + m;
+    uint first = window != 0u && last + 1u > window ? last + 1u - window : 0u;
+    uint q_at = m * heads * head_dim + head * head_dim;
+    uint k_at = (head / (heads / kv_heads)) * head_dim;
+    float scale = uintBitsToFloat(scale_bits);
+
+    // the scores, each thread over its share of the positions; a position the window cuts is -inf
+    uint scores_at = (m * heads + head) * score_stride;
+    for (uint j = tid; j <= last; j += 64u) {
+        float dot = 0.0;
+        for (uint d = 0; d < head_dim; d++) dot += q.values[q_at + d] * cache_k.values[j * cache_stride + k_at + d];
+        scores.values[scores_at + j] = j >= first ? dot * scale : NEG_INFINITY;
+    }
+    barrier();
+
+    float top = NEG_INFINITY;
+    for (uint j = tid; j <= last; j += 64u) top = max(top, scores.values[scores_at + j]);
+    s_reduce[tid] = top;
+    reduce_max();
+    top = s_reduce[0];
+    barrier();  // every thread has the largest score before a slot is written over
+    float total = 0.0;
+    for (uint j = tid; j <= last; j += 64u) {
+        float p = exp(scores.values[scores_at + j] - top);
+        scores.values[scores_at + j] = p;
+        total += p;
+    }
+    s_reduce[tid] = total;
+    reduce_sum();
+    total = s_reduce[0];
+    barrier();
+
+    for (uint d = tid; d < head_dim; d += 64u) {
+        float acc = 0.0;
+        for (uint j = first; j <= last; j++)
+            acc += scores.values[scores_at + j] * cache_v.values[j * cache_stride + k_at + d];
+        attn_out.values[q_at + d] = acc / total;
+    }
+}

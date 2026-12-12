@@ -1,0 +1,23 @@
+#version 450
+
+// The gated activation of the MLP: silu(gate) * up, an element at a time, written over the gate
+// its inputs came from. silu(x) is x * sigmoid(x), which is x / (1 + e^-x).
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Gate { float values[]; } gate;
+layout(std430, binding = 2) readonly buffer Up { float values[]; } up;
+layout(std430, binding = 3) buffer Output { float values[]; } activated;
+
+layout(push_constant) uniform Push {
+    uint width;  // the intermediate size
+};
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= params.values[1]) return;
+    uint i = gl_GlobalInvocationID.x;
+    float g = gate.values[m * width + i];
+    activated.values[m * width + i] = (g / (1.0 + exp(-g))) * up.values[m * width + i];
+}

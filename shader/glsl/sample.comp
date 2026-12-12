@@ -1,0 +1,152 @@
+#version 450
+
+// The next token from the logits, and the step that closes a token: the token goes where the
+// embedding reads it and the position advances by one, so a recorded decode step runs again as
+// it is, a token a submit, with nothing from the host between two tokens.
+//
+// With a temperature of 0 it is the most likely token, the lowest index taking a tie, as
+// torch.argmax gives it. With a temperature it is sampled: one draw in [0, the sum of the
+// weights), and the token whose stretch of that line the draw falls in. The weights are
+// softmax(logits / temperature) over the top_k most likely tokens; a top_k of 0 keeps every
+// token. The draw comes from a hash of the seed and the step, so a seed replays a generation
+// exactly.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Params { uint values[]; } params;  // [0] position, [4] the step
+layout(std430, binding = 1) readonly buffer Logits { float values[]; } logits;
+layout(std430, binding = 2) buffer Tokens { uint ids[]; } tokens;
+
+layout(push_constant) uniform Push {
+    uint vocab;
+    uint temperature_bits;  // a float; 0: the most likely token
+    uint top_k;
+    uint seed;
+};
+
+// As constant expressions: -1.0 / 0.0 is refused by the compiler.
+#define NEG_INFINITY uintBitsToFloat(0xFF800000u)
+#define POS_INFINITY uintBitsToFloat(0x7F800000u)
+
+shared float s_value[64];
+shared uint s_index[64];
+shared float s_draw;  // the step's one draw, as a point from 0 to the sum of the weights
+shared uint s_chosen;  // the token it names, the most likely one until it names another
+
+// The largest of the 64 (value, index) pairs, the lowest index taking a tie: left in thread 0.
+void reduce_max() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        uint tid = gl_LocalInvocationIndex;
+        if (tid < stride) {
+            float other = s_value[tid + stride];
+            if (other > s_value[tid] || (other == s_value[tid] && s_index[tid + stride] < s_index[tid])) {
+                s_value[tid] = other;
+                s_index[tid] = s_index[tid + stride];
+            }
+        }
+    }
+    barrier();
+}
+
+// The sum of the 64 values, added as a tree: left in thread 0.
+void reduce_sum() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < stride) s_value[gl_LocalInvocationIndex] += s_value[gl_LocalInvocationIndex + stride];
+    }
+    barrier();
+}
+
+// A uniform draw in [0, 1) from a seed and a step: pcg_hash. The two go through a linear
+// congruential generator, and what it leaves is permuted: an xor-shift by the state's own high
+// bits, a multiply, and the top bits folded into the bottom. A draw is the whole word as a
+// fraction, so the top bits have to be even.
+float draw(uint a, uint b) {
+    uint x = a * 747796405u + 2891336453u + b * 277803737u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    return float((x >> 22u) ^ x) * (1.0 / 4294967296.0);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    // the most likely token: each thread over its share of the vocabulary, then across threads
+    float best = NEG_INFINITY;
+    uint best_index = 0u;
+    for (uint i = tid; i < vocab; i += 64u) {
+        if (logits.values[i] > best) {
+            best = logits.values[i];
+            best_index = i;
+        }
+    }
+    s_value[tid] = best;
+    s_index[tid] = best_index;
+    reduce_max();
+    uint chosen = s_index[0];
+    float top = s_value[0];
+    barrier();  // every thread has read them before a slot is written over
+
+    float temperature = uintBitsToFloat(temperature_bits);
+    if (temperature > 0.0) {
+        // The k-th largest logit is the cut, found a value at a time: the largest value below the
+        // one before, until k or more logits lie at or above it. Ties share a rank, as in torch's
+        // top_k, which keeps every logit equal to its k-th value. A vocabulary of fewer values
+        // than k keeps them all, as a top_k of 0 does.
+        float below = POS_INFINITY;
+        float cut = NEG_INFINITY;
+        for (uint round = 0u; round < top_k && round < vocab; round++) {
+            s_value[tid] = NEG_INFINITY;
+            for (uint i = tid; i < vocab; i += 64u)
+                if (logits.values[i] < below && logits.values[i] > s_value[tid]) s_value[tid] = logits.values[i];
+            reduce_max();
+            below = s_value[0];
+            if (below == NEG_INFINITY) break;
+            cut = below;
+            barrier();  // every thread has read the value before the count is written over
+            s_value[tid] = 0.0;
+            for (uint i = tid; i < vocab; i += 64u)
+                if (logits.values[i] >= cut) s_value[tid] += 1.0;
+            reduce_sum();
+            if (s_value[0] >= float(top_k)) break;
+            barrier();  // the count is read by every thread before the next round writes the slots
+        }
+        // each thread's share of the line: its tokens' weights from the cut up, added in order
+        float mine = 0.0;
+        for (uint i = tid; i < vocab; i += 64u)
+            if (logits.values[i] >= cut) mine += exp((logits.values[i] - top) / temperature);
+        s_value[tid] = mine;
+        barrier();
+        // the shares lie end to end: the sum of those before, then this one's to the end
+        float before = 0.0;
+        for (uint t = 0u; t < tid; t++) before += s_value[t];
+        float total = before;
+        for (uint t = tid; t < 64u; t++) total += s_value[t];
+        if (tid == 0u) {
+            s_draw = draw(seed, params.values[4]) * total;
+            s_chosen = chosen;
+        }
+        barrier();
+        float point = s_draw;
+        // the draw falls in one thread's share, and that thread walks its tokens to the one in it
+        if (point >= before && point < before + mine) {
+            float running = before;
+            for (uint i = tid; i < vocab; i += 64u) {
+                if (logits.values[i] >= cut) {
+                    running += exp((logits.values[i] - top) / temperature);
+                    if (running >= point) {
+                        s_chosen = i;
+                        break;
+                    }
+                }
+            }
+        }
+        barrier();
+        chosen = s_chosen;
+    }
+
+    if (tid == 0u) {
+        tokens.ids[0] = chosen;
+        params.values[0] += 1u;
+        params.values[4] += 1u;
+    }
+}
