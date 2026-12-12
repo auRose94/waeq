@@ -1,0 +1,30 @@
+#version 450
+
+// The float16 conversions of the device and of waeq_float.glsl against NumPy's, for a test.
+// Every weight a shader writes takes f32_to_f16_bits, and every half it reads takes
+// f16_bits_to_f32, so a weight is the Python decoder's to the bit only if these round as x86's
+// do. The device's own packHalf2x16 and unpackHalf2x16 are written out beside them, to show
+// what the device would have done.
+
+#include "waeq_float.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Bits { uint values[]; } in_bits;  // float32, as its bits
+layout(std430, binding = 1) buffer Halves { uint values[]; } out_halves;      // float16, as its bits: the device's, then the shader's
+layout(std430, binding = 2) buffer Widened { float values[]; } out_widened;   // float16 widened: the device's, then the shader's
+
+layout(push_constant) uniform Push {
+    uint count;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    float value = uintBitsToFloat(in_bits.values[i]);
+    out_halves.values[2u * i] = packHalf2x16(vec2(value, 0.0)) & 0x0000FFFFu;
+    out_halves.values[2u * i + 1u] = f32_to_f16_bits(value);
+    uint h = in_bits.values[i] & 0x0000FFFFu;
+    out_widened.values[2u * i] = unpackHalf2x16(h).x;
+    out_widened.values[2u * i + 1u] = f16_bits_to_f32(h);
+}

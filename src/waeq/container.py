@@ -325,6 +325,12 @@ class WaeqReader:
             array_dtypes=dtypes,
         )
 
+    def read_payload(self) -> bytes:
+        """The whole payload from its first byte: what the compute shaders of waeq.shader are
+        given, every tensor's arrays lying in it where the index says."""
+        self._file.seek(self._payload_start)
+        return self._file.read(self.manifest.payload_bytes)
+
     def verify_checksum(self, chunk_size: int = 4 * 1024 * 1024) -> bool:
         """Verify streaming SHA-256 checksum of the binary payload against the manifest."""
         hasher = hashlib.sha256()

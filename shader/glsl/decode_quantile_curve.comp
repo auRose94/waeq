@@ -1,0 +1,80 @@
+#version 450
+
+// The page equation of `quantile_curve`: a Chebyshev polynomial of degree 7 through a page's
+// levels, evaluated by Clenshaw's recurrence at the level its coordinate names.
+//
+// One thread takes a weight. The arithmetic is in the order of waeq.math_ops.chebyshev_eval_clenshaw,
+// in single precision with nothing contracted (`precise`), and the float16 conversions are
+// waeq_float.glsl's, so the weights are the Python decoder's to the bit. The levels' positions
+// on the u axis come from the host, as the float32 values torch's linspace gave the encoder.
+
+#include "waeq_float.glsl"
+
+layout(local_size_x = 64) in;
+
+// The archive's payload, as whole words.
+layout(std430, binding = 0) readonly buffer Payload { uint words[]; } payload;
+// The weights, float16 two to a word.
+layout(std430, binding = 1) buffer Weights { uint words[]; } out_weights;
+// Where the levels sit on the u axis, float32 each.
+layout(std430, binding = 2) readonly buffer Axis { float values[]; } u_axis;
+
+layout(push_constant) uniform Push {
+    uint out_words;   // words of the output
+    uint slots;       // weights the pages hold
+    uint page_len;    // weights in a page
+    uint bits;        // bits a coordinate
+    uint count;       // coefficients of a page's polynomial, the degree plus one
+    uint coeffs_at;   // byte of the first page's coefficients, float16 `count` a page
+    uint idx_at;      // byte of the first packed coordinate
+};
+
+const uint SLOTS = 128u;  // a workgroup's slots, which is 64 threads taking two each
+
+shared uint s_half[SLOTS];
+
+float coefficient(uint page, uint k) {
+    uint half_index = (coeffs_at >> 1) + page * count + k;
+    return half_of(payload.words[half_index >> 1], half_index & 1u);
+}
+
+// The coordinate of a slot: `bits` bits of a little-endian stream, the first weight's first.
+uint coordinate(uint slot) {
+    // where the coordinate starts, counted in bits from the word that holds the stream's first byte
+    uint at = 8u * (idx_at & 3u) + slot * bits;
+    uint word = (idx_at >> 2) + (at >> 5);
+    uint shift = at & 31u;
+    uint value = payload.words[word] >> shift;
+    // a coordinate that crosses a word continues in the next one
+    if (shift + bits > 32u) value |= payload.words[word + 1u] << (32u - shift);
+    return value & ((1u << bits) - 1u);
+}
+
+precise float chebyshev(uint page, float x) {
+    precise float two_x = 2.0 * x;
+    precise float before = 0.0;
+    precise float before_that = 0.0;
+    for (int k = int(count) - 1; k >= 1; k--) {
+        precise float b = coefficient(page, uint(k)) + two_x * before - before_that;
+        before_that = before;
+        before = b;
+    }
+    precise float result = coefficient(page, 0u) + x * before - before_that;
+    return result;
+}
+
+void main() {
+    uint first = gl_WorkGroupID.x * SLOTS;
+    uint tid = gl_LocalInvocationIndex;
+    for (uint j = tid; j < SLOTS; j += 64u) {
+        uint slot = first + j;
+        if (slot < slots) {
+            uint level = coordinate(slot);
+            precise float value = chebyshev(slot / page_len, u_axis.values[level]);
+            s_half[j] = f32_to_f16_bits(value);
+        }
+    }
+    barrier();
+    for (uint w = tid; w < SLOTS / 2u; w += 64u)
+        if ((first >> 1) + w < out_words) out_weights.words[(first >> 1) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16);
+}

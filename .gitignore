@@ -10,3 +10,6 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# the compiled SPIR-V and host library of the shaders (shader/build.sh rebuilds them)
+shader/build/

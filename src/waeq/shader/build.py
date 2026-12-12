@@ -1,0 +1,122 @@
+"""The shaders by name, and building them.
+
+The GLSL is in ``shader/glsl``: one Vulkan compute shader to a file. A shader includes
+``waeq_float.glsl`` and nothing else, which holds what several of them need of floating point;
+``source_text`` writes that include into a shader's text, which is how ``glslc`` and an engine
+that compiles at run time both get the same shader. SPIR-V and the host's library are built
+into ``shader/build`` by ``shader/build.sh`` or on first use, and again when a source, an
+include, or this file is newer than what it built.
+
+The push constants a shader takes are not listed here: they are read from its SPIR-V
+(``waeq.shader.spirv``), and a dispatch is packed against them by name.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parents[3]
+SHADER_DIR = Path(os.environ.get("WAEQ_SHADER_DIR") or CHECKOUT / "shader")
+GLSL_DIR = SHADER_DIR / "glsl"
+BUILD_DIR = SHADER_DIR / "build"
+HOST_SOURCE = SHADER_DIR / "host" / "waeq_vk.c"
+HOST_SOURCES = (HOST_SOURCE, SHADER_DIR / "host" / "waeq_vk.h", Path(__file__).resolve())
+
+# glslc is run without its optimizer on purpose: -O strips the names of the push block's
+# members, and a dispatch is packed against those names. The driver optimizes the SPIR-V when it
+# builds the pipeline, so nothing is lost at run time.
+GLSLC_FLAGS = ("-O0",)
+
+_INCLUDE = re.compile(r'^[ \t]*#include[ \t]+"([^"]+)"', re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class Shader:
+    source: str
+    defines: tuple[str, ...] = ()
+
+
+SHADERS: dict[str, Shader] = {
+    # the page equations: a tensor's pages to its weights, in float16
+    "decode_entropy_levels": Shader("decode_entropy_levels.comp"),
+    "decode_spline_quantile": Shader("decode_spline_quantile.comp"),
+    "decode_quantile_curve": Shader("decode_quantile_curve.comp"),
+    "decode_passthrough": Shader("decode_passthrough.comp"),
+    # the division and the float16 conversions of the device and of waeq_float.glsl, for tests
+    "conversions": Shader("conversions.comp"),
+    "division": Shader("division.comp"),
+}
+
+
+def library_path() -> Path:
+    return BUILD_DIR / "libwaeq_vk.so"
+
+
+def spirv_path(name: str) -> Path:
+    return BUILD_DIR / f"{name}.spv"
+
+
+def includes(path: Path) -> list[Path]:
+    """The files a shader includes, each followed by what it includes."""
+    found: list[Path] = []
+    for name in _INCLUDE.findall(path.read_text()):
+        included = path.parent / name
+        if included not in found:
+            found.append(included)
+        for deeper in includes(included):
+            if deeper not in found:
+                found.append(deeper)
+    return found
+
+
+def source_text(name: str) -> str:
+    """The GLSL of a shader with its includes written in, and its defines set above it."""
+    shader = SHADERS[name]
+
+    def open(path: Path) -> str:
+        text = _INCLUDE.sub(lambda match: open(path.parent / match[1]), path.read_text())
+        return text
+
+    text = open(GLSL_DIR / shader.source)
+    defines = "".join(f"#define {define}\n" for define in shader.defines)
+    # the defines go after #version, where they must
+    version, rest = text.split("\n", 1)
+    return f"{version}\n{defines}{rest}"
+
+
+def _run(command: list[str], what: str) -> None:
+    tool = Path(command[0]).name
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        raise RuntimeError(f"{tool} is not installed, and it builds {what}") from None
+    if done.returncode:
+        raise RuntimeError(f"{' '.join(command)} failed:\n{done.stderr.strip()}")
+
+
+def _stale(target: Path, sources) -> bool:
+    return not target.exists() or any(source.stat().st_mtime > target.stat().st_mtime for source in sources)
+
+
+def build(*, force: bool = False) -> Path:
+    """Build the host's library and the SPIR-V of every shader that is missing or stale."""
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    library = library_path()
+    if force or _stale(library, HOST_SOURCES):
+        _run(
+            ["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-shared", "-fPIC",
+             "-o", str(library), str(HOST_SOURCE), "-lvulkan"],
+            "the host",
+        )
+    for name, shader in SHADERS.items():
+        source = GLSL_DIR / shader.source
+        target = spirv_path(name)
+        if force or _stale(target, (source, *includes(source), Path(__file__).resolve())):
+            _run(
+                ["glslc", *GLSLC_FLAGS, *[f"-D{define}" for define in shader.defines], "-o", str(target), str(source)],
+                name,
+            )
+    return BUILD_DIR

@@ -1,0 +1,110 @@
+#version 450
+
+// The page equation of `entropy_levels`: each weight is its cell's mean times its page's scale.
+//
+// The archive's payload is bound whole, and every array the page codec stores is found in it by
+// the byte offset the manifest gives. One thread reads one segment of the stream, which is 64
+// pages of Huffman codes from its first byte, and writes the weights as float16, two to a word.
+// The segments are independent, so this is one thread a segment however many there are.
+//
+// A thread is slow on its own: a symbol is a bit at a time, and every bit waits on the one
+// before. A segment is the finest place the archive says where a stream starts, so a tensor of
+// a few thousand pages has a few tens of threads and nothing to hide a wait behind. What hides
+// it is other tensors: decodes that write buffers of their own and read the archive alone are
+// dispatched alongside each other, not one after another (Device.dispatch, `independent`).
+//
+// The arithmetic is that of waeq.codecs.entropy_levels.decode_entropy_levels: one multiply in
+// single precision, then the cast to float16, which waeq_float.glsl makes by hand because a
+// device's own need not round to nearest. The weights are the Python decoder's to the bit.
+//
+// The decode tables are those of waeq.entropy.canonical_table, as uint32 under each other:
+// per_length[64], first_code[64], first_symbol[64], then order[].
+
+#include "waeq_float.glsl"
+
+layout(local_size_x = 64) in;
+
+// The archive's payload, as whole words.
+layout(std430, binding = 0) readonly buffer Payload { uint words[]; } payload;
+// The weights, float16 two to a word.
+layout(std430, binding = 1) buffer Weights { uint words[]; } out_weights;
+// The decode tables of this tensor's code.
+layout(std430, binding = 2) readonly buffer Tables { uint words[]; } tables;
+
+layout(push_constant) uniform Push {
+    uint slots;             // weights the pages hold: pages times page length
+    uint page_len;          // weights in a page
+    uint pages_per_segment;
+    uint segments;          // segments in the stream
+    uint stream_at;         // byte of the stream's first byte in the payload
+    uint offsets_at;        // byte of the first segment offset in the payload, uint32 a segment
+    uint scale_at;          // byte of the first page's scale in the payload, float16 a page
+    uint centroids_at;      // byte of the first cell's mean in the payload, float32 a cell
+    uint order_at;          // byte of `order` in the tables
+    uint max_length;        // the longest code in the table
+};
+
+// The three short tables, where a symbol reads them a few times.
+shared uint per_length[64];
+shared uint first_code[64];
+shared uint first_symbol[64];
+
+uint reverse_bytes(uint w) {
+    return (w >> 24) | ((w >> 8) & 0x0000FF00u) | ((w << 8) & 0x00FF0000u) | (w << 24);
+}
+
+// The four bytes at `at`, with the first bit of the first byte in the top bit: the stream was
+// written most significant bit first.
+uint stream_word(uint at) {
+    uint w = payload.words[at >> 2];
+    uint shift = 8u * (at & 3u);
+    if (shift != 0u) w = (w >> shift) | (payload.words[(at >> 2) + 1u] << (32u - shift));
+    // the bytes of a little-endian word run backwards through the stream: reversed, the first
+    // byte is the top one and its top bit is the stream's first
+    return reverse_bytes(w);
+}
+
+void main() {
+    for (uint i = gl_LocalInvocationIndex; i < 64u; i += 64u) {
+        per_length[i] = tables.words[i];
+        first_code[i] = tables.words[64u + i];
+        first_symbol[i] = tables.words[128u + i];
+    }
+    barrier();
+    uint segment = gl_GlobalInvocationID.x;
+    if (segment >= segments) return;
+
+    uint slot0 = segment * pages_per_segment * page_len;
+    uint count = min(pages_per_segment * page_len, slots - slot0);
+    uint at = stream_at + payload.words[(offsets_at >> 2u) + segment];
+    uint bits = 0u;
+    uint have = 0u;
+    for (uint i = 0u; i < count; i += 2u) {
+        uint word = 0u;
+        for (uint part = 0u; part < 2u; part++) {
+            // One symbol, a bit at a time: a code is the first of its length's range it reaches.
+            uint code = 0u;
+            uint cell = 0u;
+            for (uint length = 1u; length <= max_length; length++) {
+                if (have == 0u) {
+                    bits = stream_word(at);
+                    at += 4u;
+                    have = 32u;
+                }
+                code = (code << 1u) | (bits >> 31u);
+                bits <<= 1u;
+                have--;
+                uint first = first_code[length];
+                if (code - first < per_length[length]) {
+                    cell = tables.words[(order_at >> 2u) + first_symbol[length] + code - first];
+                    break;
+                }
+            }
+            uint page = (slot0 + i + part) / page_len;
+            float mean = uintBitsToFloat(payload.words[(centroids_at >> 2u) + cell]);
+            float scale = half_of(payload.words[(scale_at >> 2u) + (page >> 1u)], page & 1u);
+            word |= f32_to_f16_bits(mean * scale) << (16u * part);
+        }
+        out_weights.words[(slot0 + i) >> 1u] = word;
+    }
+}

@@ -1,0 +1,150 @@
+#version 450
+
+// The page equation of `spline_quantile`: a monotone PCHIP curve through a page's knots,
+// evaluated at the level its coordinate names.
+//
+// One workgroup of 64 threads takes a page: the slopes of its curve go to shared memory, then
+// its levels, and each thread writes the weights of the slots it takes, as float16 two to a
+// word. The knot positions are every page's; the knot values are a page's own.
+//
+// The arithmetic is in the order of waeq.math_ops.pchip_slopes and pchip_eval, in single
+// precision with nothing contracted or reassociated (`precise`), every quotient is taken by
+// exact_div and float16 is converted by hand (waeq_float.glsl), so the weights are the Python
+// decoder's to the bit on any conforming device. The levels' positions on the u axis come from
+// the host, as the float32 values torch's linspace gave the encoder.
+
+#include "waeq_float.glsl"
+
+layout(local_size_x = 64) in;
+
+// The archive's payload, as whole words.
+layout(std430, binding = 0) readonly buffer Payload { uint words[]; } payload;
+// The weights, float16 two to a word.
+layout(std430, binding = 1) buffer Weights { uint words[]; } out_weights;
+// Where the levels sit on the u axis, float32 each.
+layout(std430, binding = 2) readonly buffer Axis { float values[]; } u_axis;
+
+layout(push_constant) uniform Push {
+    uint slots;       // weights the pages hold
+    uint page_len;    // weights in a page
+    uint num_pages;
+    uint bits;        // bits a coordinate
+    uint knots;       // knots in a page's curve
+    uint levels;      // levels in a page's curve, 2^bits
+    uint x_at;        // byte of the first knot position, float32, every page's
+    uint y_at;        // byte of the first page's knot values, float16 `knots` a page
+    uint idx_at;      // byte of the first packed coordinate
+};
+
+const uint MAX_KNOTS = 16u;
+const uint MAX_LEVELS = 256u;
+const uint PAGE_MAX = 1024u;
+
+shared float s_x[MAX_KNOTS];
+shared float s_slope[MAX_KNOTS];
+shared float s_level[MAX_LEVELS];
+shared uint s_half[PAGE_MAX];
+
+float knot(uint page, uint k) {
+    uint half_index = (y_at >> 1) + page * knots + k;
+    return half_of(payload.words[half_index >> 1], half_index & 1u);
+}
+
+// The coordinate of a slot: `bits` bits of a little-endian stream, the first weight's first.
+uint coordinate(uint slot) {
+    // where the coordinate starts, counted in bits from the word that holds the stream's first byte
+    uint at = 8u * (idx_at & 3u) + slot * bits;
+    uint word = (idx_at >> 2) + (at >> 5);
+    uint shift = at & 31u;
+    uint value = payload.words[word] >> shift;
+    // a coordinate that crosses a word continues in the next one
+    if (shift + bits > 32u) value |= payload.words[word + 1u] << (32u - shift);
+    return value & ((1u << bits) - 1u);
+}
+
+precise float gap(uint j) {
+    precise float a = s_x[j + 1u];
+    precise float b = s_x[j];
+    return a - b;
+}
+
+precise float secant(uint page, uint j) {
+    precise float a = knot(page, j + 1u);
+    precise float b = knot(page, j);
+    return exact_div(a - b, gap(j));
+}
+
+// One-sided shape-preserving end slope (Fritsch-Butland).
+precise float end_slope(precise float h_a, precise float h_b, precise float del_a, precise float del_b) {
+    precise float numerator = (2.0 * h_a + h_b) * del_a - h_a * del_b;
+    precise float d = exact_div(numerator, h_a + h_b);
+    if (d * del_a <= 0.0) d = 0.0;
+    bool opposite = del_a * del_b <= 0.0;
+    bool too_big = abs(d) > 3.0 * abs(del_a);
+    if (opposite && too_big) d = 3.0 * del_a;
+    return d;
+}
+
+void main() {
+    uint page = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationIndex;
+    for (uint i = tid; i < knots; i += 64u) s_x[i] = uintBitsToFloat(payload.words[(x_at >> 2) + i]);
+    barrier();
+
+    // The tangent at each knot: a weighted harmonic mean of the secants either side where they
+    // share a sign, zero where they do not, and a one-sided slope at the two ends.
+    for (uint k = tid; k < knots; k += 64u) {
+        precise float m = 0.0;
+        if (knots == 2u) {
+            m = secant(page, 0u);
+        } else if (k == 0u) {
+            m = end_slope(gap(0u), gap(1u), secant(page, 0u), secant(page, 1u));
+        } else if (k == knots - 1u) {
+            m = end_slope(gap(knots - 2u), gap(knots - 3u), secant(page, knots - 2u), secant(page, knots - 3u));
+        } else {
+            precise float d0 = secant(page, k - 1u);
+            precise float d1 = secant(page, k);
+            precise float h0 = gap(k - 1u);
+            precise float h1 = gap(k);
+            precise float w1 = 2.0 * h1 + h0;
+            precise float w2 = h1 + 2.0 * h0;
+            precise float denominator = exact_div(w1, d0) + exact_div(w2, d1);
+            if (d0 * d1 > 0.0) m = exact_div(w1 + w2, denominator);
+        }
+        s_slope[k] = m;
+    }
+    barrier();
+
+    for (uint level = tid; level < levels; level += 64u) {
+        precise float xq = clamp(u_axis.values[level], s_x[0], s_x[knots - 1u]);
+        // The last knot that is not past xq: searchsorted(x, xq, right=True) - 1.
+        int j = -1;
+        for (uint i = 0u; i < knots; i++)
+            if (s_x[i] <= xq) j = int(i);
+        j = clamp(j, 0, int(knots) - 2);
+        precise float x0 = s_x[j];
+        precise float h = s_x[j + 1u] - x0;
+        precise float t = exact_div(xq - x0, h);
+        precise float t2 = t * t;
+        precise float t3 = t2 * t;
+        precise float h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        precise float h10 = (t3 - 2.0 * t2 + t) * h;
+        precise float h01 = -2.0 * t3 + 3.0 * t2;
+        precise float h11 = (t3 - t2) * h;
+        precise float y0 = knot(page, uint(j));
+        precise float y1 = knot(page, uint(j) + 1u);
+        precise float m0 = s_slope[j];
+        precise float m1 = s_slope[j + 1u];
+        precise float value = h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1;
+        s_level[level] = value;
+    }
+    barrier();
+
+    for (uint j = tid; j < page_len; j += 64u) {
+        uint slot = page * page_len + j;
+        s_half[j] = f32_to_f16_bits(s_level[coordinate(slot)]);
+    }
+    barrier();
+    for (uint w = tid; w < (page_len + 1u) / 2u; w += 64u)
+        out_weights.words[(page * page_len >> 1) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16);
+}
