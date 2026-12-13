@@ -14,7 +14,7 @@ layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;
 layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
-layout(std430, binding = 2) readonly buffer Gain { uint words[]; } gain;  // float16, one a hidden unit
+layout(std430, binding = 2) readonly buffer Gain { uint words[]; } gain;  // float16, one a hidden unit, in a buffer that is a whole number of words
 layout(std430, binding = 3) buffer Output { float values[]; } y;
 
 layout(push_constant) uniform Push {
@@ -29,10 +29,18 @@ shared float s_sum[64];
 void main() {
     uint m = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationIndex;
+    // a thread's share, four values asked for at a time and each added as it comes: the sum is
+    // what it would be asked for one at a time
     float total = 0.0;
-    for (uint i = tid; i < hidden; i += 64u) {
-        float v = x.values[m * stride + i];
-        total += v * v;
+    for (uint i = tid; i < hidden; i += 256u) {
+        float a = i < hidden ? x.values[m * stride + i] : 0.0;
+        float b = i + 64u < hidden ? x.values[m * stride + i + 64u] : 0.0;
+        float c = i + 128u < hidden ? x.values[m * stride + i + 128u] : 0.0;
+        float d = i + 192u < hidden ? x.values[m * stride + i + 192u] : 0.0;
+        total += a * a;
+        total += b * b;
+        total += c * c;
+        total += d * d;
     }
     s_sum[tid] = total;
     for (uint stride = 32u; stride > 0u; stride >>= 1u) {

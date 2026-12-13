@@ -10,6 +10,14 @@
 // softmax(logits / temperature) over the top_k most likely tokens; a top_k of 0 keeps every
 // token. The draw comes from a hash of the seed and the step, so a seed replays a generation
 // exactly.
+//
+// One workgroup reads the vocabulary a pass at a time, each thread with UNROLL logits asked
+// for before it uses the first. The k-th largest logit, which is where a top_k is cut, is found
+// in three passes: where a logit stands among all the values a float can be is written as a
+// whole number, and a pass counts the logits in each of 2048 buckets of eleven more bits of it,
+// from the top down to the bucket the rank falls in. Ties share a rank, as in torch's top_k,
+// which keeps every logit equal to its k-th value. A vocabulary of fewer values than k keeps
+// them all.
 
 layout(local_size_x = 64) in;
 
@@ -24,14 +32,25 @@ layout(push_constant) uniform Push {
     uint seed;
 };
 
-// As constant expressions: -1.0 / 0.0 is refused by the compiler.
+// As constant expressions: -1.0 / 0.0 and 0.0 / 0.0 are refused by the compiler.
 #define NEG_INFINITY uintBitsToFloat(0xFF800000u)
-#define POS_INFINITY uintBitsToFloat(0x7F800000u)
+// What a thread asks for past the end of the vocabulary: it loses every comparison.
+#define NOT_A_NUMBER uintBitsToFloat(0x7FC00000u)
+
+const uint LANES = 64u;
+const uint UNROLL = 32u;  // the logits a thread has asked for before it uses the first
+const uint LEVEL = 11u;  // the bits of a logit's place among the floats that a pass of the search decides
+const uint BUCKETS = 1u << LEVEL;
 
 shared float s_value[64];
 shared uint s_index[64];
 shared float s_draw;  // the step's one draw, as a point from 0 to the sum of the weights
 shared uint s_chosen;  // the token it names, the most likely one until it names another
+shared uint s_count[BUCKETS];  // the search: how many logits lie in each bucket
+shared uint s_found;  // the bucket the rank falls in, and the rank it has in there
+shared uint s_rank;
+shared uint s_runs[64];  // what each thread's run of 32 buckets holds, the highest in thread 0
+shared uint s_lowest[64];  // and the lowest bucket of its run that holds anything
 
 // The largest of the 64 (value, index) pairs, the lowest index taking a tie: left in thread 0.
 void reduce_max() {
@@ -49,15 +68,6 @@ void reduce_max() {
     barrier();
 }
 
-// The sum of the 64 values, added as a tree: left in thread 0.
-void reduce_sum() {
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-        barrier();
-        if (gl_LocalInvocationIndex < stride) s_value[gl_LocalInvocationIndex] += s_value[gl_LocalInvocationIndex + stride];
-    }
-    barrier();
-}
-
 // A uniform draw in [0, 1) from a seed and a step: pcg_hash. The two go through a linear
 // congruential generator, and what it leaves is permuted: an xor-shift by the state's own high
 // bits, a multiply, and the top bits folded into the bottom. A draw is the whole word as a
@@ -68,15 +78,110 @@ float draw(uint a, uint b) {
     return float((x >> 22u) ^ x) * (1.0 / 4294967296.0);
 }
 
+// A thread's logits from `base` on, one LANES apart and in that order.
+void ask(out float held[UNROLL], uint base) {
+    for (uint j = 0u; j < UNROLL; j++) {
+        uint i = base + LANES * j;
+        held[j] = i < vocab ? logits.values[i] : NOT_A_NUMBER;
+    }
+}
+
+// Where a logit stands among all the values a float can be: a whole number that rises with it.
+// What the search leaves out has no place: a value that is not a number, or the least there is.
+uint place_of(float value) {
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u || bits == 0xFF800000u) return 0u;
+    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+
+float value_at(uint place) {
+    return uintBitsToFloat((place & 0x80000000u) != 0u ? place & 0x7FFFFFFFu : ~place);
+}
+
+// The k-th largest of the logits, ties sharing a rank: where a top_k of k is cut. Each of three
+// passes counts the logits in each bucket under the bits the passes before fixed, and the rank
+// is followed down into the bucket it falls in. Fewer values than the rank asks for end at the
+// least there is.
+float kth_largest(uint tid, uint k) {
+    uint settled = 0u;  // the bits of the place the passes before have decided
+    uint rank = k;  // which of the logits under them is wanted, counted from the top
+    for (uint level = 0u; level < 3u; level++) {
+        uint width = level < 2u ? LEVEL : 32u - LEVEL * 2u;  // eleven bits, eleven, and the last ten
+        uint shift = 32u - LEVEL * level - width;  // where a pass reads: 21, 10, and 0
+        for (uint b = tid; b < BUCKETS; b += LANES) s_count[b] = 0u;
+        if (tid == 0u) {
+            s_found = BUCKETS;
+            s_rank = rank;
+        }
+        barrier();
+        for (uint base = tid; base < vocab; base += LANES * UNROLL) {
+            float held[UNROLL];
+            ask(held, base);
+            for (uint j = 0u; j < UNROLL; j++) {
+                uint place = place_of(held[j]);
+                // a logit of the place fixed so far, which the first pass takes as every one
+                if (place > 0u && (level == 0u || (place >> (shift + width)) == settled))
+                    atomicAdd(s_count[(place >> shift) & (BUCKETS - 1u)], 1u);
+            }
+        }
+        barrier();
+        // the buckets from the top down, a run of 32 a thread: what each run holds, and the
+        // lowest bucket of it that holds anything
+        uint first = (LANES - 1u - tid) * (BUCKETS / LANES);  // the lowest bucket of this run
+        uint run_total = 0u;
+        uint lowest = BUCKETS;
+        for (uint j = 0u; j < BUCKETS / LANES; j++) {
+            uint count = s_count[first + j];
+            run_total += count;
+            if (count > 0u) lowest = first + j < lowest ? first + j : lowest;
+        }
+        s_runs[tid] = run_total;
+        s_lowest[tid] = lowest;
+        barrier();
+        // the rank falls in the first run whose hold reaches it: what the runs above hold, then
+        // down through the buckets of that one
+        uint above = 0u;
+        for (uint t = 0u; t < tid; t++) above += s_runs[t];
+        if (above < rank && above + run_total >= rank) {
+            for (uint j = BUCKETS / LANES; j-- > 0u;) {
+                uint count = s_count[first + j];
+                if (count == 0u) continue;
+                if (above + count >= rank) {
+                    s_found = first + j;
+                    s_rank = rank - above;
+                    break;
+                }
+                above += count;
+            }
+        }
+        barrier();
+        // fewer values than the rank asks for: the lowest bucket that holds anything
+        if (tid == 0u && s_found == BUCKETS) {
+            for (uint t = 0u; t < LANES; t++) {
+                if (s_lowest[t] < s_found) s_found = s_lowest[t];
+            }
+        }
+        barrier();
+        settled = (settled << width) | s_found;
+        rank = s_rank;
+        barrier();  // every thread has read them before the next pass empties what they were in
+    }
+    return settled == 0u ? NEG_INFINITY : value_at(settled);
+}
+
 void main() {
     uint tid = gl_LocalInvocationIndex;
     // the most likely token: each thread over its share of the vocabulary, then across threads
     float best = NEG_INFINITY;
     uint best_index = 0u;
-    for (uint i = tid; i < vocab; i += 64u) {
-        if (logits.values[i] > best) {
-            best = logits.values[i];
-            best_index = i;
+    for (uint base = tid; base < vocab; base += LANES * UNROLL) {
+        float held[UNROLL];
+        ask(held, base);
+        for (uint j = 0u; j < UNROLL; j++) {
+            if (held[j] > best) {
+                best = held[j];
+                best_index = base + LANES * j;
+            }
         }
     }
     s_value[tid] = best;
@@ -88,32 +193,19 @@ void main() {
 
     float temperature = uintBitsToFloat(temperature_bits);
     if (temperature > 0.0) {
-        // The k-th largest logit is the cut, found a value at a time: the largest value below the
-        // one before, until k or more logits lie at or above it. Ties share a rank, as in torch's
-        // top_k, which keeps every logit equal to its k-th value. A vocabulary of fewer values
-        // than k keeps them all, as a top_k of 0 does.
-        float below = POS_INFINITY;
-        float cut = NEG_INFINITY;
-        for (uint round = 0u; round < top_k && round < vocab; round++) {
-            s_value[tid] = NEG_INFINITY;
-            for (uint i = tid; i < vocab; i += 64u)
-                if (logits.values[i] < below && logits.values[i] > s_value[tid]) s_value[tid] = logits.values[i];
-            reduce_max();
-            below = s_value[0];
-            if (below == NEG_INFINITY) break;
-            cut = below;
-            barrier();  // every thread has read the value before the count is written over
-            s_value[tid] = 0.0;
-            for (uint i = tid; i < vocab; i += 64u)
-                if (logits.values[i] >= cut) s_value[tid] += 1.0;
-            reduce_sum();
-            if (s_value[0] >= float(top_k)) break;
-            barrier();  // the count is read by every thread before the next round writes the slots
-        }
+        // The k-th largest logit is the cut. Ties share a rank, as in torch's top_k, which
+        // keeps every logit equal to its k-th value. A vocabulary of fewer values than k keeps
+        // them all, as a top_k of 0 does.
+        float cut = top_k > 0u ? kth_largest(tid, top_k) : NEG_INFINITY;
         // each thread's share of the line: its tokens' weights from the cut up, added in order
         float mine = 0.0;
-        for (uint i = tid; i < vocab; i += 64u)
-            if (logits.values[i] >= cut) mine += exp((logits.values[i] - top) / temperature);
+        for (uint base = tid; base < vocab; base += LANES * UNROLL) {
+            float held[UNROLL];
+            ask(held, base);
+            for (uint j = 0u; j < UNROLL; j++) {
+                if (held[j] >= cut) mine += exp((held[j] - top) / temperature);
+            }
+        }
         s_value[tid] = mine;
         barrier();
         // the shares lie end to end: the sum of those before, then this one's to the end
@@ -130,14 +222,21 @@ void main() {
         // the draw falls in one thread's share, and that thread walks its tokens to the one in it
         if (point >= before && point < before + mine) {
             float running = before;
-            for (uint i = tid; i < vocab; i += 64u) {
-                if (logits.values[i] >= cut) {
-                    running += exp((logits.values[i] - top) / temperature);
-                    if (running >= point) {
-                        s_chosen = i;
-                        break;
+            bool found = false;  // the token is named, and the groups that follow are not walked
+            for (uint base = tid; base < vocab; base += LANES * UNROLL) {
+                float held[UNROLL];
+                ask(held, base);
+                for (uint j = 0u; j < UNROLL; j++) {
+                    if (held[j] >= cut) {
+                        running += exp((held[j] - top) / temperature);
+                        if (running >= point) {
+                            s_chosen = base + LANES * j;
+                            found = true;
+                            break;
+                        }
                     }
                 }
+                if (found) break;
             }
         }
         barrier();

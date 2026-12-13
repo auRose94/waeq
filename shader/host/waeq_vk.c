@@ -876,13 +876,15 @@ static int dispatch(
     /* What the dispatches before wrote must be visible to this one. Dispatches execute in the
      * order they were recorded, but Vulkan leaves their memory to the caller: on the software
      * device a chain runs without this, and on RADV every dispatch read the values from
-     * before the batch. A full barrier also orders a read against the write that follows it.
+     * before the batch. The barrier waits for what was written and not for what was only
+     * read: the dispatches are in order on the queue, so a read before it has ended before a
+     * write after it begins, and waiting for the reads as well made a step slower.
      * One the caller knows to need nothing from before it is left to run alongside what was
      * recorded before it: the next ordered dispatch waits for all of them. */
     if (ordered && into->dispatches) {
         VkMemoryBarrier barrier = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
         };
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,

@@ -46,9 +46,14 @@ godot --headless --path examples/godot --script res://tests/tokenizer_check.gd -
 ```
 
 The tokenizer check holds an archive's tokenizer to the cases in `tests/tokenizer_cases.json`,
-which are Qwen2.5's; `--cases FILE` gives it others, with ids from transformers. The tests make
-their own for the models in a Hugging Face cache, and run Godot themselves:
-`PYTHONPATH=src python3 -m pytest tests/test_shader_godot.py`.
+which are Qwen2.5's; `--cases FILE` gives it others, with ids from transformers. `run_model.gd`
+takes a prompt as ids, `--ids 1,5,7`, where the archive's tokenizer is not one this reads, and
+prints the logits of every token of it with `--logits`. The tests run both scripts themselves
+(`PYTHONPATH=src python3 -m pytest tests/test_shader_godot.py`): the tokenizer headless, on cases
+they make for the models in a Hugging Face cache, and the model through the display, on a small
+archive in each of the three codecs, against what `waeq.shader` gives in Python: its logits, and
+the tokens that follow a prompt of two chunks, greedy and sampled. They skip where Godot is not
+installed, and the model's where it has no display.
 
 ## What it does
 
@@ -72,7 +77,10 @@ saying so. Any archive that is not run has its reason in the log, and `open` ret
 
 Three lists of dispatches are made once at load: one for a chunk of a prompt (16 rows), one that
 also scores it, and one for a token. A token is its list over again, the last kernel advancing the
-position and putting the token it chose where the first kernel reads.
+position and putting the token it chose where the first kernel reads. A barrier stands before a
+dispatch that reads what the one before it wrote; the keys and the values, which need nothing of
+the queries, are dispatched alongside them with no barrier between, and the next dispatch that
+needs one of them waits for all three.
 
 Under `weights` (the default) every page equation is evaluated at load and a token reads float16.
 Under `equations` each layer's tensors are evaluated into scratch by every token before it uses
@@ -81,16 +89,16 @@ them: a slower token, for a device that holds little more than the archive.
 | Qwen2.5-1.5B, an AMD Radeon 8060S | `weights` | `equations` |
 |---|---|---|
 | float16 held apart from the archive | 3.09 GB | 0.47 GB (the embedding) |
-| PCHIP 6-bit, 1.21 GB archive | 35 ms a token | 87 ms a token |
-| entropy-coded levels, 4-bit, 0.78 GB archive | 36 ms a token | 1.2 s a token |
+| PCHIP 6-bit, 1.21 GB archive | 18 ms a token | 66 ms a token |
+| entropy-coded levels, 4-bit, 0.78 GB archive | 18 ms a token | 1.2 s a token |
 
 Both give the tokens `waeq.shader` gives in Python, token for token, greedy and sampled. On
 Qwen2.5-1.5B-Instruct, Qwen3-0.6B and SmolLM2-360M-Instruct a prompt's logits are Python's to
-within 2e-4, 6e-5 and 3e-3, under either residency, on prompts of one to 21 tokens; on a small
-model of each mixture of experts, to within 3e-6, and of Qwen3.5, its mixture and its checkpoint
-under a vision tower, to within 2e-7. The entropy decoder is slow under `equations`
-for a reason of its own: a segment of its stream is 64 pages long and one thread's work, and the
-bit loop waits on itself.
+within 6e-5, 6e-5 and 2e-3 of values as large as 23, under either residency, on prompts of a few
+tokens and of two chunks; on a small model of each dense family, to within 3e-7, of each mixture
+of experts, to within 4e-6, and of Qwen3.5, its mixture and its checkpoint under a vision tower,
+to within 2e-7. The entropy decoder is slow under `equations` for a reason of its own: a segment
+of its stream is 64 pages long and one thread's work, and the bit loop waits on itself.
 
 ## What reads what
 

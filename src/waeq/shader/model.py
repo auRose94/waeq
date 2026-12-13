@@ -38,8 +38,10 @@ from waeq.shader.decode import Code, Equations, PageData, of_basis, of_entry, we
 from waeq.shader.spirv import float_bits
 from waeq.shader.vk import Buffer, Device, open_device
 
-# The rows a chunk of a prompt has room for, and the slots the three batches live in.
+# The rows a chunk of a prompt has room for, the outputs a token's matrix kernel gives a wave of
+# threads, and the slots the three batches live in.
 ROWS = 16
+WAVE_OUTPUTS = 4
 PREFILL, SCORE, DECODE = 0, 1, 2
 
 RESIDENCIES = ("weights", "equations")
@@ -786,6 +788,7 @@ class ShaderCausalLM:
         per_row: int = 0,
         slots: int | None = None,
         params: Buffer | None = None,
+        alongside: bool = False,
     ) -> None:
         """One matrix over `x`: a tensor's by name, or an expert's out of `matrix`, where each row
         of `y` is a slot that chose its own. `select` is the words one expert's matrix takes, and
@@ -793,14 +796,19 @@ class ShaderCausalLM:
         and a slot's own row, an activation, to one. A kernel that selects is run over `slots`
         rows, and is the one for a token. `params` is the block it takes its rows from: the
         counted one, where x has a row a slot and the rows are slots. `residual` adds what y
-        holds already, which the kernel reads through y's own binding."""
+        holds already, which the kernel reads through y's own binding. `alongside` is for a matrix
+        that needs nothing the dispatch before it wrote, and is left to run alongside it."""
         flags = (1 if bias is not None else 0) | (2 if residual else 0)
+        # a chunk's kernel gives 64 outputs to a workgroup of 256 threads, and a token's WAVE_OUTPUTS
+        # to a wave of 64
+        groups = (outputs + 63) // 64 if kernel == "linear16" else (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
         self.device.dispatch(
             kernel,
             (self.params if params is None else params, x, matrix if matrix is not None else self._binding(weight), y, self._binding(bias) if bias else None, self.chosen),
             {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": flags, "select": select, "per_row": per_row},
-            x=(outputs + 63) // 64,
+            x=groups,
             y=1 if slots is None else slots,
+            independent=alongside,
         )
 
     def _counted(self, rows: int) -> Buffer:
@@ -876,6 +884,7 @@ class ShaderCausalLM:
                 x=(s.head_dim + 63) // 64,
                 y=rows * s.heads,
             )
+            # the keys and the values need nothing the queries or their cutting wrote
             for name, out in (("k", self.k), ("v", self.v)):
                 self._linear(
                     kernel,
@@ -885,9 +894,12 @@ class ShaderCausalLM:
                     inputs=s.hidden,
                     outputs=s.kv_width,
                     bias=self._bias(f"{at}.self_attn.{name}_proj.bias"),
+                    alongside=True,
                 )
         else:
-            for name, out, width in (("q", self.q, s.q_width), ("k", self.k, s.kv_width), ("v", self.v, s.kv_width)):
+            # the keys and the values need nothing the queries wrote, so each runs alongside the
+            # dispatch before it: small matrices alone leave most of the device idle
+            for index, (name, out, width) in enumerate((("q", self.q, s.q_width), ("k", self.k, s.kv_width), ("v", self.v, s.kv_width))):
                 self._linear(
                     kernel,
                     self.normed,
@@ -896,6 +908,7 @@ class ShaderCausalLM:
                     inputs=s.hidden,
                     outputs=width,
                     bias=self._bias(f"{at}.self_attn.{name}_proj.bias"),
+                    alongside=index > 0,
                 )
         if s.qk_norm:
             # a head at a time, over its own coordinates, before anything is turned. Into buffers
@@ -981,8 +994,8 @@ class ShaderCausalLM:
             {"conv_dim": w.conv_width, "kernel": w.kernel},
             x=(w.conv_width + 63) // 64,
         )
-        for name, out, width in (("z", self.dz, w.value_width), ("b", self.db, w.value_heads), ("a", self.da, w.value_heads)):
-            self._linear(kernel, self.normed, f"{inner}.in_proj_{name}.weight", out, inputs=s.hidden, outputs=width)
+        for index, (name, out, width) in enumerate((("z", self.dz, w.value_width), ("b", self.db, w.value_heads), ("a", self.da, w.value_heads))):
+            self._linear(kernel, self.normed, f"{inner}.in_proj_{name}.weight", out, inputs=s.hidden, outputs=width, alongside=index > 0)
         d.dispatch(
             "delta",
             (

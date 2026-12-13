@@ -1,9 +1,12 @@
-"""What a Godot project takes from this package, and the tokenizer it reads an archive with.
+"""What a Godot project takes from this package, the tokenizer it reads an archive with, and the
+model it runs.
 
 ``export_godot`` writes a project its shaders, its curve axis and the tables NFC takes. The
 tokenizer itself is GDScript, and the only thing that can hold it to the tokenizers library it
 stands in for is Godot: those tests run it headless, on tokenizers made here and on those in a
-Hugging Face cache, and skip where Godot is not installed.
+Hugging Face cache, and skip where Godot is not installed. A model needs a rendering device,
+which Godot has none of without a display: the example's own script runs beside this runtime's
+own model where there is one.
 """
 from __future__ import annotations
 
@@ -16,9 +19,10 @@ import subprocess
 import unicodedata
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from waeq.shader.export import NFC, SYLLABLES, nfc_tables
+from waeq.shader.export import NFC, SYLLABLES, export_godot, nfc_tables
 
 PROJECT = Path(__file__).resolve().parents[1] / "examples" / "godot"
 GODOT = shutil.which("godot")
@@ -64,6 +68,27 @@ def _godot(*args: str) -> tuple[dict, str]:
     line = next((out[7:] for out in done.stdout.splitlines() if out.startswith("RESULT ")), None)
     assert line is not None, printed
     return json.loads(line), printed
+
+
+def _godot_model(archive: Path, *args: str) -> tuple[dict, str]:
+    """The RESULT line of the example's own model script on an archive, and all it printed. The
+    script goes through the display, since it needs a rendering device, and is skipped where
+    there is none. A script that errors before it quits never ends, so a run is given a time
+    limit. The text the script made holds control characters as they are, and it is the last
+    thing on the line, so it is cut off there before the rest is read."""
+    done = subprocess.run(
+        [GODOT, "--path", str(PROJECT), "--script", "res://tests/run_model.gd", "--", "--archive", str(archive), *args],
+        capture_output=True, text=True, timeout=180,
+    )
+    printed = done.stdout + done.stderr
+    assert "SCRIPT ERROR" not in printed, printed
+    line = next((out[7:] for out in done.stdout.splitlines() if out.startswith("RESULT ")), None)
+    assert line is not None, printed
+    if "no rendering device" in line:
+        pytest.skip(f"Godot has no rendering device here: {line}")
+    assert '"error"' not in line, printed
+    at = line.find(',"text":')
+    return json.loads(line[:at] + "}" if at >= 0 else line), printed
 
 
 def _cases(tokenizer, directory: Path) -> tuple[Path, int]:
@@ -332,3 +357,58 @@ def test_the_composition_is_unicodedata_s(tmp_path: Path, nfc_written: Path) -> 
     assert result == {"composed": len(strings)}, printed
     for text, points in zip(strings, json.loads(back.read_text(encoding="utf-8"))):
         assert "".join(map(chr, points)) == unicodedata.normalize("NFC", text), [hex(ord(c)) for c in text]
+
+
+# The model, in Godot
+
+# the three codecs a model's pages come in
+CODECS = [("spline_quantile", 6), ("quantile_curve", 4), ("entropy_levels", 4)]
+# a prompt of 21 tokens: a chunk and five rows of another. The tiny checkpoint's tokenizer is a
+# word level one, which Godot reads none of, so the script is given the prompt as ids.
+PROMPT = [1, 5, 7, 8, 9, 3, 12] * 3
+IDS = ",".join(map(str, PROMPT))
+
+
+def _encoded(directory: Path, codec: str, bits: int) -> Path:
+    """The tiny Llama in an archive, its pages coded as asked."""
+    from conftest import build_tiny_hf_llama_checkpoint
+    from waeq.encoder import encode_safetensors_model
+    from waeq.types import CodecConfig
+
+    source = build_tiny_hf_llama_checkpoint(directory / "source", tied=True)
+    archive = directory / "tiny.waeq"
+    encode_safetensors_model(
+        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec=codec, bits=bits, page_size=512), device="cpu"
+    )
+    return archive
+
+
+@requires_godot
+@pytest.mark.parametrize("codec, bits", CODECS, ids=[codec for codec, _ in CODECS])
+def test_the_project_runs_a_model_as_python_does(tmp_path: Path, codec: str, bits: int) -> None:
+    """The example's own script on the tiny Llama, against this runtime on the same device: the
+    logits of a prompt of more than one chunk, and the tokens that follow it, greedy from weights
+    evaluated at load and sampled from pages evaluated anew by every step. Each of the three
+    codecs is run: an entropy-coded page has metadata of its own, and the model once read a
+    curve's from it and went on giving token 0 at every step."""
+    from waeq.shader.model import ShaderCausalLM
+
+    export_godot(PROJECT / "waeq" / "generated")
+    archive = _encoded(tmp_path, codec, bits)
+    # what is asked of the script, and what of the runtime
+    asks = [
+        (("--tokens", "12"), dict(max_new_tokens=12)),
+        (
+            ("--residency", "equations", "--tokens", "12", "--temperature", "0.8", "--top-k", "4", "--seed", "3"),
+            dict(max_new_tokens=12, temperature=0.8, top_k=4, seed=3),
+        ),
+    ]
+    with ShaderCausalLM.from_waeq(archive) as lm:
+        logits = lm.logits(PROMPT)
+        made = [lm.generate(PROMPT, **ask) for _, ask in asks]
+    theirs, printed = _godot_model(archive, "--ids", IDS, "--logits")
+    assert theirs["vocab"] == logits.shape[1], printed
+    np.testing.assert_allclose(theirs["logits"], logits.ravel(), rtol=0, atol=1e-6, err_msg=printed)
+    for (args, _), tokens in zip(asks, made):
+        theirs, printed = _godot_model(archive, "--ids", IDS, *args)
+        assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed

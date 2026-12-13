@@ -32,7 +32,7 @@ from waeq.entropy import cell_indices, fit_levels
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, PageData, decode, of_basis, of_blob, of_entry, weight_bytes, weights
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
-from waeq.shader.model import FULL, Layer, ROWS, ShaderCausalLM, prompt_chunks, read_shape
+from waeq.shader.model import FULL, Layer, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
@@ -513,41 +513,50 @@ def test_the_model_is_torch_with_its_decoded_weights(device, tiny_archives, refe
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
 
 
-MATRIX_CASES = [(64, 64), (128, 64), (64, 128), (100, 70), (64, 130), (66, 130), (192, 1536), (1536, 192)]
+# (inputs, outputs): sizes that end inside a tile and across many; widths whose last weights a
+# token's kernel reads a word at a time (four past a multiple of eight, two past it, and under
+# eight), and rows of one, three and five of its steps where it asks for four at a time; and
+# fewer outputs than a wave of it takes, where a bias has an odd number of halves
+MATRIX_CASES = [(64, 64), (128, 64), (64, 128), (100, 70), (64, 130), (66, 130), (192, 1536), (1536, 192), (12, 6), (4, 2), (6, 5), (384, 6), (640, 6)]
 
 
 @requires_vulkan
 @pytest.mark.parametrize("kernel", ["linear", "linear16"])
 def test_a_layer_s_matrix_multiplies_as_numpy_does(device, kernel: str):
     """y = x W^T + bias + residual from float16 weights, the residual being what y holds coming
-    in: a token in the first row, and sixteen rows at once in the wide shader, over sizes that end
-    inside a tile and across many."""
+    in: a token in the first row, four outputs to a wave of the kernel's threads, and a chunk of
+    sixteen rows at once in the wide shader, 64 outputs to a workgroup, over the rows there are
+    and no more: a prompt's last chunk holds few, and the rest keep what they held."""
     rng = np.random.default_rng(0)
     params = device.buffer(32)
-    params.write(np.array([0, 16, 0, 0, 0, 0, 0, 0], np.uint32))
     none = device.buffer(16)
-    rows = 16 if kernel == "linear16" else 1
     for inputs, outputs in MATRIX_CASES:
         x = rng.standard_normal((16, inputs)).astype(np.float32)
         w = (rng.standard_normal((outputs, inputs)) * 0.1).astype(np.float16)
         bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
-        residual = rng.standard_normal((rows, outputs)).astype(np.float32)
-        x_b, w_b, y_b, bias_b = [device.buffer(array.nbytes) for array in (x, w, residual, bias)]
+        residual = rng.standard_normal((16, outputs)).astype(np.float32)
+        # a bias of an odd number of halves keeps its last in a word, which the buffer holds whole
+        x_b, w_b, y_b = [device.buffer(array.nbytes) for array in (x, w, residual)]
+        bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
         for buffer, array in zip((x_b, w_b, y_b, bias_b), (x, w, residual, bias)):
             buffer.write(array)
-        device.begin()
-        device.dispatch(
-            kernel,
-            (params, x_b, w_b, y_b, bias_b, none),
-            {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 0, "per_row": 0},
-            x=(outputs + 63) // 64,
-        )
-        device.submit()
-        want = x[:rows] @ w.astype(np.float32).T + bias.astype(np.float32) + residual
-        np.testing.assert_allclose(y_b.read(np.empty((rows, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+        for rows in (16, 9, 4, 1) if kernel == "linear16" else (1,):
+            params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+            y_b.write(residual)
+            device.begin()
+            device.dispatch(
+                kernel,
+                (params, x_b, w_b, y_b, bias_b, none),
+                {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 0, "per_row": 0},
+                x=(outputs + 63) // 64 if kernel == "linear16" else (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
+            )
+            device.submit()
+            want = residual.copy()
+            want[:rows] = x[:rows] @ w.astype(np.float32).T + bias.astype(np.float32) + residual[:rows]
+            np.testing.assert_allclose(y_b.read(np.empty((16, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
 
 
-SELECT_CASES = [(64, 128, 64, 5, 2), (16, 50, 30, 7, 3), (100, 260, 200, 3, 1)]  # rows, hidden, outputs, experts, a slot each row has
+SELECT_CASES = [(64, 128, 64, 5, 2), (16, 50, 30, 7, 3), (100, 260, 200, 3, 1), (4, 12, 6, 3, 2), (4, 6, 5, 2, 1)]  # rows, hidden, outputs, experts, a slot each row has; the last two over a narrow matrix
 
 
 @requires_vulkan
@@ -563,7 +572,8 @@ def test_a_slot_s_matrix_is_the_one_its_slot_chose(device, rows: int, hidden: in
     chosen = rng.integers(0, count, slots).astype(np.uint32)
     bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
     residual = rng.standard_normal((slots, outputs)).astype(np.float32)
-    x_b, w_b, y_b, bias_b, chosen_b = [device.buffer(array.nbytes) for array in (x, matrices, residual, bias, chosen)]
+    x_b, w_b, y_b, chosen_b = [device.buffer(array.nbytes) for array in (x, matrices, residual, chosen)]
+    bias_b = device.buffer(-(-bias.nbytes // 4) * 4)  # a whole number of words, as above
     for buffer, array in zip((x_b, w_b, y_b, bias_b, chosen_b), (x, matrices, residual, bias, chosen)):
         buffer.write(array)
     params = device.buffer(32)
@@ -573,7 +583,7 @@ def test_a_slot_s_matrix_is_the_one_its_slot_chose(device, rows: int, hidden: in
         "linear",
         (params, x_b, w_b, y_b, bias_b, chosen_b),
         {"inputs": hidden, "outputs": outputs, "x_stride": hidden, "y_stride": outputs, "flags": 3, "select": outputs * hidden // 2, "per_row": per_row},
-        x=(outputs + 63) // 64,
+        x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
         y=slots,
     )
     device.submit()
@@ -1035,6 +1045,17 @@ def test_the_sampler_draws_from_the_top_k_under_the_temperature(device):
     wide = np.full(150, -np.inf, np.float32)
     wide[[3, 70, 140]] = np.log([1.0, 4.0, 2.0])
     share(wide, 1.0, 2, [4.0 if t == 70 else 2.0 if t == 140 else 0.0 for t in range(150)])
+    # a share longer than what a thread asks for at a time: a token of no weight in a later part
+    # of the same thread's share never takes the draw from the one before it
+    long = np.full(6000, -np.inf, np.float32)
+    long[3] = np.log(8.0)
+    long[3 + 64 * 70] = -30.0
+    assert set(_sample(device, long, temperature=1.0, top_k=0, seed=3, steps=steps)[0]) == {3}
+    # a logit that is not a number is never drawn, wherever it lies
+    unhinged = logits.copy()
+    unhinged[[6, 7]] = [np.nan, np.nan]
+    share(unhinged, 1.0, 0, [0, 1, 2, 4, 8, 0, 0, 0])
+    share(unhinged, 1.0, 6, [0, 1, 2, 4, 8, 0, 0, 0])
 
 
 @requires_vulkan

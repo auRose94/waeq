@@ -43,10 +43,12 @@ extends RefCounted
 ## A dispatch in Godot is not ordered after the one before it unless a barrier is put between
 ## them: ten of them in one list, each doubling what the one before wrote, end at twice the
 ## start. So every dispatch here that reads what came before waits behind a barrier, except
-## decodes that write buffers of their own and read the archive alone, which are left to run
-## alongside each other.
+## decodes that write buffers of their own and read the archive alone, and a matrix that needs
+## nothing the one before it wrote: these are left to run alongside what was recorded before.
 
 const ROWS := 16
+## The outputs a token's matrix kernel gives a wave of 64 threads.
+const WAVE_OUTPUTS := 4
 const GENERATED := "res://waeq/generated"
 const DEFAULT_POSITIONS := 4096
 const RESIDENCIES := ["weights", "equations"]
@@ -827,7 +829,13 @@ func _load_tensors() -> void:
 		var pages := _pages(kept)
 		var numel := _numel(pages)
 		if pages["codec"] == "passthrough":
-			_weights[name] = _buffer(_payload_bytes.slice(_at(pages, "weights"), _at(pages, "weights") + 2 * numel))
+			# a whole number of words: the last of an odd number of halves shares its word with
+			# two bytes the tensor does not have, and a device may read nothing of a word that
+			# runs past what the buffer holds
+			var plain := _payload_bytes.slice(_at(pages, "weights"), _at(pages, "weights") + 2 * numel)
+			@warning_ignore("integer_division")
+			plain.resize((plain.size() + 3) / 4 * 4)
+			_weights[name] = _buffer(plain)
 		else:
 			@warning_ignore("integer_division")
 			var bytes := (2 * numel + 7) / 8 * 8
@@ -937,6 +945,8 @@ func _layer_tensors(layer: int) -> Array[String]:
 
 
 ## The dispatch that writes a tensor's page equations into `out` as float16, from the byte `out_at`.
+## A page of the entropy levels is not one of a curve: it has no width in bits, and its metadata
+## says how its pages are cut into segments of one stream.
 func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var codec: String = pages["codec"]
 	var meta: Dictionary = pages["meta"]
@@ -945,6 +955,19 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 		@warning_ignore("integer_division")
 		var words := (numel + 1) / 2
 		return _step("decode_passthrough", [_payload, out], [words, _at(pages, "weights"), out_at], (words + 63) / 64)
+	if codec == "entropy_levels":
+		@warning_ignore("integer_division")
+		var page_len := int(meta["page_size"])
+		var num_pages := int(meta["num_pages"])
+		var per_segment := int(meta["pages_per_segment"])
+		var segments := (num_pages + per_segment - 1) / per_segment
+		return _step(
+			"decode_entropy_levels",
+			[_payload, out, _huffman(pages)],
+			[num_pages * page_len, page_len, per_segment, segments, _at(pages, "stream"), _at(pages, "segment_offsets"),
+			_at(pages, "scale"), _at(pages, "centroids"), 192 * 4, _longest_code, out_at],
+			(segments + 63) / 64
+		)
 	var page_len := int(meta["page_size"])
 	var num_pages := int(meta["num_pages"])
 	var bits := int(meta["bits"])
@@ -965,19 +988,8 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 			[(slots + 1) / 2, slots, page_len, bits, int(meta["degree"]) + 1, _at(pages, "coeffs"), _at(pages, "packed_idx"), out_at],
 			(slots + 127) / 128
 		)
-	if codec != "entropy_levels":
-		push_error("the shaders do not read pages of %s" % codec)
-		return null
-	@warning_ignore("integer_division")
-	var per_segment := int(meta["pages_per_segment"])
-	var segments := (num_pages + per_segment - 1) / per_segment
-	return _step(
-		"decode_entropy_levels",
-		[_payload, out, _huffman(pages)],
-		[num_pages * page_len, page_len, per_segment, segments, _at(pages, "stream"), _at(pages, "segment_offsets"),
-		_at(pages, "scale"), _at(pages, "centroids"), 192 * 4, _longest_code, out_at],
-		(segments + 63) / 64
-	)
+	push_error("the shaders do not read pages of %s" % codec)
+	return null
 
 
 var _longest_code := 0
@@ -1086,6 +1098,12 @@ func _linear(kernel: String, x: RID, weight: String, y: RID, inputs: int, output
 	return _matrix(kernel, _params, x, _weights[weight], y, inputs, outputs, bias, residual, 0, 0, 1)
 
 
+## A step that needs nothing the dispatch before it wrote, and is left to run alongside it.
+func _alongside(step: Step) -> Step:
+	step.ordered = false
+	return step
+
+
 ## One matrix over `x`: a tensor's, each row of `y` a token's; or where `select` is not 0, an
 ## expert's out of `matrix`, each row of `y` a slot that chose its own. The residual is what `y`
 ## holds already, read through y's own binding. `select` is the words one
@@ -1101,7 +1119,9 @@ func _matrix(
 		kernel,
 		[params, x, matrix, y, _w(bias), _chosen],
 		[inputs, outputs, inputs, outputs, flags, select, per_row],
-		(outputs + 63) / 64,
+		# a chunk's kernel gives 64 outputs to a workgroup of 256 threads, and a token's WAVE_OUTPUTS
+		# to a wave of 64
+		(outputs + 63) / 64 if kernel == "linear16" else (outputs + WAVE_OUTPUTS - 1) / WAVE_OUTPUTS,
 		groups
 	)
 
@@ -1188,11 +1208,17 @@ func _attend(steps: Array[Step], layer: int, kernel: String, rows: int) -> void:
 		# gate is read where the matrix left it
 		steps.append(_linear(kernel, _normed, at + "self_attn.q_proj.weight", _qg, hidden, 2 * q_width, "", false))
 		steps.append(_slice(_counted(rows * heads), _qg, _q, head_dim, 2 * head_dim, 0, rows * heads))
+		# the keys and the values need nothing the queries or their cutting wrote
 		for which in [["k", _k, kv_width], ["v", _v, kv_width]]:
-			steps.append(_linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], _bias(at + "self_attn.%s_proj.bias" % which[0]), false))
+			steps.append(_alongside(_linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], _bias(at + "self_attn.%s_proj.bias" % which[0]), false)))
 	else:
-		for which in [["q", _q, q_width], ["k", _k, kv_width], ["v", _v, kv_width]]:
-			steps.append(_linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], _bias(at + "self_attn.%s_proj.bias" % which[0]), false))
+		# the keys and the values need nothing the queries wrote, so each runs alongside the
+		# dispatch before it: small matrices alone leave most of the device idle
+		for index in 3:
+			var which: Array = [["q", _q, q_width], ["k", _k, kv_width], ["v", _v, kv_width]][index]
+			var step := _linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], _bias(at + "self_attn.%s_proj.bias" % which[0]), false)
+			step.ordered = index == 0
+			steps.append(step)
 	var queries := _q  # what the rotary kernel turns, and what it writes into the cache
 	var keys := _k
 	if shape["qk_norm"]:
@@ -1245,8 +1271,10 @@ func _linear_attention(steps: Array[Step], layer: int, kernel: String, rows: int
 	steps.append(_linear(kernel, _normed, inner + "in_proj_qkv.weight", _mixed, hidden, conv_width, "", false))
 	steps.append(_step("conv", [_params, _mixed, _conv_state[place], _conv_out, _w(inner + "conv1d.weight")], [conv_width, int(w["kernel"])], (conv_width + 63) / 64))
 	steps.append(_linear(kernel, _normed, inner + "in_proj_z.weight", _dz, hidden, value_width, "", false))
-	steps.append(_linear(kernel, _normed, inner + "in_proj_b.weight", _db, hidden, value_heads, "", false))
-	steps.append(_linear(kernel, _normed, inner + "in_proj_a.weight", _da, hidden, value_heads, "", false))
+	# the two small matrices of the gate need nothing the convolution wrote, and run alongside the
+	# dispatch before them
+	steps.append(_alongside(_linear(kernel, _normed, inner + "in_proj_b.weight", _db, hidden, value_heads, "", false)))
+	steps.append(_alongside(_linear(kernel, _normed, inner + "in_proj_a.weight", _da, hidden, value_heads, "", false)))
 	steps.append(_step(
 			"delta",
 			[_params, _conv_out, _db, _da, _w(inner + "A_log"), _w(inner + "dt_bias"), _delta_state[place], _core],

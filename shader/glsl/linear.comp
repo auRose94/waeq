@@ -8,25 +8,30 @@
 // Vulkan, and a device may then read what was written. M_TILE is 1 for a token, where the matrix is read once, and 16 for a chunk of a
 // prompt, where every weight is used 16 times and goes to shared memory as float32.
 //
-// A workgroup of 256 threads takes 64 columns of W, which is 64 outputs, and walks the row of W
-// from end to end in tiles of 64. The tile of the matrix goes through shared memory: each thread
+// A chunk: a workgroup of 256 threads takes 64 columns of W, which is 64 outputs, and walks the
+// row of W from end to end in tiles of 64. The tile of the matrix goes through shared memory: each thread
 // two words of four weights a pass and four passes, so every weight is read once for the whole
-// workgroup and read by neighbouring threads from neighbouring addresses.
+// workgroup and read by neighbouring threads from neighbouring addresses. A thread takes one
+// output and four rows of x, and every weight it reads multiplies four activations.
 //
-// A token: 64 outputs need 64 threads and there are 256, so each output is summed in four parts
-// over the tiles and the parts are added in order. A chunk: a thread takes one output and four
-// rows of x, and every weight it reads multiplies four activations.
+// A token: a workgroup is a wave of 64 threads and takes WAVE_OUTPUTS outputs, each read by its
+// lanes in turn down the row of W, a lane eight weights (four words) a step, with AHEAD steps
+// of them asked for before the first is used. A token is bound by how much of the matrix is in
+// flight, so there are many waves and each keeps four steps on the air: every weight is one
+// thread's alone, so none goes through shared memory, and the one barrier is at the end, where
+// an output's lanes add their parts in order. A matrix of 1536 outputs is 384 waves where the
+// chunk's kernel would be 24 workgroups. The weights are read a word at a time: the archive
+// aligns a tensor to eight bytes and no wider, so a pair of words could straddle what a buffer
+// holds, and a device may then read nothing of it.
 //
 // Where `select` is not 0, the matrix is one expert's out of many kept side by side, and each
 // row of y is a slot: it reads the expert its slot chose, and the row of x its slot belongs to.
-
-layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows of x
 layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
 layout(std430, binding = 2) readonly buffer Matrix { uint words[]; } w;  // float16, two to a word, a row `inputs` wide
 layout(std430, binding = 3) buffer Output { float values[]; } y;
-layout(std430, binding = 4) readonly buffer Bias { uint words[]; } bias;  // float16, one an output
+layout(std430, binding = 4) readonly buffer Bias { uint words[]; } bias;  // float16, one an output, in a buffer that is a whole number of words
 layout(std430, binding = 5) readonly buffer Chosen { uint values[]; } chosen;  // [a slot] the expert whose matrix it reads
 
 layout(push_constant) uniform Push {
@@ -39,6 +44,13 @@ layout(push_constant) uniform Push {
     uint per_row;  // the slots a row of x has when it selects
 };
 
+float bias_at(uint n) {
+    return half_of(bias.words[n >> 1u], n & 1u);
+}
+
+#if M_TILE == 16
+layout(local_size_x = 256) in;
+
 const uint N_TILE = 64u;
 const uint K_TILE = 64u;
 
@@ -50,11 +62,6 @@ float weight_at(uint n, uint k) {
     return half_of(w.words[base + n * (inputs / 2u) + (k >> 1u)], k & 1u);
 }
 
-float bias_at(uint n) {
-    return half_of(bias.words[n >> 1u], n & 1u);
-}
-
-#if M_TILE == 16
 shared float s_a[16][K_TILE];
 shared float s_w[N_TILE][K_TILE];
 
@@ -84,7 +91,7 @@ void main() {
             s_a[m][4u * (tid % 16u) + j] = m < rows && k < inputs ? x.values[m * x_stride + k] : 0.0;
         }
         barrier();
-        for (uint kk = 0; kk < K_TILE; kk++) {
+        for (uint kk = 0u; kk < K_TILE; kk++) {
             float wv = s_w[n][kk];
             acc0 += s_a[4u * r][kk] * wv;
             acc1 += s_a[4u * r + 1u][kk] * wv;
@@ -105,54 +112,65 @@ void main() {
 }
 
 #else
-shared float s_x[K_TILE];
-shared uint s_packed[N_TILE][K_TILE / 2u];
-shared float s_part[N_TILE][4];
+layout(local_size_x = 64) in;
+
+const uint WAVE_OUTPUTS = 4u;  // the outputs a wave takes
+const uint V = 8u;             // the weights a lane reads a step
+const uint AHEAD = 4u;         // the steps of a lane's reads asked for before the first is used
+const uint LANES = 64u / WAVE_OUTPUTS;  // the lanes that read one output
+const uint STEP = LANES * V;   // the inputs the wave covers a step
+
+shared float part[64];
+
+// A word's two weights against the two inputs at the same places.
+float pair(uint word, uint x0, uint k) {
+    return dot(unpackHalf2x16(word), vec2(x.values[x0 + k], x.values[x0 + k + 1u]));
+}
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
-    uint n = tid / 4u;   // the output this thread works on
-    uint part = tid % 4u;  // and which quarter of every tile it takes
-    uint n0 = gl_WorkGroupID.x * N_TILE;
+    uint r = tid / LANES;   // the output, among the wave's WAVE_OUTPUTS
+    uint l = tid % LANES;   // and which of the LANES lanes reads it
+    uint n = gl_WorkGroupID.x * WAVE_OUTPUTS + r;
     uint m = gl_WorkGroupID.y;  // a row of y: a token's, or a slot where the kernel selects
     if (select != 0u && m >= params.values[1] * per_row) return;  // past the slots there are
-    // the matrix of the expert this slot chose, and the row of x its slot belongs to
-    base = select != 0u ? chosen.values[m] * select : 0u;
-    uint x_row = select != 0u ? m / per_row : m;
+    // where the row of the matrix begins (an expert's where the slot chose one), and the row of
+    // x its slot belongs to
+    uint at = (select != 0u ? chosen.values[m] * select : 0u) + n * (inputs / 2u);
+    uint x0 = (select != 0u ? m / per_row : m) * x_stride;
     float acc = 0.0;
-    for (uint k0 = 0u; k0 < inputs; k0 += K_TILE) {
-        // the tile of the matrix as its words: 16 rows a pass, four passes, two words a thread
-        uint row = tid / 16u;
-        uint c = tid % 16u;
-        for (uint pass = 0u; pass < 4u; pass++) {
-            uint nn = row + 16u * pass;
-            for (uint j = 0u; j < 2u; j++) {
-                uint k = k0 + 4u * c + 2u * j;
-                s_packed[nn][2u * c + j] = n0 + nn < outputs && k < inputs ? w.words[base + (n0 + nn) * (inputs / 2u) + k / 2u] : 0u;
+    if (n < outputs) {
+        // the steps the row fills whole: a lane's eight weights are four words in a row. A row
+        // shorter than AHEAD steps is asked for no further than it goes, and what is not read
+        // counts for nothing
+        uint steps = inputs / STEP;
+        for (uint s = 0u; s < steps; s += AHEAD) {
+            uint held[AHEAD][V / 2u];
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint j = at + ((s + i) * STEP + l * V) / 2u;
+                for (uint p = 0u; p < V / 2u; p++) held[i][p] = s + i < steps ? w.words[j + p] : 0u;
+            }
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint k = (s + i) * STEP + l * V;
+                acc += pair(held[i][0u], x0, k);
+                acc += pair(held[i][1u], x0, k + 2u);
+                acc += pair(held[i][2u], x0, k + 4u);
+                acc += pair(held[i][3u], x0, k + 6u);
             }
         }
-        // the row's inputs: four a thread, from the first sixteen; past the row's end, zero
-        if (tid < 16u) {
-            for (uint j = 0u; j < 4u; j++) {
-                uint k = k0 + 4u * tid + j;
-                s_x[4u * tid + j] = k < inputs ? x.values[x_row * x_stride + k] : 0.0;
-            }
+        // the last weights of a row, fewer than a lane's eight: a word a lane a step
+        for (uint k = steps * STEP + 2u * l; k < inputs; k += 2u * LANES) {
+            acc += pair(w.words[at + (k >> 1u)], x0, k);
         }
-        barrier();
-        for (uint i = 0u; i < 8u; i++) {
-            uint k = 2u * (part * 8u + i);
-            acc += dot(vec2(s_x[k], s_x[k + 1u]), unpackHalf2x16(s_packed[n][part * 8u + i]));
-        }
-        barrier();
     }
-    s_part[n][part] = acc;
+    part[tid] = acc;
     barrier();
-    if (part == 0u && n0 + n < outputs) {
-        float total = ((s_part[n][0u] + s_part[n][1u]) + s_part[n][2u]) + s_part[n][3u];
-        if ((flags & 1u) != 0u) total += bias_at(n0 + n);
-        if ((flags & 2u) != 0u) total += y.values[m * y_stride + n0 + n];
-        y.values[m * y_stride + n0 + n] = total;
+    if (l == 0u && n < outputs) {
+        float total = 0.0;
+        for (uint i = 0u; i < LANES; i++) total += part[r * LANES + i];
+        if ((flags & 1u) != 0u) total += bias_at(n);
+        if ((flags & 2u) != 0u) total += y.values[m * y_stride + n];
+        y.values[m * y_stride + n] = total;
     }
 }
 #endif
-

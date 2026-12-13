@@ -3,6 +3,7 @@ extends SceneTree
 ##
 ##     godot --path examples/godot --script res://tests/run_model.gd -- --archive MODEL.waeq
 ##             --prompt "Hello" --tokens 32 [--residency weights|equations] [--temperature 0.8 --top-k 20 --seed 7]
+##             [--ids 1,5,7: the prompt as ids, where the archive's tokenizer is not one this reads]
 ##             [--logits: the prompt's logits instead of a generation, a row a token]
 ##
 ## Prints one line of JSON: the ids generated and the text, or the logits, to compare with waeq's
@@ -18,6 +19,7 @@ func _init() -> void:
 	var temperature := 0.0
 	var top_k := 0
 	var seed := 0
+	var ids := ""
 	var args := OS.get_cmdline_user_args()
 	for i in range(args.size() - 1):
 		match args[i]:
@@ -28,6 +30,7 @@ func _init() -> void:
 			"--temperature": temperature = float(args[i + 1])
 			"--top-k": top_k = int(args[i + 1])
 			"--seed": seed = int(args[i + 1])
+			"--ids": ids = args[i + 1]
 	var started := Time.get_ticks_msec()
 	var device: RenderingDevice = RenderingServer.create_local_rendering_device()
 	if device == null:
@@ -40,7 +43,11 @@ func _init() -> void:
 		print("RESULT " + JSON.stringify({"error": "not read, or a model these shaders do not run: the log says why"}))
 		quit(2)
 		return
-	var prompt_ids: PackedInt32Array = model.tokenizer.encode(prompt) if model.tokenizer != null else PackedInt32Array([1, 5, 7, 8, 9, 3, 12])
+	var prompt_ids: PackedInt32Array = []
+	for id in ids.split(",", false):
+		prompt_ids.append(int(id))
+	if prompt_ids.is_empty():
+		prompt_ids = model.tokenizer.encode(prompt) if model.tokenizer != null else PackedInt32Array([1, 5, 7, 8, 9, 3, 12])
 	if "--logits" in args:
 		print("RESULT " + JSON.stringify({"logits": model.logits(prompt_ids), "vocab": model.shape["vocab"]}))
 		model.close()

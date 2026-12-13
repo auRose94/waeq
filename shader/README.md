@@ -11,23 +11,25 @@ On Qwen2.5-1.5B-Instruct, on an AMD Radeon 8060S:
 | | `weights` | `equations` |
 |---|---|---|
 | float16 the device holds apart from the archive | 3.09 GB | 0.47 GB, the embedding |
-| PCHIP 6-bit, a 1.21 GB archive | 35 to 52 ms a token | 107 to 128 ms a token |
-| entropy-coded levels, 4-bit, a 0.78 GB archive | 43 to 44 ms a token | 1.2 s a token |
-| loading: payload uploaded, equations evaluated | 0.5 to 0.9 s | 0.6 to 4 s |
+| PCHIP 6-bit, a 1.21 GB archive | 16 to 17 ms a token | 64 ms a token |
+| entropy-coded levels, 4-bit, a 0.78 GB archive | 16 to 17 ms a token | 1.1 s a token |
+| loading: payload uploaded, equations evaluated | 0.4 to 0.8 s | 0.6 to 3.8 s |
 
-`weights` evaluates every page equation once at load and a token reads float16. `equations` keeps
-each layer's tensors off the device and evaluates them into scratch by every token: a model that
-takes little more room than the file it came in. The spread in a token's time is the device's
-clock state between runs, not a difference in the work.
+`weights` evaluates every page equation once at load and a token reads float16: 57 to 62 tokens a
+second, and a token sampled from the 40 most likely costs the same. `equations` keeps each layer's
+tensors off the device and evaluates them into scratch by every token: a model that takes little
+more room than the file it came in, at 16 tokens a second. The spread in a token's time is the
+device's clock state between runs, not a difference in the work.
 
 Against torch in float32 on the weights the device decoded, the logits of a prompt are within
-4e-4 of values as large as 29, and 24 greedy tokens are the same. Forty tensors of each archive,
-sampled across the layers, are the Python decoders' to the bit.
+4.2e-4 of values as large as 22 on the PCHIP archive and within 1e-4 on the entropy-coded one,
+and 64 greedy tokens are the same on both. Forty tensors of each archive, sampled across the
+layers, are the Python decoders' to the bit.
 
 Two smaller models run the same way. Qwen3-0.6B normalises its queries and keys, which the 1.5B
-does not: 1.5 GB held, 42 tokens a second under `weights`, logits within 9e-5 of torch's.
-SmolLM2-360M-Instruct holds 0.72 GB and does 86 to 88 tokens a second, within 3e-4. Both give
-torch's 24 greedy tokens.
+does not: 1.5 GB held, 89 tokens a second under `weights` and 39 under `equations`, logits within
+9e-5 of torch's. SmolLM2-360M-Instruct holds 0.72 GB and does 214 tokens a second, within 3e-4.
+Both give torch's 64 greedy tokens.
 
 ## Running it
 
@@ -109,8 +111,12 @@ kernel that takes the expert from a slot's own choice.
 
 A decoder step is recorded once as a batch of dispatches and run again for every token: it reads
 its position from a small block of parameters that its last kernel advances, and writes the token
-it chose where its first kernel reads, so between two tokens the host only submits. Under
-`equations` a step is 536 dispatches for the 1.5B, under `weights` 340.
+it chose where its first kernel reads, so between two tokens the host only submits. A dispatch
+that needs nothing the one before it wrote goes alongside it, with no barrier between: the keys
+and the values beside the queries. Its last kernel is the sampler, one workgroup: where a `top_k`
+is set, the k-th largest logit is found in three passes over 2048 buckets, and a token is drawn
+from those at or above it, by their shares under the temperature. Under `equations` a step is 536
+dispatches for the 1.5B, under `weights` 340.
 
 <details>
 <summary><h2>The page equations, to the bit</h2></summary>
@@ -214,28 +220,63 @@ passed until something larger ran.
   a linear-attention layer the token was read twice, and the logits that followed were out by a
   few hundredths. The last chunk is cut short of the last token, and `prompt_chunks` is held to
   that on its own.
+- **A barrier need wait for what was written, not for what was read.** The host put a full
+  barrier before each dispatch that needs one, which waits for the dispatch before to end its
+  reads as well as its writes. Dispatches run in the order they were recorded, so a read has ended
+  before a later dispatch writes over it: the barrier is from shader writes alone now, and a step
+  is 3% the shorter for it.
+- **A read past what a buffer holds returns nothing, at once, and says nothing.** A binding
+  reaches 4 GiB, and a dispatch that reads further is done in no time. A harness that streamed
+  one buffer larger than that measured 295 GB/s on a device whose memory does 235, and one that
+  reads the same bytes over again measures its cache, 400 to 700 GB/s from 192 MB: it turns over
+  enough copies to fill 3 GiB.
+- **A read that straddles a buffer's end is each device's own to answer.** A bias of an odd
+  number of halves was read as a whole 32-bit word, half of it past the end of its buffer: the
+  Radeon gave the half that was there, and llvmpipe the whole word as zero, so the last output
+  lost its bias. A buffer of halves is padded to a whole word now, and both matrix kernels read
+  words, the widest read that cannot straddle what a binding holds: the archive aligns a tensor to
+  eight bytes and no wider.
+- **A wave reads shared memory in lockstep, and hides a race.** The sampler's search for the k-th
+  largest logit resets its shared buckets between passes, and thread 0's reset of one pass
+  overtook threads still reading the last pass's result. On the Radeon a wave's 64 lanes step
+  together and every read was done; llvmpipe runs threads in smaller groups, and a cut came out
+  wrong. A barrier stands between the reads of one pass and the resets of the next.
+- **The shaders reach the driver as glslc wrote them at `-O0`.** Its optimizer strips the names
+  of the push block's members, which a dispatch is packed by, so it is left off, and the driver
+  optimises when it builds the pipeline. It does not do everything, and a kernel has to ask for
+  what it wants: the token's matrix kernel streams at memory speed because a lane asks for four
+  steps of its words up front, into an array in registers, and uses them from there.
 
 </details>
 
 ## What is slow, and what is not here
 
-- **A token reads the 3.09 GB of float16 in 35 to 52 ms, at a third of what this device's memory
-  can do.** A plain streaming read of the same memory does 228 GB/s where the step does 86 at its
-  best. Of a 36 ms step, the three large matrices of each layer take 24 ms at 84 to 104 GB/s, the
-  four attention matrices 6 to 7 ms at 16 to 66, and the head 2.8 ms at 164. The kernel gives 64
-  outputs to a workgroup and walks the row of the matrix in tiles behind two barriers each, with
-  the next tile not asked for until the last is used, and a 256-wide matrix is 4 workgroups. The
-  rest is under 2 ms: the norms 0.6 of it and the sampler 0.4. At the streaming speed the same
-  bytes are 13.5 ms a token, so about 65 tokens a second is what faster kernels could reach.
-- **A prompt goes in 16 rows at a time**, about 100 to 160 ms a chunk for the 1.5B, whatever the
-  chunk holds.
+- **A token reads the 3.09 GB of float16 in 16 to 17 ms, its matrices at 183 to 226 GB/s where
+  the memory streams at 228 to 235.** A plain streaming read needs 160 workgroups in flight or
+  more to do that: 40 do 125. The kernel gives a wave of 64 threads four outputs, a lane reading
+  eight weights, four 32-bit words, a step with four steps of them asked for before the first is
+  used, and nothing goes through shared memory, so a matrix of 8960 outputs is 140 waves. Of a
+  15.4 ms step, the three large matrices of each layer take 11.1 ms at 208 to 210 GB/s and the
+  head 2.1 ms at 226, the memory's own speed; the four attention matrices take 1.5 ms at 183,
+  where there are 24 waves to a matrix and too few to fill the device. The rest is 0.7 ms: the
+  340 dispatches' own cost, the norms 0.4 of it and the sampler 0.13. At the streaming speed the
+  same bytes are 13.1 ms a token, 76 tokens a second: what is left to a token's kernels is 2 ms,
+  most of it in those narrow matrices. The kernel was one workgroup of 256 threads to 64 outputs,
+  staging the matrix through shared memory, and did 84 to 104 GB/s.
+- **A prompt goes in 16 rows at a time, at 81 ms a chunk for the 1.5B**, whatever the chunk
+  holds, and that kernel kept the shape the token's kernel has left: a workgroup of 256 threads
+  to 64 outputs, staging a tile of the matrix through shared memory behind two barriers. It reads
+  the matrices at 23 to 48 GB/s and the head at 70, a fifth of the memory's speed at its best and
+  a tenth at its worst, so a chunk takes 81 ms where its bytes, read once at the memory's speed,
+  are 13: a prompt of 80 tokens waits 0.4 s for 0.07 s of reading.
 - **The entropy decoder gives one thread to a segment of 64 pages.** A thread's bit loop waits on
   itself, a tensor of a few thousand pages is a few tens of threads, and a step under `equations`
-  is 28 layers of that in sequence: 1.2 s a token. Alongside other tensors, as at load, it is
+  is 28 layers of that in sequence: 1.1 s a token. Alongside other tensors, as at load, it is
   fast enough. A stream that said where each page starts would let a thread take a page.
 - **llvmpipe holds a 128 MB buffer**, by its own limit: the tests run there, a real model does not.
-- **Godot has no rendering device in headless mode.** The example needs a window server; its
-  tokenizer tests run headless, and the rest was run through the display.
+- **Godot has no rendering device in headless mode**, with the Vulkan driver named or without:
+  the example needs a window server, and a test of its model opens a window for each of its runs.
+  Its tokenizer tests run headless.
 - **Godot's runtime makes the default rotation's tables alone.** A model scaled another way, or
   with LongRoPE's, is refused there with a message saying so, and runs from Python.
 - Sliding-window attention, Phi-3's part-turned head, every mixture of experts and Qwen3.5's
@@ -270,11 +311,12 @@ logits and greedy tokens, in both
 residencies, and a layer's mixture with a dense one before it, with a shared expert under a gate
 or without one, Qwen3.5 as a checkpoint under a vision tower, and Flint's layers to the reference
 written from its modelling file.
-`test_shader_godot.py` runs Godot itself, headless: the tokenizer against the
-tokenizers library on files made there and on those in a Hugging Face cache, and its NFC against
-Unicode's. Those skip where Godot is not installed. The model itself is run through Godot's
-display by `examples/godot/tests/run_model.gd`, which prints what `waeq.shader` gives in Python:
-that was done for every family above, on the same archives, and gave the same tokens.
+`test_shader_godot.py` runs Godot itself: headless, the tokenizer against the tokenizers library
+on files made there and on those in a Hugging Face cache, and its NFC against Unicode's; and
+through the display, `examples/godot/tests/run_model.gd` on the tiny Llama in each of the three
+codecs, against this runtime's logits and the tokens that follow a prompt, greedy and sampled.
+Those skip where Godot is not installed, and the model's where it has no display. The families
+above were run through the display too, on the same archives, and gave the same tokens.
 
 ## Layout
 
