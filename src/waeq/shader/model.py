@@ -38,8 +38,8 @@ from waeq.shader.decode import Code, Equations, PageData, of_basis, of_entry, we
 from waeq.shader.spirv import float_bits
 from waeq.shader.vk import Buffer, Device, open_device
 
-# The rows a chunk of a prompt has room for, the outputs a token's matrix kernel gives a wave of
-# threads, and the slots the three batches live in.
+# The rows a chunk of a prompt has room for, the outputs a matrix kernel gives a wave of threads,
+# and the slots the three batches live in.
 ROWS = 16
 WAVE_OUTPUTS = 4
 PREFILL, SCORE, DECODE = 0, 1, 2
@@ -799,9 +799,8 @@ class ShaderCausalLM:
         holds already, which the kernel reads through y's own binding. `alongside` is for a matrix
         that needs nothing the dispatch before it wrote, and is left to run alongside it."""
         flags = (1 if bias is not None else 0) | (2 if residual else 0)
-        # a chunk's kernel gives 64 outputs to a workgroup of 256 threads, and a token's WAVE_OUTPUTS
-        # to a wave of 64
-        groups = (outputs + 63) // 64 if kernel == "linear16" else (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
+        # a wave of 64 threads takes WAVE_OUTPUTS outputs, a token's kernel and a chunk's alike
+        groups = (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
         self.device.dispatch(
             kernel,
             (self.params if params is None else params, x, matrix if matrix is not None else self._binding(weight), y, self._binding(bias) if bias else None, self.chosen),

@@ -243,18 +243,39 @@ static void teardown(WqVk *v) {
     free(v);
 }
 
+/* What a buffer is for, which says what memory it wants. */
+enum { MAPPED, DEVICE_MEMORY, STAGING };
+
 /* The memory types a buffer could take, the most wanted first.
  *
  * A buffer the host maps wants memory it can see without a copy: on an APU, or a GPU with a
- * large BAR, that is the device's own memory as well. A buffer in device memory wants the
- * device's own first, with no window for the host, and takes whatever it can map where the
- * device has none: there, and only there, do the copies through the staging buffer run. */
-static void memory_types_in_order(const WqVk *v, int device_local, uint32_t bits, uint32_t *order, int *count) {
+ * large BAR, that is the device's own memory as well, and the device's own comes first, the GPU
+ * being what reads most of them. A buffer in device memory wants the device's own first, with
+ * no window for the host, and takes whatever it can map where the device has none: there, and
+ * only there, do the copies through the staging buffer run. The staging buffer is the host's,
+ * and wants memory the host caches: read back uncached, a buffer comes at 215 MB/s on the
+ * Radeon here, where memory the host caches gives 25 GB/s. Among the device's own types, a
+ * buffer the host maps takes the one it caches first, for the same reason. Where the GPU is
+ * integrated, its memory being the host's own, such a buffer takes the type the host caches
+ * before the device's own uncached one, with nothing lost at the GPU's end: a step under
+ * `equations` reads the whole archive from one, and takes the same under either. */
+static void memory_types_in_order(const WqVk *v, int want, uint32_t bits, uint32_t *order, int *count) {
     const uint32_t host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     const uint32_t coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const uint32_t local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const uint32_t cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     /* Each pass: the properties wanted, and the ones refused. */
-    const uint32_t mapped[][2] = {
+    const uint32_t mapped[][2] = {   // a discrete GPU: its own memory first
+        {local | host | coherent | cached, 0},
+        {local | host | coherent, 0},
+        {host | coherent | cached, 0},
+        {host | coherent, 0},
+        {local | host, 0},
+        {host, 0},
+    };
+    const uint32_t shared[][2] = {    // an integrated one: what the host caches first
+        {local | host | coherent | cached, 0},
+        {host | coherent | cached, 0},
         {local | host | coherent, 0},
         {host | coherent, 0},
         {local | host, 0},
@@ -266,9 +287,19 @@ static void memory_types_in_order(const WqVk *v, int device_local, uint32_t bits
         {host | coherent, 0},
         {host, 0},
     };
-    const uint32_t(*passes)[2] = device_local ? own : mapped;
+    const uint32_t staging[][2] = {
+        {host | coherent | cached, 0},
+        {host | cached, 0},
+        {host | coherent, 0},
+        {local | host | coherent, 0},
+        {host, 0},
+    };
+    const uint32_t(*passes)[2] =
+        want == DEVICE_MEMORY ? own : want == STAGING ? staging
+        : v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? shared : mapped;
+    const int counts[] = {6, 4, 5};
     int n = 0;
-    for (int p = 0; p < 4; p++)
+    for (int p = 0; p < counts[want]; p++)
         for (uint32_t t = 0; t < v->memory.memoryTypeCount; t++) {
             uint32_t flags = v->memory.memoryTypes[t].propertyFlags;
             if (!(bits & (1u << t)) || (flags & passes[p][0]) != passes[p][0] || (flags & passes[p][1]))
@@ -307,7 +338,7 @@ static void unpin(WqVk *v, uint32_t buffer) {
         destroy_buffer(v, b);
 }
 
-static uint32_t make_buffer(WqVk *v, uint64_t size, int device_local) {
+static uint32_t make_buffer(WqVk *v, uint64_t size, int want) {
     int slot = -1;
     for (int i = 0; i < v->n_bufs; i++)
         if (!v->bufs[i].live) {
@@ -345,7 +376,7 @@ static uint32_t make_buffer(WqVk *v, uint64_t size, int device_local) {
     vkGetBufferMemoryRequirements(v->device, b->handle, &needs);
     uint32_t order[VK_MAX_MEMORY_TYPES];
     int types = 0;
-    memory_types_in_order(v, device_local, needs.memoryTypeBits, order, &types);
+    memory_types_in_order(v, want, needs.memoryTypeBits, order, &types);
     uint32_t flags = 0;
     for (int t = 0; t < types && !b->memory; t++) {
         VkMemoryAllocateInfo alloc = {
@@ -542,7 +573,7 @@ uint32_t wq_buffer(WqVk *v, uint64_t size, int device_local) {
         set_error("a buffer needs at least one byte");
         return 0;
     }
-    return make_buffer(v, size, device_local);
+    return make_buffer(v, size, device_local ? DEVICE_MEMORY : MAPPED);
 }
 
 void wq_free(WqVk *v, uint32_t buffer) {
@@ -599,7 +630,7 @@ static int run(WqVk *v, VkCommandBuffer commands) {
 /* Copy between a buffer in device memory and the host through the staging buffer, a staging
  * buffer's worth at a time. `writing` is 1 towards the buffer. */
 static int through_staging(WqVk *v, uint32_t buffer, uint64_t offset, void *data, uint64_t size, int writing) {
-    if (!v->staging && !(v->staging = make_buffer(v, STAGE_BYTES, 0)))
+    if (!v->staging && !(v->staging = make_buffer(v, STAGE_BYTES, STAGING)))
         return 0;
     Buf *stage = &v->bufs[v->staging];
     for (uint64_t done = 0; done < size;) {

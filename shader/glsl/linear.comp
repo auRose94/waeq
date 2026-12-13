@@ -3,26 +3,29 @@
 #include "waeq_float.glsl"
 
 // y = x W^T, with a bias and a residual as asked: a decoder layer's matrix in one of its two
-// shapes. The residual is what y holds already, read through y's own binding and added where
-// it was: a second binding of one buffer, read-only and writable at once, is undefined in
-// Vulkan, and a device may then read what was written. M_TILE is 1 for a token, where the matrix is read once, and 16 for a chunk of a
-// prompt, where every weight is used 16 times and goes to shared memory as float32.
+// shapes. The residual is what y holds already, read through y's own binding and added where it
+// was: a second binding of one buffer, read-only and writable at once, is undefined in Vulkan,
+// and a device may then read what was written. M_TILE is 1 for a token and 16 for a chunk of a
+// prompt.
 //
-// A chunk: a workgroup of 256 threads takes 64 columns of W, which is 64 outputs, and walks the
-// row of W from end to end in tiles of 64. The tile of the matrix goes through shared memory: each thread
-// two words of four weights a pass and four passes, so every weight is read once for the whole
-// workgroup and read by neighbouring threads from neighbouring addresses. A thread takes one
-// output and four rows of x, and every weight it reads multiplies four activations.
+// Both shapes are bound by how much of the matrix is in flight, so both are waves. A workgroup is
+// 64 threads and takes WAVE_OUTPUTS outputs, each read by its lanes in turn down the row of W, a
+// lane eight weights (four words) a step, with AHEAD steps of them asked for before the first is
+// used. Every weight is one thread's alone, so none goes through shared memory, and the one
+// barrier is at the end, where an output's lanes add their parts in order. A matrix of 1536
+// outputs is 384 waves where a workgroup of 256 threads to 64 outputs would be 24: too few to
+// fill the device.
 //
-// A token: a workgroup is a wave of 64 threads and takes WAVE_OUTPUTS outputs, each read by its
-// lanes in turn down the row of W, a lane eight weights (four words) a step, with AHEAD steps
-// of them asked for before the first is used. A token is bound by how much of the matrix is in
-// flight, so there are many waves and each keeps four steps on the air: every weight is one
-// thread's alone, so none goes through shared memory, and the one barrier is at the end, where
-// an output's lanes add their parts in order. A matrix of 1536 outputs is 384 waves where the
-// chunk's kernel would be 24 workgroups. The weights are read a word at a time: the archive
-// aligns a tensor to eight bytes and no wider, so a pair of words could straddle what a buffer
-// holds, and a device may then read nothing of it.
+// A chunk multiplies each weight by the M_TILE rows of x, four rows at a time. A lane asks for
+// four rows into registers and, as it uses them, asks for the next four: asked for one at a time
+// as they are used, each read waited on the one before it, and the chunk read the matrix at a
+// quarter of what the memory can do. A row past those the chunk holds reads the last one's x and
+// is never written, since a guard on every read is a branch, and a branch ends the reads in
+// flight. Each row's sum is taken in the order a token's is.
+//
+// The weights are read a word at a time: the archive aligns a tensor to eight bytes and no
+// wider, so a pair of words could straddle what a buffer holds, and a device may then read
+// nothing of it.
 //
 // Where `select` is not 0, the matrix is one expert's out of many kept side by side, and each
 // row of y is a slot: it reads the expert its slot chose, and the row of x its slot belongs to.
@@ -49,65 +52,95 @@ float bias_at(uint n) {
 }
 
 #if M_TILE == 16
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 
-const uint N_TILE = 64u;
-const uint K_TILE = 64u;
+const uint WAVE_OUTPUTS = 4u;
+const uint V = 8u;
+const uint AHEAD = 4u;
+const uint LANES = 64u / WAVE_OUTPUTS;
+const uint STEP = LANES * V;
 
-uint base;  // where the matrix begins: an expert's where it selects
+shared float part[M_TILE][64];
 
-// One weight of the matrix, 0 beyond its edges: an output or an input the tensor does not have.
-float weight_at(uint n, uint k) {
-    if (n >= outputs || k >= inputs) return 0.0;
-    return half_of(w.words[base + n * (inputs / 2u) + (k >> 1u)], k & 1u);
+// A word's two weights against the two inputs of a row at the same places.
+float pair_row(uint word, uint x0, uint k) {
+    return dot(unpackHalf2x16(word), vec2(x.values[x0 + k], x.values[x0 + k + 1u]));
 }
 
-shared float s_a[16][K_TILE];
-shared float s_w[N_TILE][K_TILE];
+// Eight inputs of each of four rows of x, the first of them `first`, from `k` on.
+#define ASK(xs, first, k) \
+    for (uint rr = 0u; rr < 4u; rr++) { \
+        uint x0 = min((first) + rr, last) * x_stride + (k); \
+        for (uint j = 0u; j < V; j++) xs[rr][j] = x.values[x0 + j]; \
+    }
+
+// Four rows of x against the step's eight weights, added into rows `4 g` to `4 g + 3` of y.
+#define USE(xs, g) \
+    for (uint rr = 0u; rr < 4u; rr++) { \
+        float total = acc[4u * (g) + rr]; \
+        for (uint p = 0u; p < V / 2u; p++) total += dot(wv[p], vec2(xs[rr][2u * p], xs[rr][2u * p + 1u])); \
+        acc[4u * (g) + rr] = total; \
+    }
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
-    uint n = tid % N_TILE;   // the output this thread works on
-    uint r = tid / N_TILE;   // and the four rows of x it takes: 4 r to 4 r + 3
-    uint n0 = gl_WorkGroupID.x * N_TILE;
-    uint rows = params.values[1];
-    float acc0 = 0.0;
-    float acc1 = 0.0;
-    float acc2 = 0.0;
-    float acc3 = 0.0;
-    for (uint k0 = 0; k0 < inputs; k0 += K_TILE) {
-        barrier();  // the tile before has been read
-        // the tile of the matrix: 16 rows a pass, four passes, four weights a thread in each
-        uint row = tid / 16u;
-        uint c = tid % 16u;
-        for (uint pass = 0; pass < 4u; pass++) {
-            uint nn = row + 16u * pass;
-            for (uint j = 0; j < 4u; j++) s_w[nn][4u * c + j] = weight_at(n0 + nn, k0 + 4u * c + j);
+    uint r = tid / LANES;
+    uint l = tid % LANES;
+    uint n = gl_WorkGroupID.x * WAVE_OUTPUTS + r;
+    uint rows = min(params.values[1], M_TILE);
+    uint last = rows - 1u;
+    uint at = n * (inputs / 2u);
+    float acc[M_TILE];
+    for (uint m = 0u; m < M_TILE; m++) acc[m] = 0.0;
+    if (n < outputs) {
+        // the steps the row fills whole. Four rows of x are in each of two places, and a place is
+        // asked for again as soon as what it holds is used
+        uint steps = inputs / STEP;
+        float xa[4][V];
+        float xb[4][V];
+        for (uint s = 0u; s < steps; s += AHEAD) {
+            uint held[AHEAD][V / 2u];
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint j = at + ((s + i) * STEP + l * V) / 2u;
+                for (uint p = 0u; p < V / 2u; p++) held[i][p] = s + i < steps ? w.words[j + p] : 0u;
+            }
+            ASK(xa, 0u, s * STEP + l * V)
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint k = (s + i) * STEP + l * V;
+                vec2 wv[V / 2u];
+                for (uint p = 0u; p < V / 2u; p++) wv[p] = unpackHalf2x16(held[i][p]);
+                ASK(xb, 4u, k)
+                USE(xa, 0u)
+                ASK(xa, 8u, k)
+                USE(xb, 1u)
+                ASK(xb, 12u, k)
+                USE(xa, 2u)
+                // the last place is asked for no further than the row goes: what is not read
+                // counts for nothing
+                if (s + i + 1u < steps) ASK(xa, 0u, k + STEP)
+                USE(xb, 3u)
+            }
         }
-        // the tile of x: a row and four inputs a thread; past the rows there are, zero
-        for (uint j = 0; j < 4u; j++) {
-            uint m = tid / 16u;
-            uint k = k0 + 4u * (tid % 16u) + j;
-            s_a[m][4u * (tid % 16u) + j] = m < rows && k < inputs ? x.values[m * x_stride + k] : 0.0;
-        }
-        barrier();
-        for (uint kk = 0u; kk < K_TILE; kk++) {
-            float wv = s_w[n][kk];
-            acc0 += s_a[4u * r][kk] * wv;
-            acc1 += s_a[4u * r + 1u][kk] * wv;
-            acc2 += s_a[4u * r + 2u][kk] * wv;
-            acc3 += s_a[4u * r + 3u][kk] * wv;
+        // the last weights of a row, fewer than a lane's eight: a word a lane a step
+        for (uint k = steps * STEP + 2u * l; k < inputs; k += 2u * LANES) {
+            uint word = w.words[at + (k >> 1u)];
+            for (uint m = 0u; m < M_TILE; m++) {
+                acc[m] += pair_row(word, min(m, last) * x_stride, k);
+            }
         }
     }
-    if (n0 + n >= outputs) return;
-    float totals[4] = {acc0, acc1, acc2, acc3};
-    for (uint j = 0; j < 4u; j++) {
-        uint m = 4u * r + j;
-        if (m >= rows) continue;
-        float total = totals[j];
-        if ((flags & 1u) != 0u) total += bias_at(n0 + n);
-        if ((flags & 2u) != 0u) total += y.values[m * y_stride + n0 + n];
-        y.values[m * y_stride + n0 + n] = total;
+    for (uint m = 0u; m < M_TILE; m++) part[m][tid] = acc[m];
+    barrier();
+    // a thread to a row of an output: the wave's WAVE_OUTPUTS outputs by M_TILE rows
+    uint rr = tid / M_TILE;
+    uint m = tid % M_TILE;
+    uint nn = gl_WorkGroupID.x * WAVE_OUTPUTS + rr;
+    if (m < rows && nn < outputs) {
+        float total = 0.0;
+        for (uint i = 0u; i < LANES; i++) total += part[m][rr * LANES + i];
+        if ((flags & 1u) != 0u) total += bias_at(nn);
+        if ((flags & 2u) != 0u) total += y.values[m * y_stride + nn];
+        y.values[m * y_stride + nn] = total;
     }
 }
 

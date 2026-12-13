@@ -403,6 +403,22 @@ def test_the_float_helpers_are_one_copy() -> None:
 
 
 @requires_vulkan
+@pytest.mark.parametrize("device_local", [False, True], ids=["mapped", "device-memory"])
+def test_a_buffer_s_bytes_come_back_as_they_went(device, device_local: bool):
+    """More than a staging buffer's worth, in each kind of buffer: one the host maps, and one in
+    device memory, which goes through the staging buffer a piece at a time, the same memory
+    written by the GPU and read by the host over again. The staging buffer, and on an integrated
+    GPU a mapped one, is memory the host caches: each piece after the first asks whether the host
+    sees what the GPU wrote into what it had just read."""
+    rng = np.random.default_rng(3)
+    data = rng.integers(0, 2**32, 9_000_000, dtype=np.uint32)  # 36 MB, over a staging buffer's 32
+    buffer = device.buffer(data.nbytes, device_local=device_local)
+    for sent in (data, data[::-1]):
+        buffer.write(sent)
+        assert (buffer.read(np.empty_like(data)) == sent).all()
+
+
+@requires_vulkan
 def test_a_godot_project_is_given_what_it_needs(device, equations, tmp_path: Path) -> None:
     """For a Godot project: the SPIR-V of every shader as it was built, the curve axis exactly as
     the equations upload it to a device, since a script doing double arithmetic could not be held
@@ -513,10 +529,10 @@ def test_the_model_is_torch_with_its_decoded_weights(device, tiny_archives, refe
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
 
 
-# (inputs, outputs): sizes that end inside a tile and across many; widths whose last weights a
-# token's kernel reads a word at a time (four past a multiple of eight, two past it, and under
-# eight), and rows of one, three and five of its steps where it asks for four at a time; and
-# fewer outputs than a wave of it takes, where a bias has an odd number of halves
+# (inputs, outputs): sizes that end inside a wave's four outputs and across many; widths whose
+# last weights are read a word at a time (four past a multiple of eight, two past it, and under
+# eight), and rows of one, three and five steps where four are asked for at a time; and fewer
+# outputs than a wave takes, where a bias has an odd number of halves
 MATRIX_CASES = [(64, 64), (128, 64), (64, 128), (100, 70), (64, 130), (66, 130), (192, 1536), (1536, 192), (12, 6), (4, 2), (6, 5), (384, 6), (640, 6)]
 
 
@@ -524,9 +540,9 @@ MATRIX_CASES = [(64, 64), (128, 64), (64, 128), (100, 70), (64, 130), (66, 130),
 @pytest.mark.parametrize("kernel", ["linear", "linear16"])
 def test_a_layer_s_matrix_multiplies_as_numpy_does(device, kernel: str):
     """y = x W^T + bias + residual from float16 weights, the residual being what y holds coming
-    in: a token in the first row, four outputs to a wave of the kernel's threads, and a chunk of
-    sixteen rows at once in the wide shader, 64 outputs to a workgroup, over the rows there are
-    and no more: a prompt's last chunk holds few, and the rest keep what they held."""
+    in: a token in the first row, and a chunk of sixteen rows at once in the wide shader, four
+    outputs to a wave of the kernel's threads in both, over the rows there are and no more: a
+    prompt's last chunk holds few, and the rest keep what they held."""
     rng = np.random.default_rng(0)
     params = device.buffer(32)
     none = device.buffer(16)
@@ -548,7 +564,7 @@ def test_a_layer_s_matrix_multiplies_as_numpy_does(device, kernel: str):
                 kernel,
                 (params, x_b, w_b, y_b, bias_b, none),
                 {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 0, "per_row": 0},
-                x=(outputs + 63) // 64 if kernel == "linear16" else (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
+                x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
             )
             device.submit()
             want = residual.copy()

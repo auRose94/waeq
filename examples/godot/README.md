@@ -89,13 +89,13 @@ them: a slower token, for a device that holds little more than the archive.
 | Qwen2.5-1.5B, an AMD Radeon 8060S | `weights` | `equations` |
 |---|---|---|
 | float16 held apart from the archive | 3.09 GB | 0.47 GB (the embedding) |
-| PCHIP 6-bit, 1.21 GB archive | 18 ms a token | 66 ms a token |
-| entropy-coded levels, 4-bit, 0.78 GB archive | 18 ms a token | 1.2 s a token |
+| PCHIP 6-bit, 1.21 GB archive | 17 ms a token | 65 to 70 ms a token |
+| entropy-coded levels, 4-bit, 0.78 GB archive | 17 ms a token | 1.1 s a token |
 
 Both give the tokens `waeq.shader` gives in Python, token for token, greedy and sampled. On
 Qwen2.5-1.5B-Instruct, Qwen3-0.6B and SmolLM2-360M-Instruct a prompt's logits are Python's to
-within 6e-5, 6e-5 and 2e-3 of values as large as 23, under either residency, on prompts of a few
-tokens and of two chunks; on a small model of each dense family, to within 3e-7, of each mixture
+within 2e-5, 2e-5 and 3e-3 of values as large as 23, under either residency, on prompts of a few
+tokens and of two chunks; on a small model of each dense family, to within 2e-7, of each mixture
 of experts, to within 4e-6, and of Qwen3.5, its mixture and its checkpoint under a vision tower,
 to within 2e-7. The entropy decoder is slow under `equations` for a reason of its own: a segment
 of its stream is 64 pages long and one thread's work, and the bit loop waits on itself.

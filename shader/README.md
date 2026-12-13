@@ -11,24 +11,25 @@ On Qwen2.5-1.5B-Instruct, on an AMD Radeon 8060S:
 | | `weights` | `equations` |
 |---|---|---|
 | float16 the device holds apart from the archive | 3.09 GB | 0.47 GB, the embedding |
-| PCHIP 6-bit, a 1.21 GB archive | 16 to 17 ms a token | 64 ms a token |
+| PCHIP 6-bit, a 1.21 GB archive | 16 to 17 ms a token | 64 to 70 ms a token |
 | entropy-coded levels, 4-bit, a 0.78 GB archive | 16 to 17 ms a token | 1.1 s a token |
-| loading: payload uploaded, equations evaluated | 0.4 to 0.8 s | 0.6 to 3.8 s |
+| loading: payload uploaded, equations evaluated | 0.4 to 0.7 s | 0.5 to 3.6 s |
 
 `weights` evaluates every page equation once at load and a token reads float16: 57 to 62 tokens a
-second, and a token sampled from the 40 most likely costs the same. `equations` keeps each layer's
-tensors off the device and evaluates them into scratch by every token: a model that takes little
-more room than the file it came in, at 16 tokens a second. The spread in a token's time is the
-device's clock state between runs, not a difference in the work.
+second, and a token sampled from the 40 most likely costs the same. A prompt goes in 16 rows at a
+time, at 18 ms a chunk. `equations` keeps each layer's tensors off the device and evaluates them
+into scratch by every token: a model that takes little more room than the file it came in, at 14
+to 16 tokens a second. The spread in a token's time is the device's clock state between runs,
+not a difference in the work.
 
 Against torch in float32 on the weights the device decoded, the logits of a prompt are within
-4.2e-4 of values as large as 22 on the PCHIP archive and within 1e-4 on the entropy-coded one,
+1e-4 of values as large as 22 on the PCHIP archive and within 4e-5 on the entropy-coded one,
 and 64 greedy tokens are the same on both. Forty tensors of each archive, sampled across the
 layers, are the Python decoders' to the bit.
 
 Two smaller models run the same way. Qwen3-0.6B normalises its queries and keys, which the 1.5B
-does not: 1.5 GB held, 89 tokens a second under `weights` and 39 under `equations`, logits within
-9e-5 of torch's. SmolLM2-360M-Instruct holds 0.72 GB and does 214 tokens a second, within 3e-4.
+does not: 1.5 GB held, 11 to 12 ms a token under `weights` and 26 to 28 under `equations`, logits
+within 9e-5 of torch's. SmolLM2-360M-Instruct holds 0.72 GB and does 5 ms a token, within 3e-4.
 Both give torch's 64 greedy tokens.
 
 ## Running it
@@ -245,7 +246,11 @@ passed until something larger ran.
   of the push block's members, which a dispatch is packed by, so it is left off, and the driver
   optimises when it builds the pipeline. It does not do everything, and a kernel has to ask for
   what it wants: the token's matrix kernel streams at memory speed because a lane asks for four
-  steps of its words up front, into an array in registers, and uses them from there.
+  steps of its words up front, into an array in registers, and uses them from there. A chunk's
+  asks for four rows of x the same way, and for the same reason guards nothing it reads in its
+  loop: asked at every read, whether the row was one the chunk held, each read became a branch,
+  every load recorded before a branch is waited on, and the kernel read the matrix at 60 GB/s. A
+  row past those the chunk holds reads the last one's x, and is never written.
 
 </details>
 
@@ -263,12 +268,20 @@ passed until something larger ran.
   same bytes are 13.1 ms a token, 76 tokens a second: what is left to a token's kernels is 2 ms,
   most of it in those narrow matrices. The kernel was one workgroup of 256 threads to 64 outputs,
   staging the matrix through shared memory, and did 84 to 104 GB/s.
-- **A prompt goes in 16 rows at a time, at 81 ms a chunk for the 1.5B**, whatever the chunk
-  holds, and that kernel kept the shape the token's kernel has left: a workgroup of 256 threads
-  to 64 outputs, staging a tile of the matrix through shared memory behind two barriers. It reads
-  the matrices at 23 to 48 GB/s and the head at 70, a fifth of the memory's speed at its best and
-  a tenth at its worst, so a chunk takes 81 ms where its bytes, read once at the memory's speed,
-  are 13: a prompt of 80 tokens waits 0.4 s for 0.07 s of reading.
+- **A prompt goes in 16 rows at a time, at 18 ms a chunk for the 1.5B**, whatever the chunk
+  holds: four times faster than the kernel it had, and still short of the memory. It is the
+  token's kernel with sixteen rows of x against each weight, a lane asking for four rows into
+  registers as it uses the last four. It reads the large matrices at 160 to 170 GB/s where a
+  token's kernel reads them at 210, and the narrow ones take 2.3 ms and the head 2.3 more. At
+  the streaming speed a chunk's bytes are 13 ms. The kernel it had gave 64 outputs to a
+  workgroup of 256 threads and staged a tile of the matrix through shared memory behind two
+  barriers: too few waves for the narrow matrices, 23 to 48 GB/s on the large ones, and 81 ms.
+- **What the host read back came slowly.** A buffer's memory was mapped uncached, and 64 MB
+  came back in 313 ms, at 215 MB/s: a prompt's logits took three times as long to read as to
+  compute. The staging buffer, and on an integrated GPU every buffer the host maps, now take
+  the memory the host caches where the device has one, and 64 MB comes back in 2.5 ms. On a
+  discrete GPU a mapped buffer keeps the device's own memory first, since a step under
+  `equations` reads the whole archive from one.
 - **The entropy decoder gives one thread to a segment of 64 pages.** A thread's bit loop waits on
   itself, a tensor of a few thousand pages is a few tens of threads, and a step under `equations`
   is 28 layers of that in sequence: 1.1 s a token. Alongside other tensors, as at load, it is
@@ -297,11 +310,14 @@ PYTHONPATH=src python3 -m pytest tests/test_shader.py tests/test_shader_rope.py 
 
 They run on every device the host can open and skip themselves where there is none; the CI runs
 them on lavapipe, Mesa's software Vulkan, and checks first that a device is there to run them on.
-The decoders are held to the Python decoders' bits, both matrix kernels to NumPy, the selecting
-one to an einsum over the expert each slot chose, the router to NumPy in six of its shapes and on
+The decoders are held to the Python decoders' bits, both matrix kernels to NumPy, a chunk of
+sixteen rows among them over the rows there are, the selecting one to an einsum over the expert
+each slot chose, the router to NumPy in six of its shapes and on
 ties, the mixture's sum in its three, the sampler on fixed logits to the shares it should draw,
 and the model to torch in float32 on six residency and codec combinations, with every prompt from
-one token to a chunk and a ragged tail. Qwen3.5's kernels are each held to a reference in double:
+one token to a chunk and a ragged tail. A buffer's bytes come back as they went in each kind of
+buffer, past what the staging buffer holds at a time. Qwen3.5's kernels are each held to a
+reference in double:
 the convolution over a chunk and the state it leaves, the delta rule over a chunk and then a token
 with the state it leaves, the gated norm, the gate, and a norm that adds one to its gain.
 

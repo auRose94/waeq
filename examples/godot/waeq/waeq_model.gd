@@ -47,7 +47,7 @@ extends RefCounted
 ## nothing the one before it wrote: these are left to run alongside what was recorded before.
 
 const ROWS := 16
-## The outputs a token's matrix kernel gives a wave of 64 threads.
+## The outputs a matrix kernel gives a wave of 64 threads, a token's and a chunk's alike.
 const WAVE_OUTPUTS := 4
 const GENERATED := "res://waeq/generated"
 const DEFAULT_POSITIONS := 4096
@@ -1119,9 +1119,8 @@ func _matrix(
 		kernel,
 		[params, x, matrix, y, _w(bias), _chosen],
 		[inputs, outputs, inputs, outputs, flags, select, per_row],
-		# a chunk's kernel gives 64 outputs to a workgroup of 256 threads, and a token's WAVE_OUTPUTS
-		# to a wave of 64
-		(outputs + 63) / 64 if kernel == "linear16" else (outputs + WAVE_OUTPUTS - 1) / WAVE_OUTPUTS,
+		# a wave of 64 threads takes WAVE_OUTPUTS outputs, a token's kernel and a chunk's alike
+		(outputs + WAVE_OUTPUTS - 1) / WAVE_OUTPUTS,
 		groups
 	)
 
