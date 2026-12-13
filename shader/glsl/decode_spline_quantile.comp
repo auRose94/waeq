@@ -34,6 +34,7 @@ layout(push_constant) uniform Push {
     uint x_at;        // byte of the first knot position, float32, every page's
     uint y_at;        // byte of the first page's knot values, float16 `knots` a page
     uint idx_at;      // byte of the first packed coordinate
+    uint out_at;      // byte of the first weight's word in the output
 };
 
 const uint MAX_KNOTS = 16u;
@@ -146,5 +147,5 @@ void main() {
     }
     barrier();
     for (uint w = tid; w < (page_len + 1u) / 2u; w += 64u)
-        out_weights.words[(page * page_len >> 1) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16);
+        out_weights.words[(out_at >> 2u) + (page * page_len >> 1) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16);
 }

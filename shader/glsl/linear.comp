@@ -3,7 +3,9 @@
 #include "waeq_float.glsl"
 
 // y = x W^T, with a bias and a residual as asked: a decoder layer's matrix in one of its two
-// shapes. M_TILE is 1 for a token, where the matrix is read once, and 16 for a chunk of a
+// shapes. The residual is what y holds already, read through y's own binding and added where
+// it was: a second binding of one buffer, read-only and writable at once, is undefined in
+// Vulkan, and a device may then read what was written. M_TILE is 1 for a token, where the matrix is read once, and 16 for a chunk of a
 // prompt, where every weight is used 16 times and goes to shared memory as float32.
 //
 // A workgroup of 256 threads takes 64 columns of W, which is 64 outputs, and walks the row of W
@@ -14,6 +16,9 @@
 // A token: 64 outputs need 64 threads and there are 256, so each output is summed in four parts
 // over the tiles and the parts are added in order. A chunk: a thread takes one output and four
 // rows of x, and every weight it reads multiplies four activations.
+//
+// Where `select` is not 0, the matrix is one expert's out of many kept side by side, and each
+// row of y is a slot: it reads the expert its slot chose, and the row of x its slot belongs to.
 
 layout(local_size_x = 256) in;
 
@@ -22,23 +27,27 @@ layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
 layout(std430, binding = 2) readonly buffer Matrix { uint words[]; } w;  // float16, two to a word, a row `inputs` wide
 layout(std430, binding = 3) buffer Output { float values[]; } y;
 layout(std430, binding = 4) readonly buffer Bias { uint words[]; } bias;  // float16, one an output
-layout(std430, binding = 5) readonly buffer Residual { float values[]; } residual;
+layout(std430, binding = 5) readonly buffer Chosen { uint values[]; } chosen;  // [a slot] the expert whose matrix it reads
 
 layout(push_constant) uniform Push {
     uint inputs;   // K: a row of W
     uint outputs;  // N: a column of W, a row of y
     uint x_stride;  // floats from one row of x to the next
     uint y_stride;  // floats from one row of y to the next
-    uint flags;  // 1: add the bias; 2: add the residual, which may be y's own place
+    uint flags;  // 1: add the bias; 2: add the residual, which is what y holds already
+    uint select;  // an expert's matrix in words, where each slot reads the one it chose; 0 for none
+    uint per_row;  // the slots a row of x has when it selects
 };
 
 const uint N_TILE = 64u;
 const uint K_TILE = 64u;
 
+uint base;  // where the matrix begins: an expert's where it selects
+
 // One weight of the matrix, 0 beyond its edges: an output or an input the tensor does not have.
 float weight_at(uint n, uint k) {
     if (n >= outputs || k >= inputs) return 0.0;
-    return half_of(w.words[n * (inputs / 2u) + (k >> 1u)], k & 1u);
+    return half_of(w.words[base + n * (inputs / 2u) + (k >> 1u)], k & 1u);
 }
 
 float bias_at(uint n) {
@@ -90,7 +99,7 @@ void main() {
         if (m >= rows) continue;
         float total = totals[j];
         if ((flags & 1u) != 0u) total += bias_at(n0 + n);
-        if ((flags & 2u) != 0u) total += residual.values[m * y_stride + n0 + n];
+        if ((flags & 2u) != 0u) total += y.values[m * y_stride + n0 + n];
         y.values[m * y_stride + n0 + n] = total;
     }
 }
@@ -105,24 +114,32 @@ void main() {
     uint n = tid / 4u;   // the output this thread works on
     uint part = tid % 4u;  // and which quarter of every tile it takes
     uint n0 = gl_WorkGroupID.x * N_TILE;
+    uint m = gl_WorkGroupID.y;  // a row of y: a token's, or a slot where the kernel selects
+    if (select != 0u && m >= params.values[1] * per_row) return;  // past the slots there are
+    // the matrix of the expert this slot chose, and the row of x its slot belongs to
+    base = select != 0u ? chosen.values[m] * select : 0u;
+    uint x_row = select != 0u ? m / per_row : m;
     float acc = 0.0;
-    for (uint k0 = 0; k0 < inputs; k0 += K_TILE) {
+    for (uint k0 = 0u; k0 < inputs; k0 += K_TILE) {
         // the tile of the matrix as its words: 16 rows a pass, four passes, two words a thread
         uint row = tid / 16u;
         uint c = tid % 16u;
-        for (uint pass = 0; pass < 4u; pass++) {
+        for (uint pass = 0u; pass < 4u; pass++) {
             uint nn = row + 16u * pass;
-            for (uint j = 0; j < 2u; j++) {
+            for (uint j = 0u; j < 2u; j++) {
                 uint k = k0 + 4u * c + 2u * j;
-                s_packed[nn][2u * c + j] = n0 + nn < outputs && k < inputs ? w.words[(n0 + nn) * (inputs / 2u) + k / 2u] : 0u;
+                s_packed[nn][2u * c + j] = n0 + nn < outputs && k < inputs ? w.words[base + (n0 + nn) * (inputs / 2u) + k / 2u] : 0u;
             }
         }
-        // the token's inputs: four a thread, from the first sixteen; past the row's end, zero
+        // the row's inputs: four a thread, from the first sixteen; past the row's end, zero
         if (tid < 16u) {
-            for (uint j = 0; j < 4u; j++) s_x[4u * tid + j] = k0 + 4u * tid + j < inputs ? x.values[k0 + 4u * tid + j] : 0.0;
+            for (uint j = 0u; j < 4u; j++) {
+                uint k = k0 + 4u * tid + j;
+                s_x[4u * tid + j] = k < inputs ? x.values[x_row * x_stride + k] : 0.0;
+            }
         }
         barrier();
-        for (uint i = 0; i < 8u; i++) {
+        for (uint i = 0u; i < 8u; i++) {
             uint k = 2u * (part * 8u + i);
             acc += dot(vec2(s_x[k], s_x[k + 1u]), unpackHalf2x16(s_packed[n][part * 8u + i]));
         }
@@ -133,8 +150,8 @@ void main() {
     if (part == 0u && n0 + n < outputs) {
         float total = ((s_part[n][0u] + s_part[n][1u]) + s_part[n][2u]) + s_part[n][3u];
         if ((flags & 1u) != 0u) total += bias_at(n0 + n);
-        if ((flags & 2u) != 0u) total += residual.values[n0 + n];
-        y.values[n0 + n] = total;
+        if ((flags & 2u) != 0u) total += y.values[m * y_stride + n0 + n];
+        y.values[m * y_stride + n0 + n] = total;
     }
 }
 #endif

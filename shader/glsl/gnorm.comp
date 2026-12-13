@@ -1,0 +1,47 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// The norm a linear-attention layer's output goes under: an RMSNorm over a head's coordinates,
+// by its gain, under a gate of the layer's own: normed * gain * silu(gate). A workgroup takes a
+// head of one row and sums it in a fixed order: each thread over its share, then a tree. The
+// gate is a coordinate of the same head, in a buffer of its own.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Input { float values[]; } x;  // [rows][value_width]
+layout(std430, binding = 2) readonly buffer Gate { float values[]; } z;  // [rows][value_width]
+layout(std430, binding = 3) readonly buffer Gain { uint words[]; } gain;  // float16, one a value coordinate
+layout(std430, binding = 4) buffer Output { float values[]; } y;  // [rows][value_width]
+
+layout(push_constant) uniform Push {
+    uint width;  // a head's coordinates
+    uint stride;  // floats from one head to the next
+    uint eps_bits;  // the epsilon, as the bits of a float
+};
+
+shared float s_sum[64];
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationIndex;
+    if (m >= params.values[1]) return;
+    uint at = m * stride + gl_WorkGroupID.x * width;
+    float total = 0.0;
+    for (uint i = tid; i < width; i += 64u) {
+        float v = x.values[at + i];
+        total += v * v;
+    }
+    s_sum[tid] = total;
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+    }
+    barrier();
+    float scale = exact_div(1.0, sqrt(s_sum[0] / float(width) + uintBitsToFloat(eps_bits)));
+    for (uint i = tid; i < width; i += 64u) {
+        float g = z.values[at + i];
+        y.values[at + i] = half_of(gain.words[i >> 1u], i & 1u) * (x.values[at + i] * scale) * (g / (1.0 + exp(-g)));
+    }
+}

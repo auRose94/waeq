@@ -50,9 +50,10 @@ def _prefill_and_decode(lm: ShaderCausalLM, ids: list[int], counts: tuple[int, i
     return max(seconds[0] - counts[0] * a_token, 0.0), a_token
 
 
-def _device_weights(lm: ShaderCausalLM) -> dict[str, torch.Tensor]:
+def _device_weights(lm: ShaderCausalLM, torch_names: set[str] | None = None) -> dict[str, torch.Tensor]:
     """Every tensor as the device holds it, float16: read back from its buffer, or from the
-    payload where it lies as plain float16."""
+    payload where it lies as plain float16. A layer's experts are held side by side, and come
+    back stacked as torch names them (`torch_names`), or a tensor an expert where it names them so."""
     state = {}
     for name, tensor in lm._tensors.items():
         numel = 1
@@ -64,18 +65,45 @@ def _device_weights(lm: ShaderCausalLM) -> dict[str, torch.Tensor]:
             words = np.empty((numel + 1) // 2, np.uint32)
             lm.payload.read(words.view(np.uint8), tensor.resident[1])
             array = words.view(np.uint16)[:numel].view(np.float16).reshape(tensor.data.shape)
-        state[name] = torch.from_numpy(np.ascontiguousarray(array))
+        state[lm._names.get(name, name)] = torch.from_numpy(np.ascontiguousarray(array))
+    for layer, held in enumerate(lm._expert_weights):
+        if held is None:
+            continue
+        experts = lm.shape.experts[layer]
+        count, width, hidden = experts.count, experts.intermediate, lm.shape.hidden
+        # the tree the layer is under, as the checkpoint names it
+        at = lm._names.get(f"layers.{layer}.mlp.experts.0.gate_proj.weight").rsplit(".mlp.", 1)[0]
+
+        def read(buffer: Buffer, rows: int, cols: int) -> torch.Tensor:
+            words = np.empty(count * rows * cols // 2, np.uint32)
+            buffer.read(words)
+            return torch.from_numpy(np.ascontiguousarray(words.view(np.uint16)[: count * rows * cols].view(np.float16).reshape(count, rows, cols)))
+
+        feed, out = read(held[0], 2 * width, hidden), read(held[1], hidden, width)
+        for end in ("", ".weight"):  # transformers names the two stacks with or without what every other tensor has
+            if torch_names is None or f"{at}.mlp.experts.gate_up_proj{end}" in torch_names:
+                state[f"{at}.mlp.experts.gate_up_proj{end}"], state[f"{at}.mlp.experts.down_proj{end}"] = feed, out
+                break
+        else:
+            for index in range(count):
+                for part, rows in (("gate", feed[index, :width]), ("up", feed[index, width:]), ("down", out[index])):
+                    state[f"{at}.mlp.experts.{index}.{part}_proj.weight"] = rows.clone()
     return state
 
 
 def _reference(lm: ShaderCausalLM, ids: list[int], tokens: int) -> dict[str, object]:
-    """torch in float32 on the device's own weights: how close the device's forward pass is."""
+    """torch in float32 on the device's own weights: how close the device's forward pass is.
+    Under `equations` no layer's weights are resident to read, so there is nothing to compare."""
+    if any(tensor.resident is None for tensor in lm._tensors.values()):
+        return {"against_torch": "not under equations: the layers hold no weights to read"}
     from transformers import AutoConfig, AutoModelForCausalLM
 
     config = AutoConfig.for_model(**lm.reader.manifest.model_config)
     net = AutoModelForCausalLM.from_config(config).float()
-    loaded = net.load_state_dict(_device_weights(lm), strict=False)
+    loaded = net.load_state_dict(_device_weights(lm, set(net.state_dict())), strict=False)
     net.eval()
+    # the runtime generates the tokens asked for: the reference must not stop at an end of text
+    net.generation_config.eos_token_id = None
     mine = lm.logits(ids)
     with torch.no_grad():
         want = net(torch.tensor([ids])).logits[0].numpy()
@@ -112,7 +140,9 @@ def main() -> None:
                     tokenizer = lm.tokenizer()
                 ids = tokenizer(args.prompt)["input_ids"]
                 s = lm.shape
-                print(f"{lm}: {s.heads} heads over {s.kv_heads}, head {s.head_dim}, intermediate {s.intermediate}")
+                routed = [e for e in s.experts if e is not None]
+                experts = f", {len(routed)} layers of {routed[0].count} experts, {routed[0].taken} a token" if routed else ""
+                print(f"{lm}: {s.heads} heads over {s.kv_heads}, head {s.head_dim}, intermediate {s.intermediate}{experts}")
                 print(f"  loaded in {load:.2f} s: archive {lm.payload.size / 1e6:.0f} MB, float16 held {lm.weights_bytes / 1e6:.0f} MB")
                 print(f"  a decode step is {lm.device.batch_length_in(2)} dispatches")
                 prefill, a_token = _prefill_and_decode(lm, ids, (max(args.tokens // 4, 1), args.tokens), **sampling)

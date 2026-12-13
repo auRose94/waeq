@@ -1,0 +1,36 @@
+#version 450
+
+// What the experts made of a row, each under its weight, with the shared expert's and the
+// residual: the MLP of a layer of a mixture of experts. A workgroup takes a row, 64 coordinates
+// at a time.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Inputs { float values[]; } inputs;  // [rows * taken][hidden], a slot an expert
+layout(std430, binding = 2) readonly buffer Weights { float values[]; } routing;  // [rows][taken]
+layout(std430, binding = 3) readonly buffer Shared { float values[]; } shared_out;  // [rows][hidden]
+layout(std430, binding = 4) readonly buffer SharedScale { float values[]; } shared_scale;  // [rows], where the shared expert is gated
+layout(std430, binding = 5) buffer Output { float values[]; } y;  // [rows][hidden]: the residual as it comes in, read through this binding
+
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint taken;  // the experts a row went to, so its slots in a row of inputs
+    uint flags;  // 1: a shared expert is added; 2: under the sigmoid of its scale
+};
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= params.values[1]) return;
+    uint o = gl_GlobalInvocationID.x;
+    if (o >= hidden) return;
+    float total = y.values[m * hidden + o];
+    for (uint j = 0u; j < taken; j++)
+        total += routing.values[m * taken + j] * inputs.values[(m * taken + j) * hidden + o];
+    if ((flags & 1u) != 0u) {
+        float scale = 1.0;
+        if ((flags & 2u) != 0u) scale = 1.0 / (1.0 + exp(-shared_scale.values[m]));
+        total += scale * shared_out.values[m * hidden + o];
+    }
+    y.values[m * hidden + o] = total;
+}

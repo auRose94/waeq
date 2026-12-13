@@ -1,0 +1,29 @@
+#version 450
+
+// Rows out of the middle of a buffer: `width` floats of each of the rows of the source, from
+// `skip` floats into the row, written side by side into the target.
+//
+// A family that fuses its matrices keeps the keys and the values of a row after its queries, and
+// the up of a row after its gate. A host that binds a buffer at an offset into it reads them where
+// they lie; one that binds whole buffers, as a game engine does, reads them through this first.
+// Both runtimes of waeq go through it, so that they dispatch the same kernels in the same order.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Source { float values[]; } source;
+layout(std430, binding = 2) buffer Target { float values[]; } target;
+
+layout(push_constant) uniform Push {
+    uint width;  // the floats a row of the target holds
+    uint stride;  // floats from one row of the source to the next
+    uint skip;  // the floats before the first of a row that belong to the target
+};
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationIndex;
+    if (m >= params.values[1]) return;
+    for (uint i = gl_GlobalInvocationID.x; i < width; i += gl_WorkGroupSize.x * gl_NumWorkGroups.x)
+        target.values[m * width + i] = source.values[m * stride + skip + i];
+}

@@ -59,4 +59,6 @@ jobs:
         run: python -c "from waeq.shader.vk import devices; print(devices()); exit(0 if devices() else 1)"
 
       - name: Run the shader tests
-        run: pytest -v tests/test_shader.py
+        # the last file holds the Godot side of the tokenizer: its tables are tested here, and
+        # what needs Godot itself skips where it is not installed
+        run: pytest -v tests/test_shader.py tests/test_shader_rope.py tests/test_shader_models.py tests/test_shader_godot.py

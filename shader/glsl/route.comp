@@ -1,0 +1,186 @@
+#version 450
+
+// The router of a mixture of experts: a workgroup takes a row, and says which experts it goes
+// to and with what weight.
+//
+// A score is its logit's sigmoid, or its share of a softmax over them all. Where the file keeps
+// a correction for the choosing, GLM's, it is added to choose by and left out of the weight. The
+// experts may come in groups, where a group's score is its two largest to choose by added, and
+// only the best `keep` groups are chosen from. The `taken` largest are taken, the least index
+// first where two are equal, and their weights are their scores, shared out among them where the
+// model does so, times its scale.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Logits { float values[]; } logits;  // [rows][experts]
+layout(std430, binding = 2) readonly buffer Correction { float values[]; } correction;  // [experts]
+layout(std430, binding = 3) buffer Chosen { uint values[]; } chosen;  // [rows][taken]
+layout(std430, binding = 4) buffer Weights { float values[]; } routing;  // [rows][taken]
+
+layout(push_constant) uniform Push {
+    uint experts;
+    uint taken;  // the experts a token goes to
+    uint flags;  // 1: a score is its logit's sigmoid; 2: the scores are shared out among the chosen; 4: with an epsilon
+    uint groups;  // the experts come in so many groups, where more than one
+    uint keep;  // and only the best so many are chosen from
+    uint scale_bits;  // what a weight is multiplied by, as the bits of a float
+};
+
+const uint MOST = 1024u;  // the experts a layer may have
+
+shared float s_reduce[64];
+shared uint s_index[64];
+shared float s_score[MOST];
+shared float s_choice[MOST];
+shared float s_group[64];
+shared float s_kept[64];
+shared float s_pick[64];
+shared uint s_pick_index[64];
+
+// As a constant expression: -1.0 / 0.0 is refused by the compiler.
+#define NEG_INFINITY uintBitsToFloat(0xFF800000u)
+
+// The largest of the 64, each with its index, the least index where two are equal: left in
+// thread 0's slots.
+void reduce_best() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < stride) {
+            uint tid = gl_LocalInvocationIndex;
+            float value = s_reduce[tid + stride];
+            uint index = s_index[tid + stride];
+            if (value > s_reduce[tid] || (value == s_reduce[tid] && index < s_index[tid])) {
+                s_reduce[tid] = value;
+                s_index[tid] = index;
+            }
+        }
+    }
+    barrier();
+}
+
+void reduce_max() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < stride)
+            s_reduce[gl_LocalInvocationIndex] = max(s_reduce[gl_LocalInvocationIndex], s_reduce[gl_LocalInvocationIndex + stride]);
+    }
+    barrier();
+}
+
+void reduce_sum() {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < stride)
+            s_reduce[gl_LocalInvocationIndex] += s_reduce[gl_LocalInvocationIndex + stride];
+    }
+    barrier();
+}
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationIndex;
+    if (m >= params.values[1]) return;
+    uint at = m * experts;
+    bool sigmoid = (flags & 1u) != 0u;
+
+    // the scores, and what is chosen by
+    if (sigmoid) {
+        for (uint e = tid; e < experts; e += 64u) {
+            float score = 1.0 / (1.0 + exp(-logits.values[at + e]));
+            s_score[e] = score;
+            s_choice[e] = score + correction.values[e];
+        }
+    } else {
+        float top = NEG_INFINITY;
+        for (uint e = tid; e < experts; e += 64u) top = max(top, logits.values[at + e]);
+        s_reduce[tid] = top;
+        reduce_max();
+        top = s_reduce[0];
+        barrier();  // every thread has the largest logit before a slot is written over
+        float total = 0.0;
+        for (uint e = tid; e < experts; e += 64u) {
+            float score = exp(logits.values[at + e] - top);
+            s_score[e] = score;
+            total += score;
+        }
+        s_reduce[tid] = total;
+        reduce_sum();
+        total = s_reduce[0];
+        barrier();
+        for (uint e = tid; e < experts; e += 64u) {
+            s_score[e] /= total;
+            s_choice[e] = s_score[e] + correction.values[e];
+        }
+    }
+    barrier();
+
+    // only the best groups are chosen from
+    if (groups > 1u) {
+        uint width = experts / groups;
+        for (uint g = tid; g < groups; g += 64u) {
+            float first = NEG_INFINITY;
+            float second = NEG_INFINITY;
+            for (uint i = 0u; i < width; i++) {
+                float by = s_choice[g * width + i];
+                if (by > first) {
+                    second = first;
+                    first = by;
+                } else if (by > second) {
+                    second = by;
+                }
+            }
+            s_group[g] = first + second;
+        }
+        barrier();
+        if (tid == 0u) {
+            for (uint g = 0u; g < groups; g++) s_kept[g] = 0.0;
+            for (uint j = 0u; j < keep; j++) {
+                uint best = groups;
+                float top = NEG_INFINITY;
+                for (uint g = 0u; g < groups; g++) {
+                    if (s_kept[g] == 0.0 && s_group[g] > top) {
+                        top = s_group[g];
+                        best = g;
+                    }
+                }
+                if (best < groups) s_kept[best] = 1.0;
+            }
+        }
+        barrier();
+        for (uint e = tid; e < experts; e += 64u) {
+            if (s_kept[e / width] == 0.0) s_choice[e] = NEG_INFINITY;
+        }
+        barrier();
+    }
+
+    // the largest left, one at a time, and what they add up to
+    float total = 0.0;
+    for (uint j = 0u; j < taken; j++) {
+        s_reduce[tid] = NEG_INFINITY;
+        s_index[tid] = experts;
+        for (uint e = tid; e < experts; e += 64u) {
+            float by = s_choice[e];
+            if (by > s_reduce[tid] || (by == s_reduce[tid] && e < s_index[tid])) {
+                s_reduce[tid] = by;
+                s_index[tid] = e;
+            }
+        }
+        reduce_best();
+        if (tid == 0u) {
+            uint e = s_index[0];
+            s_pick[j] = s_score[e];
+            s_pick_index[j] = e;
+            s_choice[e] = NEG_INFINITY;  // taken: it is not chosen again
+        }
+        barrier();
+        total += s_pick[j];
+    }
+
+    if (tid < taken) {
+        float weight = s_pick[tid];
+        if ((flags & 2u) != 0u) weight /= total + ((flags & 4u) != 0u ? 1e-20 : 0.0);
+        routing.values[m * taken + tid] = weight * uintBitsToFloat(scale_bits);
+        chosen.values[m * taken + tid] = s_pick_index[tid];
+    }
+}

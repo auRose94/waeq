@@ -35,23 +35,44 @@ godot --path examples/godot -- --archive /path/to/model.waeq --go
 from disk, so it can sit anywhere, and nothing is imported into the project: a 1 GB model is a
 1 GB file, not a resource.
 
-Godot in headless mode has no rendering device, so this needs a window server. Two scripts run
-without one and print a `RESULT` line of JSON:
+Godot in headless mode has no rendering device, so the model needs a window server. Two scripts
+print a `RESULT` line of JSON:
 
 ```sh
-# the tokenizer of an archive against transformers' ids (headless)
-godot --headless --path examples/godot --script res://tests/tokenizer_check.gd -- --archive MODEL.waeq
-# the model: generates, and prints the ids, to compare with waeq's own runtime
+# the model, through the display: what it generates, or a prompt's logits with --logits
 godot --path examples/godot --script res://tests/run_model.gd -- --archive MODEL.waeq --tokens 32
+# the tokenizer, headless: against ids known to be right
+godot --headless --path examples/godot --script res://tests/tokenizer_check.gd -- --archive MODEL.waeq
 ```
+
+The tokenizer check holds an archive's tokenizer to the cases in `tests/tokenizer_cases.json`,
+which are Qwen2.5's; `--cases FILE` gives it others, with ids from transformers. The tests make
+their own for the models in a Hugging Face cache, and run Godot themselves:
+`PYTHONPATH=src python3 -m pytest tests/test_shader_godot.py`.
 
 ## What it does
 
-The model is the Llama family's: an RMSNorm, rotary attention with grouped queries and a gated
-MLP, which covers Llama, Mistral and Qwen2. Three lists of dispatches are made once at load: one
-for a chunk of a prompt (16 rows), one that also scores it, and one for a token. A token is its
-list over again, the last kernel advancing the position and putting the token it chose where the
-first kernel reads.
+The model is of the families `waeq.shader` runs from Python, Llama, Mistral, Qwen2 and Qwen3,
+SmolLM 2 and 3 and Phi-3, each as its config says it attends and turns
+([shader/README.md](../../shader/README.md)), and Qwen3-MoE, Qwen2-MoE, GLM's `Glm4Moe` and
+Flint-1.1, whose layers route each token among experts beside an expert every token goes to, with
+the learned logit a head that Flint has in its softmax. A mixture of experts is held as float16
+weights alone: under `equations` it is refused at `open`, with the reason in the log.
+
+Qwen3.5 runs too, with its mixture: three layers of four keep a linear attention, which holds what
+it has read in a state of its own, a buffer a layer for its convolution and one for its delta
+rule, emptied when a prompt begins; the fourth gates its attention output and turns a quarter of
+each head. A checkpoint of the family as released keeps its text under a vision tower, under
+`text_config` and `model.language_model`: the text is read through both, and the tower is left
+where it lies.
+
+One dense family is left out here: this script makes the tables of the default rotary position
+alone, and a model scaled another way, or with LongRoPE's, is refused at `open` with a message
+saying so. Any archive that is not run has its reason in the log, and `open` returns null.
+
+Three lists of dispatches are made once at load: one for a chunk of a prompt (16 rows), one that
+also scores it, and one for a token. A token is its list over again, the last kernel advancing the
+position and putting the token it chose where the first kernel reads.
 
 Under `weights` (the default) every page equation is evaluated at load and a token reads float16.
 Under `equations` each layer's tensors are evaluated into scratch by every token before it uses
@@ -63,18 +84,31 @@ them: a slower token, for a device that holds little more than the archive.
 | PCHIP 6-bit, 1.21 GB archive | 35 ms a token | 87 ms a token |
 | entropy-coded levels, 4-bit, 0.78 GB archive | 36 ms a token | 1.2 s a token |
 
-Both give the tokens `waeq.shader` gives in Python, token for token, greedy and sampled. The
-entropy decoder is slow under `equations` for a reason of its own: a segment of its stream is
-64 pages long and one thread's work, and the bit loop waits on itself.
+Both give the tokens `waeq.shader` gives in Python, token for token, greedy and sampled. On
+Qwen2.5-1.5B-Instruct, Qwen3-0.6B and SmolLM2-360M-Instruct a prompt's logits are Python's to
+within 2e-4, 6e-5 and 3e-3, under either residency, on prompts of one to 21 tokens; on a small
+model of each mixture of experts, to within 3e-6, and of Qwen3.5, its mixture and its checkpoint
+under a vision tower, to within 2e-7. The entropy decoder is slow under `equations`
+for a reason of its own: a segment of its stream is 64 pages long and one thread's work, and the
+bit loop waits on itself.
 
 ## What reads what
 
 - `waeq/waeq_model.gd`: the archive (header, manifest, arrays), the buffers, the three lists,
   the sampling. It is `src/waeq/shader/model.py` in GDScript, and where the two differ it is
-  because Godot binds whole buffers: the key and value caches are one a layer, and plain float16
-  tensors are copied out of the archive into buffers of their own.
-- `waeq/waeq_tokenizer.gd`: the byte-level BPE of Qwen2, GPT-2 and Llama 3 from the
-  `tokenizer.json` an archive bundles. Another kind of tokenizer leaves `model.tokenizer` null.
-- `waeq/generated/`: the SPIR-V of every shader and the curve axis, written by `build.sh`
-  (`waeq.shader.export`), and not kept in the repository.
+  because Godot binds whole buffers: the key and value caches are one a layer, a linear-attention
+  layer's two states are one a layer each, plain float16
+  tensors are copied out of the archive into buffers of their own, and a layer's experts are
+  decoded side by side into two buffers of their own, the decoders being told the byte to write
+  at. A router's correction comes back off the device into float32, which is how the router
+  reads it. A matrix a family fuses is cut into its pieces by the `slice` shader, here as in
+  Python.
+- `waeq/waeq_tokenizer.gd`: the byte-level BPE of Qwen, SmolLM, GPT-2 and Llama 3 from the
+  `tokenizer.json` an archive bundles, read as the tokenizers library reads it: merges written
+  either way, each kind of split, an NFC normaliser, the special tokens a template lays round a
+  prompt, and bytes a vocabulary never learnt. Another kind of tokenizer, or anything in a file
+  this does not know, leaves `model.tokenizer` null and says what in the log. A null character
+  cannot be in a Godot `String`, so none reaches it: the engine turns one into U+FFFD.
+- `waeq/generated/`: the SPIR-V of every shader, the curve axis and the tables NFC takes, written
+  by `build.sh` (`waeq.shader.export`), and not kept in the repository.
 - `main.tscn`: the window. Type, press Generate, and watch the tokens come.

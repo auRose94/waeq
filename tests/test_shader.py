@@ -10,6 +10,7 @@ its logits to within float32 noise, and its greedy tokens the same.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -29,9 +30,9 @@ from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.entropy import cell_indices, fit_levels
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
-from waeq.shader.decode import Equations, decode, of_basis, of_entry, weight_bytes, weights
-from waeq.shader.export import AXIS, SPIRV, axis_at, export_godot
-from waeq.shader.model import ShaderCausalLM, read_shape
+from waeq.shader.decode import Equations, PageData, decode, of_basis, of_blob, of_entry, weight_bytes, weights
+from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
+from waeq.shader.model import FULL, Layer, ROWS, ShaderCausalLM, prompt_chunks, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
@@ -246,6 +247,79 @@ def test_plain_float16_is_copied_to_the_bit(device, equations) -> None:
     assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
 
 
+@requires_vulkan
+@pytest.mark.parametrize("codec", ["passthrough", "spline_quantile", "quantile_curve", "entropy_levels"])
+def test_a_decode_writes_where_it_is_told(device, equations, codec: str) -> None:
+    """A tensor decoded into a larger buffer at a byte of its own, as a layer's experts are into
+    one buffer side by side: the Python decoder's weights land there, to the bit, and the words
+    around them are as they were."""
+    tensor = _tensors()["gaussian"][:70]  # whole pages: nothing of a last one is padded
+    config = CodecConfig(codec=codec, bits=4, code_bits=4.0, page_size=512)
+    blob = encode_entropy_levels("w", tensor, config) if codec == "entropy_levels" else encode_tensor("w", tensor, config)
+    raw, data = of_blob(blob)
+    payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+    payload.write(raw)
+    at = 4096
+    room = device.buffer(at + weight_bytes(data) + 256)
+    guard = np.full(room.size // 4, 0xDEADBEEF, np.uint32)
+    room.write(guard)
+    device.begin()
+    equations.decode(payload, data, out=(room, at))
+    device.submit()
+    words = room.read(np.empty(guard.size, np.uint32))
+    expected = decode_tensor(blob, dtype=torch.float16).numpy().reshape(-1).view(np.uint16)
+    assert np.array_equal(words[at // 4 :].view(np.uint16)[: expected.size], expected)
+    after = at // 4 + expected.size // 2
+    assert np.array_equal(words[: at // 4], guard[: at // 4]) and np.array_equal(words[after:], guard[after:])
+
+
+@requires_vulkan
+@pytest.mark.parametrize("codec", ["passthrough", "spline_quantile", "quantile_curve", "entropy_levels"])
+def test_a_tensor_past_what_a_binding_reaches_is_decoded(device, codec: str) -> None:
+    """An archive larger than a binding reaches: a tensor's pages are read from a binding that
+    begins before its first array, wherever in the archive the tensor lies. The reach is made
+    small here, as a few GiB of a device are to an archive that is larger."""
+    tensor = _tensors()["gaussian"][:70]
+    config = CodecConfig(codec=codec, bits=4, code_bits=4.0, page_size=512)
+    blob = encode_entropy_levels("w", tensor, config) if codec == "entropy_levels" else encode_tensor("w", tensor, config)
+    raw, data = of_blob(blob)
+    expected = decode_tensor(blob, dtype=torch.float16).numpy().reshape(-1).view(np.uint16)
+    far = 400_000  # where the tensor lies in the archive, well past the reach
+    payload = device.buffer(far + len(raw) + 256)
+    payload.write(raw, offset=far)
+    placed = replace(data, arrays={name: at + far for name, at in data.arrays.items()})
+    equations = Equations(device, max_range=128 * 1024)  # the reach: the tensor fits in one binding, not where it lies
+    device.begin()
+    out = equations.decode(payload, placed)
+    device.submit()
+    assert np.array_equal(weights(out, placed).reshape(-1).view(np.uint16), expected), codec
+
+
+@requires_vulkan
+def test_a_tensor_wider_than_a_binding_reaches_is_refused(device) -> None:
+    """One tensor whose pages take more than a binding reaches: refused, since no place to begin
+    the binding would let the decoders read all of it."""
+    blob = encode_tensor("w", _tensors()["gaussian"][:70], CodecConfig(codec="passthrough", page_size=512))
+    raw, data = of_blob(blob)
+    payload = device.buffer(len(raw))
+    payload.write(raw)
+    with pytest.raises(ValueError, match="a binding on this device reaches 1024"):
+        Equations(device, max_range=1024).decode(payload, data)
+
+
+def test_a_binding_begins_before_a_tensor_past_the_reach() -> None:
+    """Where a tensor lies beyond what a binding reaches, the binding begins 256 bytes before its
+    first array at most, and the arrays are read from there: arithmetic on offsets, on no device.
+    A tensor within the reach is bound as it was, and one wider than the reach is refused."""
+    reach = SimpleNamespace(max_range=256)
+    near = PageData("passthrough", (4,), {}, {"a": 0, "b": 100}, None, {"a": 100, "b": 50})
+    assert Equations._within_reach(reach, "payload", near) == ("payload", near)
+    far = replace(near, arrays={"a": 1024, "b": 1100})
+    assert Equations._within_reach(reach, "payload", far) == (("payload", 1024), replace(far, arrays={"a": 0, "b": 76}))
+    with pytest.raises(ValueError, match="reaches 256"):
+        Equations._within_reach(reach, "payload", replace(near, sizes={"a": 100, "b": 300}))
+
+
 @pytest.fixture(scope="module")
 def equations(device) -> Equations:
     return Equations(device)
@@ -291,14 +365,14 @@ def test_every_tensor_of_an_archive_is_the_python_decoders_to_the_bit(
 def test_push_constants_are_packed_by_name() -> None:
     """The members a shader reads are read from its SPIR-V, and a dispatch is packed against them."""
     layout = push_constant_layout(spirv_path("decode_passthrough").read_bytes())
-    assert layout == {"out_words": 0, "at": 4}
-    assert push_constant_bytes(spirv_path("decode_passthrough").read_bytes()) == 8
-    assert pack(layout, {"out_words": 0x01020304, "at": 5}) == bytes.fromhex("0403020105000000")
+    assert layout == {"out_words": 0, "at": 4, "out_at": 8}
+    assert push_constant_bytes(spirv_path("decode_passthrough").read_bytes()) == 12
+    assert pack(layout, {"out_words": 0x01020304, "at": 5, "out_at": 6}) == bytes.fromhex("040302010500000006000000")
     # a member left out, and a value for one the shader does not have
     with pytest.raises(ValueError, match="out_words"):
-        pack(layout, {"at": 5})
+        pack(layout, {"at": 5, "out_at": 6})
     with pytest.raises(ValueError, match="slots"):
-        pack(layout, {"out_words": 1, "at": 5, "slots": 2})
+        pack(layout, {"out_words": 1, "at": 5, "out_at": 6, "slots": 2})
 
 
 @requires_build
@@ -306,7 +380,7 @@ def test_a_member_a_shader_never_reads_is_not_there_to_pass() -> None:
     """glslc drops the push members a shader never reads, which is why none is listed by hand."""
     assert "out_words" not in push_constant_layout(spirv_path("decode_spline_quantile").read_bytes())
     assert set(push_constant_layout(spirv_path("decode_spline_quantile").read_bytes())) == {
-        "slots", "page_len", "num_pages", "bits", "knots", "levels", "x_at", "y_at", "idx_at"
+        "slots", "page_len", "num_pages", "bits", "knots", "levels", "x_at", "y_at", "idx_at", "out_at"
     }
 
 
@@ -330,11 +404,12 @@ def test_the_float_helpers_are_one_copy() -> None:
 
 @requires_vulkan
 def test_a_godot_project_is_given_what_it_needs(device, equations, tmp_path: Path) -> None:
-    """For a Godot project: the SPIR-V of every shader as it was built, and the curve axis exactly
-    as the equations upload it to a device, since a script doing double arithmetic could not be
-    held to make it to the bit."""
+    """For a Godot project: the SPIR-V of every shader as it was built, the curve axis exactly as
+    the equations upload it to a device, since a script doing double arithmetic could not be held
+    to make it to the bit, and the tables NFC takes."""
     written = export_godot(tmp_path)
-    assert sorted(Path(path).name for path in written) == sorted([f"{name}.spv" for name in SHADERS] + [AXIS])
+    assert sorted(Path(path).name for path in written) == sorted([f"{name}.spv" for name in SHADERS] + [AXIS, NFC])
+    assert json.loads((tmp_path / NFC).read_text()) == json.loads(json.dumps(nfc_tables()))  # a table's keys are text in the file
     for name in SHADERS:
         assert (tmp_path / SPIRV / f"{name}.spv").read_bytes() == spirv_path(name).read_bytes(), name
     axis = (tmp_path / AXIS).read_bytes()
@@ -444,30 +519,444 @@ MATRIX_CASES = [(64, 64), (128, 64), (64, 128), (100, 70), (64, 130), (66, 130),
 @requires_vulkan
 @pytest.mark.parametrize("kernel", ["linear", "linear16"])
 def test_a_layer_s_matrix_multiplies_as_numpy_does(device, kernel: str):
-    """y = x W^T + bias + residual from float16 weights: a token in the first row, and sixteen
-    rows at once in the wide shader, over sizes that end inside a tile and across many."""
+    """y = x W^T + bias + residual from float16 weights, the residual being what y holds coming
+    in: a token in the first row, and sixteen rows at once in the wide shader, over sizes that end
+    inside a tile and across many."""
     rng = np.random.default_rng(0)
     params = device.buffer(32)
     params.write(np.array([0, 16, 0, 0, 0, 0, 0, 0], np.uint32))
+    none = device.buffer(16)
     rows = 16 if kernel == "linear16" else 1
     for inputs, outputs in MATRIX_CASES:
         x = rng.standard_normal((16, inputs)).astype(np.float32)
         w = (rng.standard_normal((outputs, inputs)) * 0.1).astype(np.float16)
         bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
         residual = rng.standard_normal((rows, outputs)).astype(np.float32)
-        x_b, w_b, y_b, bias_b, residual_b = [device.buffer(array.nbytes) for array in (x, w, residual, bias, residual)]
-        for buffer, array in zip((x_b, w_b, bias_b, residual_b), (x, w, bias, residual)):
+        x_b, w_b, y_b, bias_b = [device.buffer(array.nbytes) for array in (x, w, residual, bias)]
+        for buffer, array in zip((x_b, w_b, y_b, bias_b), (x, w, residual, bias)):
             buffer.write(array)
         device.begin()
         device.dispatch(
             kernel,
-            (params, x_b, w_b, y_b, bias_b, residual_b),
-            {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3},
+            (params, x_b, w_b, y_b, bias_b, none),
+            {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 0, "per_row": 0},
             x=(outputs + 63) // 64,
         )
         device.submit()
         want = x[:rows] @ w.astype(np.float32).T + bias.astype(np.float32) + residual
         np.testing.assert_allclose(y_b.read(np.empty((rows, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+
+
+SELECT_CASES = [(64, 128, 64, 5, 2), (16, 50, 30, 7, 3), (100, 260, 200, 3, 1)]  # rows, hidden, outputs, experts, a slot each row has
+
+
+@requires_vulkan
+@pytest.mark.parametrize("rows, hidden, outputs, count, per_row", SELECT_CASES)
+def test_a_slot_s_matrix_is_the_one_its_slot_chose(device, rows: int, hidden: int, outputs: int, count: int, per_row: int):
+    """y[s] = x[s / per_row] W[chosen[s]]^T + bias + residual, the residual being what y holds
+    coming in: the matrix kernel over slots, each reading the expert it chose out of as many kept
+    side by side."""
+    rng = np.random.default_rng(1)
+    slots = rows * per_row
+    x = rng.standard_normal((rows, hidden)).astype(np.float32)
+    matrices = (rng.standard_normal((count, outputs, hidden)) * 0.1).astype(np.float16)
+    chosen = rng.integers(0, count, slots).astype(np.uint32)
+    bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+    residual = rng.standard_normal((slots, outputs)).astype(np.float32)
+    x_b, w_b, y_b, bias_b, chosen_b = [device.buffer(array.nbytes) for array in (x, matrices, residual, bias, chosen)]
+    for buffer, array in zip((x_b, w_b, y_b, bias_b, chosen_b), (x, matrices, residual, bias, chosen)):
+        buffer.write(array)
+    params = device.buffer(32)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    device.begin()
+    device.dispatch(
+        "linear",
+        (params, x_b, w_b, y_b, bias_b, chosen_b),
+        {"inputs": hidden, "outputs": outputs, "x_stride": hidden, "y_stride": outputs, "flags": 3, "select": outputs * hidden // 2, "per_row": per_row},
+        x=(outputs + 63) // 64,
+        y=slots,
+    )
+    device.submit()
+    want = np.einsum("rk,rok->ro", x.repeat(per_row, axis=0), matrices[chosen].astype(np.float32)) + bias.astype(np.float32) + residual
+    np.testing.assert_allclose(y_b.read(np.empty((slots, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+
+
+def _softmax(logits: np.ndarray) -> np.ndarray:
+    apart = np.exp(logits - logits.max(axis=-1, keepdims=True))
+    return apart / apart.sum(axis=-1, keepdims=True)
+
+
+def _routed(logits: np.ndarray, way: dict) -> tuple[np.ndarray, np.ndarray]:
+    """What a router gives a row, in NumPy: the experts it goes to, the largest first and the least
+    index where two are equal, and the weight each is under."""
+    scores = 1.0 / (1.0 + np.exp(-logits.astype(np.float64))) if way["sigmoid"] else _softmax(logits.astype(np.float64))
+    by = scores + way["correction"]
+    if way["groups"] > 1:
+        # a group's score is its two largest to choose by added, and only the best groups are chosen from
+        width = len(by) // way["groups"]
+        groups = np.sort(by.reshape(way["groups"], width), axis=-1)[:, -2:].sum(axis=-1)
+        kept = sorted(range(way["groups"]), key=lambda g: (-groups[g], g))[: way["keep"]]
+        for g in range(way["groups"]):
+            if g not in kept:
+                by[g * width : (g + 1) * width] = -np.inf
+    order = sorted(range(len(by)), key=lambda e: (-by[e], e))[: way["taken"]]
+    weights = np.array([scores[e] for e in order])
+    if way["normalise"]:
+        weights /= weights.sum() + (1e-20 if way["epsilon"] else 0.0)
+    return np.array(order), weights * way["scale"]
+
+
+# a router as a family has it: how many experts a token goes to, whether a score is its logit's
+# sigmoid, whether the chosen share out their scores, with what epsilon, in how many groups of which
+# how many are kept, under what scale, and whether a correction is added to choose by and left out
+ROUTES = [
+    dict(name="qwen3_s", experts=200, taken=8, sigmoid=False, normalise=True, epsilon=False, groups=1, keep=1, scale=1.0, corrected=False),
+    dict(name="qwen2_s", experts=64, taken=4, sigmoid=False, normalise=False, epsilon=False, groups=1, keep=1, scale=1.0, corrected=False),
+    dict(name="flint_s", experts=300, taken=6, sigmoid=True, normalise=True, epsilon=False, groups=1, keep=1, scale=1.0, corrected=False),
+    dict(name="glm_s_in_one_group", experts=160, taken=8, sigmoid=True, normalise=True, epsilon=True, groups=1, keep=1, scale=2.5, corrected=True),
+    dict(name="glm_s_in_three_groups", experts=12, taken=4, sigmoid=True, normalise=True, epsilon=True, groups=3, keep=2, scale=2.5, corrected=True),
+    dict(name="glm_s_in_groups_of_two_kept", experts=256, taken=6, sigmoid=True, normalise=True, epsilon=True, groups=8, keep=5, scale=0.7, corrected=True),
+]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("way", ROUTES, ids=[way["name"] for way in ROUTES])
+def test_a_router_picks_as_numpy_does(device, way: dict):
+    """route.comp: which experts each row goes to and with what weight, over more rows than
+    blocks of work there are and more experts than threads in one."""
+    rng = np.random.default_rng(3)
+    rows = 9
+    logits = rng.standard_normal((rows, way["experts"])).astype(np.float32) * 3
+    correction = (rng.standard_normal(way["experts"]) * 0.3).astype(np.float32) if way["corrected"] else np.zeros(way["experts"], np.float32)
+    params, logits_b, correction_b = device.buffer(32), device.buffer(logits.nbytes), device.buffer(correction.nbytes)
+    chosen, routing = device.buffer(4 * rows * way["taken"]), device.buffer(4 * rows * way["taken"])
+    logits_b.write(logits)
+    correction_b.write(correction)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    device.begin()
+    device.dispatch(
+        "route",
+        (params, logits_b, correction_b, chosen, routing),
+        {
+            "experts": way["experts"],
+            "taken": way["taken"],
+            "flags": (1 if way["sigmoid"] else 0) | (2 if way["normalise"] else 0) | (4 if way["epsilon"] else 0),
+            "groups": way["groups"],
+            "keep": way["keep"],
+            "scale_bits": float_bits(np.float32(way["scale"])),
+        },
+        y=rows,
+    )
+    device.submit()
+    want = [_routed(logits[row], {**way, "correction": correction}) for row in range(rows)]
+    assert np.array_equal(chosen.read(np.empty((rows, way["taken"]), np.uint32)), np.array([pick for pick, _ in want]))
+    np.testing.assert_allclose(routing.read(np.empty((rows, way["taken"]), np.float32)), np.array([weights for _, weights in want]), rtol=1e-5, atol=0)
+
+
+@requires_vulkan
+def test_a_router_breaks_a_tie_by_the_least_index(device):
+    """Two experts with the same score to choose by: the one with the least index goes first, and
+    so does a group with the same score as another's."""
+    experts = 8
+    for way in ({**ROUTES[0], "taken": 3, "experts": experts}, {**ROUTES[3], "taken": 2, "experts": experts, "groups": 2, "keep": 1}):
+        logits = np.zeros((1, experts), np.float32)
+        params, logits_b, correction_b = device.buffer(32), device.buffer(4 * experts), device.buffer(4 * experts)
+        chosen, routing = device.buffer(4 * way["taken"]), device.buffer(4 * way["taken"])
+        logits_b.write(logits)
+        correction_b.write(np.zeros(experts, np.float32))
+        params.write(np.array([0, 1, 0, 0, 0, 0, 0, 0], np.uint32))
+        device.begin()
+        device.dispatch(
+            "route",
+            (params, logits_b, correction_b, chosen, routing),
+            {
+                "experts": experts,
+                "taken": way["taken"],
+                "flags": (1 if way["sigmoid"] else 0) | (2 if way["normalise"] else 0) | (4 if way["epsilon"] else 0),
+                "groups": way["groups"],
+                "keep": way["keep"],
+                "scale_bits": float_bits(np.float32(way["scale"])),
+            },
+        )
+        device.submit()
+        pick, weights = _routed(logits[0], {**way, "correction": np.zeros(experts)})
+        assert chosen.read(np.empty(way["taken"], np.uint32)).tolist() == pick.tolist(), way["name"]
+        np.testing.assert_allclose(routing.read(np.empty(way["taken"], np.float32)), weights, rtol=1e-6, atol=0)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("flags", [0, 1, 3])
+def test_what_the_experts_made_is_summed_under_their_weights(device, flags: int):
+    """moe_sum.comp: a row's experts' outputs under the router's weights, beside the shared
+    expert's where the model has one, under the sigmoid of a scale where it gates it, over the
+    residual it reads through its own binding."""
+    rng = np.random.default_rng(4)
+    rows, taken, hidden = 5, 3, 96  # a width that ends inside a block
+    made = rng.standard_normal((rows * taken, hidden)).astype(np.float32)
+    routing = rng.random((rows, taken)).astype(np.float32)
+    residual = rng.standard_normal((rows, hidden)).astype(np.float32)
+    shared, scale = rng.standard_normal((rows, hidden)).astype(np.float32), rng.standard_normal((rows, 1)).astype(np.float32)
+    want = residual + np.einsum("rj,rjo->ro", routing, made.reshape(rows, taken, hidden))
+    if flags & 1:
+        want = want + (1.0 / (1.0 + np.exp(-scale)) * shared if flags & 2 else shared)
+    params = device.buffer(32)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    made_b, routing_b, shared_b, scale_b, out = [device.buffer(array.nbytes) for array in (made, routing, shared, scale, residual)]
+    for buffer, array in zip((made_b, routing_b, shared_b, scale_b, out), (made, routing, shared, scale, residual)):
+        buffer.write(array)
+    device.begin()
+    device.dispatch("moe_sum", (params, made_b, routing_b, shared_b, scale_b, out), {"hidden": hidden, "taken": taken, "flags": flags}, x=(hidden + 63) // 64, y=rows + 2)
+    device.submit()
+    np.testing.assert_allclose(out.read(np.empty((rows, hidden), np.float32)), want, rtol=1e-5, atol=1e-5)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("width", [16, 32, 48, 64, 96])
+def test_the_activation_leaves_the_row_after_the_last_one_alone(device, width: int):
+    """swiglu.comp over a row narrower than its block of 64 threads: a thread past the width
+    reads what stands next in the buffer, which is the next row's, and writes nothing there. Two
+    rows are asked for of three, so the third is no block's to write: a device that let the
+    second row's spare threads into it would be seen, where two rows that race for the same one
+    may be lucky."""
+    rng = np.random.default_rng(6)
+    rows = 2
+    gate, up = rng.standard_normal((rows + 1, width)).astype(np.float32), rng.standard_normal((rows + 1, width)).astype(np.float32)
+    params, gate_b, up_b = device.buffer(32), device.buffer(gate.nbytes), device.buffer(up.nbytes)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    gate_b.write(gate)
+    up_b.write(up)
+    device.begin()
+    device.dispatch("swiglu", (params, up_b, gate_b), {"width": width}, x=(width + 63) // 64, y=rows + 1)
+    device.submit()
+    got = gate_b.read(np.empty((rows + 1, width), np.float32))
+    np.testing.assert_allclose(got[:rows], gate[:rows] / (1.0 + np.exp(-gate[:rows])) * up[:rows], rtol=1e-6, atol=1e-7)
+    np.testing.assert_array_equal(got[rows], gate[rows])
+
+
+SLICE_CASES = [(32, 96, 64, 1), (16, 48, 16, 16), (100, 260, 60, 3), (7, 21, 14, 5)]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("width, stride, skip, rows", SLICE_CASES)
+def test_rows_are_copied_out_of_the_middle_of_a_buffer(device, width: int, stride: int, skip: int, rows: int):
+    """slice.comp: what a family that fuses its matrices keeps after the first of a row, the keys
+    and the values after the queries, brought into a buffer of their own a row at a time."""
+    source = np.random.default_rng(5).standard_normal(rows * stride).astype(np.float32)
+    src, dst, params = device.buffer(source.nbytes), device.buffer(4 * width * rows), device.buffer(32)
+    src.write(source)
+    params.write(np.array([0, rows], np.uint32))
+    device.begin()
+    device.dispatch("slice", (params, src, dst), {"width": width, "stride": stride, "skip": skip}, x=(width + 63) // 64, y=rows)
+    device.submit()
+    np.testing.assert_array_equal(dst.read(np.empty((rows, width), np.float32)), source.reshape(rows, stride)[:, skip : skip + width])
+
+
+# Qwen3.5's layers: a convolution with a state, a gated delta rule, a norm under a gate, a gate on
+# attention's output, and a norm that adds one to its gain. Each against a reference in double, the
+# parameters as a kernel reads them: float16, as an archive holds them.
+
+
+def _words(values: np.ndarray) -> np.ndarray:
+    """Values as a buffer holds them for a kernel: float16, two to a word, whatever shape they had."""
+    flat = values.reshape(-1).astype(np.float16)
+    return np.concatenate([flat, np.zeros(len(flat) % 2, np.float16)]).view(np.uint32)
+
+
+def _held(values: np.ndarray) -> np.ndarray:
+    """What a kernel reads of values bound as float16, in double for a reference."""
+    return values.astype(np.float16).astype(np.float64)
+
+
+def _silu(z: np.ndarray) -> np.ndarray:
+    return z / (1.0 + np.exp(-z))
+
+
+def _convolved(x: np.ndarray, state: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """A channel's inputs over the kernel places up to each of the rows, the ones before the chunk
+    in the state, each by its weight and summed, and silu of that; and the state left, which holds
+    the last inputs. In double. `state` and `w` are [channels][kernel]."""
+    kernel = state.shape[1]
+    places = np.concatenate([state.T[1:], x.astype(np.float64)], 0)  # the kernel - 1 before the chunk, then the chunk
+    made = np.stack([(places[t : t + kernel] * w.T).sum(0) for t in range(len(x))])
+    return _silu(made), np.concatenate([state.T, x.astype(np.float64)], 0)[-kernel:].T
+
+
+def _ruled(mixed, betas, steps, a_log, dt_bias, state, key_heads, value_heads) -> tuple[np.ndarray, np.ndarray]:
+    """The gated delta rule a row at a time, in double, as transformers writes the step: what it
+    makes and the state it leaves. `state` is [value heads][key coordinate][value coordinate], and
+    a row of `mixed` is its queries, then its keys, then its values."""
+    key_dim, value_dim = state.shape[1], state.shape[2]
+    key_width = key_heads * key_dim
+    made = np.zeros((len(mixed), value_heads * value_dim))
+    for t, row in enumerate(mixed.astype(np.float64)):
+        query, key = row[:key_width].reshape(key_heads, key_dim), row[key_width : 2 * key_width].reshape(key_heads, key_dim)
+        value = row[2 * key_width :].reshape(value_heads, value_dim)
+        # a head reads the key of its group where the model has fewer key heads than value heads
+        query, key = np.repeat(query, value_heads // key_heads, 0), np.repeat(key, value_heads // key_heads, 0)
+        query = query * (key_dim**-0.5) / np.sqrt((query * query).sum(-1, keepdims=True) + 1e-6)
+        key = key / np.sqrt((key * key).sum(-1, keepdims=True) + 1e-6)
+        decay = np.exp(-np.exp(a_log) * np.log(1.0 + np.exp(steps[t] + dt_bias)))
+        share = 1.0 / (1.0 + np.exp(-betas[t]))
+        state = state * decay[:, None, None]
+        remembered = np.einsum("hkv,hk->hv", state, key)
+        delta = (value - remembered) * share[:, None]
+        state = state + key[:, :, None] * delta[:, None, :]
+        made[t] = np.einsum("hkv,hk->hv", state, query).reshape(-1)
+    return made, state
+
+
+CONV_CASES = [(96, 4, 5), (130, 4, 1), (64, 3, 16)]  # channels, the kernel, the rows of a first chunk
+
+
+@requires_vulkan
+@pytest.mark.parametrize("channels, kernel, rows", CONV_CASES)
+def test_the_convolution_reads_what_came_before_the_chunk(device, channels: int, kernel: int, rows: int):
+    """conv.comp: a channel's window over the rows of a chunk and the inputs the state holds before
+    them, and the state left holding the last inputs. A width that ends inside a block, a kernel
+    that is not four, a chunk of one row: two chunks land where one run over both would."""
+    rng = np.random.default_rng(17)
+    first, then = rng.standard_normal((rows, channels)).astype(np.float32), rng.standard_normal((1, channels)).astype(np.float32)
+    w, state = _held(rng.standard_normal((channels, kernel))), rng.standard_normal((channels, kernel)).astype(np.float32)
+    params, x, held, y, weights = [device.buffer(n) for n in (32, first.nbytes, state.nbytes, first.nbytes, channels * kernel * 2)]
+    weights.write(_words(w))
+    held.write(state)
+    whole, left = _convolved(np.concatenate([first, then]), state, w)
+    made = []
+    for count, chunk in ((rows, first), (1, then)):
+        params.write(np.array([0, count, 0, 0, 0, 0, 0, 0], np.uint32))
+        x.write(chunk)
+        device.begin()
+        device.dispatch("conv", (params, x, held, y, weights), {"conv_dim": channels, "kernel": kernel}, x=(channels + 63) // 64)
+        device.submit()
+        made.append(y.read(np.empty((count, channels), np.float32)))
+    np.testing.assert_allclose(np.concatenate(made), whole, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(held.read(np.empty_like(state)), left, rtol=1e-5, atol=1e-7)
+
+
+DELTA_CASES = [(2, 128, 4, 128), (2, 16, 4, 96)]  # key heads, key coordinates, value heads, value coordinates
+
+
+@requires_vulkan
+@pytest.mark.parametrize("key_heads, key_dim, value_heads, value_dim", DELTA_CASES)
+def test_the_delta_rule_keeps_what_it_read(device, key_heads: int, key_dim: int, value_heads: int, value_dim: int):
+    """delta.comp: a chunk of rows and then a token, against the rule in double: what it makes and
+    the state it leaves. Heads that share keys, the width Qwen3.5 keeps, and one that ends inside
+    a block."""
+    rng = np.random.default_rng(19)
+    key_width, value_width = key_heads * key_dim, value_heads * value_dim
+    conv_dim = 2 * key_width + value_width
+
+    def draw(count):
+        return tuple((rng.standard_normal((count, width)) * size).astype(np.float32) for width, size in ((conv_dim, 0.5), (value_heads, 2), (value_heads, 2)))
+
+    first, then = draw(5), draw(1)
+    a_log, dt_bias = _held(rng.uniform(0.0, 2.7, value_heads)), _held(rng.uniform(-1.0, 1.0, value_heads))
+    state = (rng.standard_normal((value_heads, key_dim, value_dim)) * 0.05).astype(np.float32)
+    params = device.buffer(32)
+    mixed, betas, steps, a, dt, held, y = [
+        device.buffer(n) for n in (80 * conv_dim, 80 * value_heads, 80 * value_heads, 4 * value_heads, 4 * value_heads, state.nbytes, 80 * value_width)
+    ]
+    a.write(_words(a_log))
+    dt.write(_words(dt_bias))
+    held.write(state)
+    whole, left = _ruled(
+        np.concatenate([first[0], then[0]]), np.concatenate([first[1], then[1]]), np.concatenate([first[2], then[2]]), a_log, dt_bias, state.astype(np.float64), key_heads, value_heads
+    )
+    made = []
+    for count, (rows, shares, sizes) in ((5, first), (1, then)):
+        params.write(np.array([0, count, 0, 0, 0, 0, 0, 0], np.uint32))
+        for buffer, array in ((mixed, rows), (betas, shares), (steps, sizes)):
+            buffer.write(array)
+        device.begin()
+        device.dispatch(
+            "delta",
+            (params, mixed, betas, steps, a, dt, held, y),
+            {
+                "key_heads": key_heads,
+                "key_dim": key_dim,
+                "value_heads": value_heads,
+                "value_dim": value_dim,
+                "conv_dim": conv_dim,
+                "scale_bits": float_bits(np.float32(key_dim**-0.5)),
+            },
+            x=(value_width + 63) // 64,
+        )
+        device.submit()
+        made.append(y.read(np.empty((count, value_width), np.float32)))
+    np.testing.assert_allclose(np.concatenate(made), whole, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(held.read(np.empty_like(state)), left, rtol=1e-4, atol=1e-6)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("width, heads", [(16, 4), (96, 3)])
+def test_a_head_is_normed_under_its_gate(device, width: int, heads: int):
+    """gnorm.comp: an RMSNorm over a head's coordinates, by its gain, under silu of a gate of the
+    head's own; a head that ends inside a block."""
+    rng = np.random.default_rng(23)
+    rows = 5
+    x, z = rng.standard_normal((rows, heads, width)).astype(np.float32), rng.standard_normal((rows, heads, width)).astype(np.float32)
+    gain = _held(rng.standard_normal(width))
+    want = gain * (x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6)) * _silu(z)
+    params, xb, zb, gb, y = [device.buffer(n) for n in (32, x.nbytes, z.nbytes, 4 * width, x.nbytes)]
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    xb.write(x.reshape(rows, -1))
+    zb.write(z.reshape(rows, -1))
+    gb.write(_words(gain))
+    device.begin()
+    device.dispatch("gnorm", (params, xb, zb, gb, y), {"width": width, "stride": heads * width, "eps_bits": float_bits(np.float32(1e-6))}, x=heads, y=rows)
+    device.submit()
+    np.testing.assert_allclose(y.read(np.empty((rows, heads * width), np.float32)), want.reshape(rows, -1), rtol=1e-5, atol=1e-6)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("heads, head_dim", [(4, 32), (3, 16)])
+def test_the_attention_output_goes_under_its_gate(device, heads: int, head_dim: int):
+    """gate.comp: each coordinate of a layer's attention output under the sigmoid of the gate its
+    head made, which lies after the head's queries in what the query matrix wrote."""
+    rng = np.random.default_rng(29)
+    rows, width = 5, heads * head_dim
+    attn = rng.standard_normal((rows, width)).astype(np.float32)
+    queries = rng.standard_normal((rows, heads, 2 * head_dim)).astype(np.float32)
+    want = attn * (1.0 / (1.0 + np.exp(-queries[:, :, head_dim:].reshape(rows, width))))
+    params, out, q = device.buffer(32), device.buffer(attn.nbytes), device.buffer(queries.nbytes)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    out.write(attn)
+    q.write(queries.reshape(rows, -1))
+    device.begin()
+    device.dispatch("gate", (params, out, q), {"heads": heads, "head_dim": head_dim}, x=(width + 63) // 64, y=rows)
+    device.submit()
+    np.testing.assert_allclose(out.read(np.empty((rows, width), np.float32)), want, rtol=1e-5, atol=1e-6)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("flags, one", [(0, 0.0), (1, 1.0), (4, 0.0)])
+def test_a_norm_adds_one_to_its_gain_where_its_family_does(device, flags: int, one: float):
+    """rmsnorm.comp: a family that adds one to its gain before it multiplies by it, Qwen3.5's, and
+    one that multiplies by the gain as the checkpoint keeps it. Another bit of the flag adds nothing."""
+    rng = np.random.default_rng(31)
+    hidden, rows = 96, 3
+    x, gain = rng.standard_normal((rows, hidden)).astype(np.float32), _held(rng.standard_normal(hidden))
+    want = (one + gain) * (x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6))
+    params, xb, gb, y = [device.buffer(n) for n in (32, x.nbytes, 4 * hidden, x.nbytes)]
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    xb.write(x)
+    gb.write(_words(gain))
+    device.begin()
+    device.dispatch("rmsnorm", (params, xb, gb, y), {"hidden": hidden, "stride": hidden, "eps_bits": float_bits(np.float32(1e-6)), "flags": flags}, x=rows)
+    device.submit()
+    np.testing.assert_allclose(y.read(np.empty((rows, hidden), np.float32)), want, rtol=1e-5, atol=1e-6)
+
+
+def test_a_prompt_is_prefilled_up_to_but_not_including_its_last_token() -> None:
+    """The chunks a prompt is prefilled in: every token but the last, which the decode step takes.
+    A last chunk that would reach that token is cut short: a linear-attention layer keeps what it
+    reads, and would read it twice. A prompt of one token has no chunk before the step."""
+    for length in range(1, 70):
+        tokens = list(range(length))
+        chunks = prompt_chunks(tokens)
+        assert [token for chunk in chunks for token in chunk] == tokens[:-1], f"a prompt of {length} tokens"
+        assert all(1 <= len(chunk) <= ROWS for chunk in chunks)
+    assert prompt_chunks([7]) == []
 
 
 def _sample(device: Device, logits: np.ndarray, *, temperature: float, top_k: int, seed: int, steps: int) -> tuple[list[int], np.ndarray]:
@@ -581,6 +1070,8 @@ def _saying(reader: WaeqReader, **config) -> SimpleNamespace:
     return SimpleNamespace(
         manifest=replace(reader.manifest, model_config={**reader.manifest.model_config, **config}),
         lookup_member=reader.lookup_member,
+        tensor_names=reader.tensor_names,
+        path=reader.path,
     )
 
 
@@ -589,15 +1080,20 @@ def test_the_shape_is_read_from_the_archive(tiny_archives):
         shape = read_shape(reader)
         assert (shape.layers, shape.hidden, shape.intermediate, shape.vocab) == (4, 64, 128, 128)
         assert (shape.heads, shape.kv_heads, shape.head_dim, shape.q_width, shape.kv_width) == (4, 2, 16, 64, 32)
-        assert (shape.eps, shape.rope_theta, shape.window) == (1e-6, 10000.0, 0)
+        assert (shape.eps, shape.fused) == (1e-6, False)
+        # every layer attends in full, and turns by the one table, as wide as a head
+        assert shape.plan == (Layer("full_attention", 0, 0),) * 4
+        assert len(shape.ropes) == 1 and shape.ropes[0].width == 16 and not shape.ropes[0].has_long
 
 
 @pytest.mark.parametrize(
     "config, refused_because",
     [
         ({"hidden_act": "gelu_pytorch_tanh"}, "silu"),
-        ({"rope_scaling": {"rope_type": "yarn", "factor": 4.0}}, "rotate"),
-        ({"layer_types": ["full_attention", "sliding_attention"] * 2}, "every layer alike"),
+        ({"rope_scaling": {"rope_type": "dynamic", "factor": 4.0}}, "rotary"),
+        ({"layer_types": ["linear_attention"] * 4}, "kinds layer 0 as linear_attention"),  # the archive keeps attention there
+        ({"layer_types": ["chunked_attention"] * 4}, "linear attention, and these layers"),
+        ({"layer_types": ["full_attention", "sliding_attention"] * 2}, "sliding_window"),
         ({"vocab_size": 1000}, "1000 tokens"),
         ({"num_key_value_heads": 3}, "whole heads"),
     ],

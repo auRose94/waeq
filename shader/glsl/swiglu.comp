@@ -1,14 +1,18 @@
 #version 450
 
-// The gated activation of the MLP: silu(gate) * up, an element at a time, written over the gate
-// its inputs came from. silu(x) is x * sigmoid(x), which is x / (1 + e^-x).
+// The gated activation of the MLP: silu(gate) * up, an element at a time. The gate comes in by
+// the buffer the activation goes out by, and is read through that one binding: a second binding
+// of one buffer, read-only and writable at once, is undefined in Vulkan, and a device may then
+// read what was written. silu(x) is x * sigmoid(x), which is x / (1 + e^-x).
+//
+// A block is 64 threads and a row may be narrower: a thread past the width leaves the row alone,
+// since what stands next in the buffer is the next row's, and every row has a block of its own.
 
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
-layout(std430, binding = 1) readonly buffer Gate { float values[]; } gate;
-layout(std430, binding = 2) readonly buffer Up { float values[]; } up;
-layout(std430, binding = 3) buffer Output { float values[]; } activated;
+layout(std430, binding = 1) readonly buffer Up { float values[]; } up;
+layout(std430, binding = 2) buffer Activated { float values[]; } activated;  // the gate as it comes in, the activation as it goes out
 
 layout(push_constant) uniform Push {
     uint width;  // the intermediate size
@@ -18,6 +22,7 @@ void main() {
     uint m = gl_WorkGroupID.y;
     if (m >= params.values[1]) return;
     uint i = gl_GlobalInvocationID.x;
-    float g = gate.values[m * width + i];
+    if (i >= width) return;
+    float g = activated.values[m * width + i];
     activated.values[m * width + i] = (g / (1.0 + exp(-g))) * up.values[m * width + i];
 }

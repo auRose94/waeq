@@ -49,14 +49,21 @@ SHADERS: dict[str, Shader] = {
     "conversions": Shader("conversions.comp"),
     "division": Shader("division.comp"),
     # the model: a Llama-family decoder layer (RMSNorm, rotary attention with grouped queries,
-    # a gated MLP), one recorded batch to a step
+    # a gated MLP), a layer of experts, and a linear-attention layer: one recorded batch to a step
     "embed": Shader("embed.comp"),
+    "slice": Shader("slice.comp"),
     "linear": Shader("linear.comp"),
     "linear16": Shader("linear.comp", defines=("M_TILE=16",)),
     "rmsnorm": Shader("rmsnorm.comp"),
     "rope": Shader("rope.comp"),
     "attention": Shader("attention.comp"),
+    "gate": Shader("gate.comp"),
     "swiglu": Shader("swiglu.comp"),
+    "route": Shader("route.comp"),
+    "moe_sum": Shader("moe_sum.comp"),
+    "conv": Shader("conv.comp"),
+    "delta": Shader("delta.comp"),
+    "gnorm": Shader("gnorm.comp"),
     "sample": Shader("sample.comp"),
 }
 

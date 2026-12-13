@@ -6,6 +6,9 @@
 // workgroup takes a row and sums it in a fixed order: each thread over its share, then a tree.
 // The reciprocal root is a root and an exact division, as torch's rsqrt is to within an ULP; a
 // device's own inversesqrt is an approximation.
+//
+// A family may add one to the gain before it multiplies by it, as Qwen3.5 does everywhere it
+// normalises: flags says so, and the gain is bound as the checkpoint keeps it.
 
 layout(local_size_x = 64) in;
 
@@ -18,6 +21,7 @@ layout(push_constant) uniform Push {
     uint hidden;
     uint stride;  // floats from one row to the next
     uint eps_bits;  // the epsilon, as the bits of a float
+    uint flags;  // bit 0: the gain is one more than what the checkpoint keeps
 };
 
 shared float s_sum[64];
@@ -37,6 +41,7 @@ void main() {
     }
     barrier();
     float scale = exact_div(1.0, sqrt(s_sum[0] / float(hidden) + uintBitsToFloat(eps_bits)));
+    float one = (flags & 1u) != 0u ? 1.0 : 0.0;
     for (uint i = tid; i < hidden; i += 64u)
-        y.values[m * stride + i] = half_of(gain.words[i >> 1u], i & 1u) * (x.values[m * stride + i] * scale);
+        y.values[m * stride + i] = (one + half_of(gain.words[i >> 1u], i & 1u)) * (x.values[m * stride + i] * scale);
 }

@@ -24,6 +24,11 @@ Against torch in float32 on the weights the device decoded, the logits of a prom
 4e-4 of values as large as 29, and 24 greedy tokens are the same. Forty tensors of each archive,
 sampled across the layers, are the Python decoders' to the bit.
 
+Two smaller models run the same way. Qwen3-0.6B normalises its queries and keys, which the 1.5B
+does not: 1.5 GB held, 42 tokens a second under `weights`, logits within 9e-5 of torch's.
+SmolLM2-360M-Instruct holds 0.72 GB and does 86 to 88 tokens a second, within 3e-4. Both give
+torch's 24 greedy tokens.
+
 ## Running it
 
 ```sh
@@ -45,11 +50,62 @@ In a game, `examples/godot` is a Godot 4 project that does the same from GDScrip
 rendering device, and gives the same tokens.
 
 `from_waeq(path, residency="weights", max_positions=None, verify_checksum=False)`: the caches
-hold the model's `max_position_embeddings` and at most 4096 positions unless asked for more. The
-model is the Llama family's, an RMSNorm, rotary attention with grouped queries and a gated MLP,
-which covers Llama, Mistral and Qwen2; another activation, a scaled rotation or layers that attend
-differently is refused from its config alone, before a device is touched. A single tensor is
+hold the model's `max_position_embeddings` and at most 4096 positions unless asked for more.
+
+The layers are a family's: an RMSNorm, attention with grouped queries, and a gated MLP with
+silu. What differs from one model to the next is read from the archive's config and from the
+shapes and names of its tensors, so that each runs as it is:
+
+- how each layer attends, in full or behind a sliding window, and which layers turn their
+  queries and which leave them be;
+- where it turns them to, from the tables of `waeq.shader.rope`: the position embedding as
+  transformers makes it for the default scheme, for a linear scaling, for Llama 3's, for YaRN,
+  and for LongRoPE with its long factors past the training length, over the first `rotary_dim`
+  coordinates where only part of the head turns;
+- a norm over each query and key before the turn, as Qwen3 has;
+- matrices fused or apart, the queries, keys and values in one as Phi-3 keeps them, or a gate
+  and an up in one; and biases where the family has them;
+- a layer that routes each token among experts, beside an expert every token goes to where the
+  model has one: Qwen3-MoE's, Qwen3.5's and Qwen2-MoE's softmax router, Flint's and GLM's sigmoid
+  one, with GLM's correction to choose by and its groups to choose from. The router's weights are
+  the config's, and the experts are read from the checkpoint, one tensor an expert;
+- a learned logit a head in the softmax, attending to nothing, as Flint has;
+- a linear attention in place of attending, as Qwen3.5 keeps in three layers of four. The layer's
+  queries, keys and values go through a depthwise convolution of the last few tokens, and a gated
+  delta rule writes each token into a state a head keeps, a matrix in float32 of 128 by 128 in
+  the 9B, and reads the token's answer out of it. One kernel takes a prompt's chunk and a single token alike,
+  a row at a time in the order they came;
+- the gate on an attention layer's output, as Qwen3.5 has: each head's query matrix makes a gate
+  after the head's queries, and the output goes under its sigmoid. And every norm of the family
+  adds one to its gain before it multiplies by it.
+
+Held to torch in float32 on small models of Llama, Mistral, Qwen2, Qwen3, SmolLM3 and Phi-3, on
+Qwen3-MoE, Qwen2-MoE and GLM's `Glm4Moe` with a dense layer first and in one group or two, on
+Qwen3.5 with its layers in the family's order and the other way round, and as a checkpoint of it
+is released, its text under a vision tower, and on Qwen3.5's mixture, and on the three real
+models above. Flint-1.1's layers are held to a reference written from its modelling
+file, since transformers 5.15 has no Flint to run. The rotary tables of Gemma 3's and Olmo 3's,
+which scale their full-attention layers alone, are transformers' to the bit, though a model of
+theirs has not been run: the rest of their layers may be more than is here.
+
+Anything else is refused from its config and its names alone, before a device is touched:
+another activation, a router of a family these do not know, a rotation whose frequencies move with
+the length of the sequence (`dynamic`, `proportional`), a layer of a kind these do not know, a
+model whose every layer is a linear attention, or one whose linear attention's convolution keeps
+a bias. A single tensor is
 `waeq.shader.decode.decode(device, blob)`.
+
+A linear-attention layer keeps two states a layer, and they are what a prompt starts from empty:
+the convolution's last inputs, a channel's four, and the rule's, a head's matrix. `reset` empties
+them and the cache needs no emptying, its positions saying what was never written. So a prompt is
+prefilled in every token but its last, which the decode step takes: a chunk that would reach that
+token is cut short of it, since the layer would otherwise read it twice.
+
+A mixture is held as float16 weights alone, never under `equations`: every expert of a layer
+would be evaluated at each token, where the token goes to a few. A layer's experts go side by side
+into two buffers, their gates and ups in one and their downs in the other, and must fit one
+binding each, 4 GiB on the Radeon here. A token reads only the experts it chose, by a matrix
+kernel that takes the expert from a slot's own choice.
 
 A decoder step is recorded once as a batch of dispatches and run again for every token: it reads
 its position from a small block of parameters that its last kernel advances, and writes the token
@@ -77,10 +133,24 @@ The tests hold both to NumPy's over every float32 that there is against a handfu
 over every float16.
 
 The RoPE factors are a table the host makes once, in float32 as torch makes them, a row a
-position. A device's own sine and cosine are approximations whose error grows with the angle: on
-the Radeon under RADV a cosine is out by 3e-7 at 4 radians and by 3e-4 at 4096, which would turn a
-long prompt's queries by more the further in they sit. llvmpipe is at 6e-8 throughout, and either
-way the table costs 2 MB.
+position. `waeq.shader.rope` reads the parameters of each kind from the config as transformers
+does, and its tables are transformers' own to the bit. A device's sine and cosine are
+approximations whose error grows with the angle: on the Radeon under RADV a cosine is out by 3e-7
+at 4 radians and by 3e-4 at 4096, which would turn a long prompt's queries by more the further in
+they sit. llvmpipe is at 6e-8 throughout, and either way the table costs 2 MB.
+
+A family that fuses its matrices keeps a row's keys and values after its queries, and its up
+after its gate. The host binds a buffer at an offset into it and reads them where they lie, but
+Godot binds whole buffers, so `slice` lifts each piece into a buffer of its own, and both runtimes
+go through it to dispatch the same kernels in the same order.
+
+The decoders are told the byte they write at, as they are told the bytes they read from: a
+layer's experts are decoded into their two buffers where they will be read, with no copy made
+after, which is the only way Godot could make them, binding whole buffers as it does.
+
+A device binds so much of one buffer at a time, 4 GiB on the Radeon and 128 MiB on llvmpipe, and
+an archive can be larger. A tensor whose pages lie past that reach is read from a binding that
+begins up to 256 bytes before its first array, with its arrays found from there.
 
 </details>
 
@@ -104,6 +174,28 @@ passed until something larger ran.
   made for a dispatch and dropped when the call returned; the batch still bound them, and the
   next submit lost the device. Now a recorded dispatch pins the buffers it binds, and a buffer
   its caller freed goes when the last of them is recorded over.
+- **A kernel must not write over what it reads.** Qwen3's norms over its queries and keys were
+  done in place, with one buffer bound as read-only and as writable in the same dispatch. Vulkan
+  leaves that to the device: the Python host happened to come out right every time, and under
+  Godot the logits of the same prompt differed from run to run, by a tenth. The normalised
+  queries and keys go to buffers of their own.
+- **...nor read through one binding what it writes through another.** The activation was left
+  written over the gate it read, and the matrix kernel and the mixture's sum added a residual
+  from a second binding of the buffer they wrote. The Python host came out right again. Under
+  Godot, on the last row of a full chunk of 16 and on no other, the kernel after the activation
+  multiplied the gate as it was before it, in 6 runs of 10; with a fresh submit just before the
+  activation, in every run. All three kernels now read the value they overwrite through the one
+  read-write binding they write by, so there is no second binding to give the same buffer.
+- **A block of threads is wider than a narrow row.** The activation launches 64 threads a row,
+  and a shared expert's row is 16 or 32 wide: the threads past the width indexed on into the next
+  row and applied the activation to it a second time. The first row was always right and the
+  second was right when its own block won the race: the Radeon did, llvmpipe did not. A thread
+  past the width now returns.
+- **A number decoded into half is not read as a float.** GLM's router chooses experts by a small
+  correction the archive keeps, which was decoded into float16 like every weight and handed to a
+  kernel that read floats: two halves for one number, near zero, so the experts were chosen by
+  their raw scores. The one-group model passed by luck and the two-group one failed; the
+  correction is read back and held in float32.
 - **One submit that runs for seconds is taken for a hung GPU.** An entropy-coded archive's
   tensors, decoded one after another, took six to eight seconds in the one submit, and the driver
   reset the device. The decodes write buffers of their own and read the archive alone, so they are
@@ -111,6 +203,17 @@ passed until something larger ran.
   loads in 0.8 s under `weights`.
 - **`exp` is left to the device.** It is within 4e-6 relative on both devices here, and the
   forward pass is held to torch to within float32 noise rather than to the bit.
+- **A single token cannot show a wrong query.** A token attends to itself alone, and comes out
+  with its own value whatever its query is. Qwen3.5's queries are cut a head at a time out of
+  what its query matrix makes, and were first cut as one run of a row: a prompt of one token was
+  torch's to 1e-7, and one of two was out by 0.2. A test of attention wants two tokens at the
+  least.
+- **A layer that keeps a state reads everything it is given.** The prefill took chunks of 16 up to
+  the prompt's last token, and then the decode step took that token again. For two increments no
+  family showed it: a position is the same however many times its key and value are written. With
+  a linear-attention layer the token was read twice, and the logits that followed were out by a
+  few hundredths. The last chunk is cut short of the last token, and `prompt_chunks` is held to
+  that on its own.
 
 </details>
 
@@ -132,34 +235,67 @@ passed until something larger ran.
   fast enough. A stream that said where each page starts would let a thread take a page.
 - **llvmpipe holds a 128 MB buffer**, by its own limit: the tests run there, a real model does not.
 - **Godot has no rendering device in headless mode.** The example needs a window server; its
-  tokenizer check runs headless, and the rest was run through the display.
-- Sliding-window attention is written and not run against a model that has one. There is one
-  sequence at a time, no top-p, no mixture of experts, and no blend of a trajectory's pages: the
-  virtual depth of the Python runtime is not in the shaders.
+  tokenizer tests run headless, and the rest was run through the display.
+- **Godot's runtime makes the default rotation's tables alone.** A model scaled another way, or
+  with LongRoPE's, is refused there with a message saying so, and runs from Python.
+- Sliding-window attention, Phi-3's part-turned head, every mixture of experts and Qwen3.5's
+  layers are held to small models alone: no real model with any of them has been run, and the
+  smallest named mixture is 61 GB in bf16. A Qwen3.5 of a real size has heads of 256 and states
+  of 128 by 128, where the small ones have 32 and 16 by 16. There is one sequence at a time, no
+  top-p, and no blend of a trajectory's pages: the virtual depth of the Python runtime is not in
+  the shaders.
+- **A linear-attention layer's kernel is not quick, and has not been made to be.** Each thread of
+  a head makes the row's unit vectors over again, and the state is read from memory three times
+  and written twice for each token. A real model has not been run to time it.
 
 ## Tests
 
 ```sh
-PYTHONPATH=src python3 -m pytest tests/test_shader.py
+PYTHONPATH=src python3 -m pytest tests/test_shader.py tests/test_shader_rope.py tests/test_shader_models.py tests/test_shader_godot.py
 ```
 
 They run on every device the host can open and skip themselves where there is none; the CI runs
 them on lavapipe, Mesa's software Vulkan, and checks first that a device is there to run them on.
-The decoders are held to the Python decoders' bits, both matrix kernels to NumPy, the sampler on
-fixed logits to the shares it should draw, and the model to torch in float32 on six residency and
-codec combinations, with every prompt from one token to a chunk and a ragged tail.
+The decoders are held to the Python decoders' bits, both matrix kernels to NumPy, the selecting
+one to an einsum over the expert each slot chose, the router to NumPy in six of its shapes and on
+ties, the mixture's sum in its three, the sampler on fixed logits to the shares it should draw,
+and the model to torch in float32 on six residency and codec combinations, with every prompt from
+one token to a chunk and a ragged tail. Qwen3.5's kernels are each held to a reference in double:
+the convolution over a chunk and the state it leaves, the delta rule over a chunk and then a token
+with the state it leaves, the gated norm, the gate, and a norm that adds one to its gain.
+
+`test_shader_rope.py` holds the rotary tables of each kind to transformers' to the bit, Qwen3.5's
+interleaved one among them, and `test_shader_models.py` a small model of each family to torch's
+logits and greedy tokens, in both
+residencies, and a layer's mixture with a dense one before it, with a shared expert under a gate
+or without one, Qwen3.5 as a checkpoint under a vision tower, and Flint's layers to the reference
+written from its modelling file.
+`test_shader_godot.py` runs Godot itself, headless: the tokenizer against the
+tokenizers library on files made there and on those in a Hugging Face cache, and its NFC against
+Unicode's. Those skip where Godot is not installed. The model itself is run through Godot's
+display by `examples/godot/tests/run_model.gd`, which prints what `waeq.shader` gives in Python:
+that was done for every family above, on the same archives, and gave the same tokens.
 
 ## Layout
 
 ```
-glsl/                 the shaders: decode_* (a page codec's pages to weights), embed, linear (a token, and 16 rows
-                      as linear16), rmsnorm, rope, attention, swiglu, sample; waeq_float.glsl, what several share
+glsl/                 the shaders: decode_* (a page codec's pages to weights, where they are told to), embed,
+                      linear (a token, and 16 rows as linear16; over slots where each reads the expert it chose),
+                      rmsnorm (with a gain a family adds one to, where it has one), rope, attention (with a sink a
+                      head where the model has one), gate (the sigmoid of a head's gate over attention's output),
+                      swiglu, route (a mixture's router), moe_sum (what its experts made, under their weights),
+                      conv (a linear attention's convolution, over what its state holds), delta (its gated delta
+                      rule, a row at a time, over the state a head keeps), gnorm (the rule's output under its
+                      norm and gate), slice (a piece of each of a buffer's rows into a buffer of its own),
+                      sample; waeq_float.glsl, what several share
 host/waeq_vk.c        the compute host: buffers, pipelines, recorded batches a slot each, and what binds them
 build.sh              builds both into build/ (gitignored), as does the first use of either
 src/waeq/shader/
   vk.py               the host through ctypes: Device, Buffer, Pipeline
   build.py, spirv.py  the shaders by name, and their push constants read from the SPIR-V
   decode.py           the page equations: PageData, Equations, a Code
-  model.py            ShaderCausalLM
-  export.py           what a Godot project takes: the SPIR-V, and the curve axis
+  rope.py             the rotary tables, pure functions of a config, transformers' to the bit
+  model.py            Shape (what an archive's model is, its layers, their experts and its linear attention), the
+                      chunks a prompt is prefilled in, ShaderCausalLM
+  export.py           what a Godot project takes: the SPIR-V, the curve axis, and the tables NFC takes
 ```

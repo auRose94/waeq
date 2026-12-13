@@ -13,6 +13,9 @@
 // A reduction leaves its result in thread 0's slot of the shared array, and every thread reads
 // it there. The array is shared by all of them, so a barrier stands between that read and the
 // next stage writing its own values into the same slots.
+//
+// Where the model has them, a head's learned logit, its sink, is one more score in the softmax
+// and attends to nothing: it takes a share of the weights from every position.
 
 layout(local_size_x = 64) in;
 
@@ -22,6 +25,7 @@ layout(std430, binding = 2) readonly buffer KeyCache { float values[]; } cache_k
 layout(std430, binding = 3) readonly buffer ValueCache { float values[]; } cache_v;
 layout(std430, binding = 4) buffer Scores { float values[]; } scores;  // [rows][heads][score_stride]
 layout(std430, binding = 5) buffer Output { float values[]; } attn_out;  // [rows][heads * head_dim]
+layout(std430, binding = 6) readonly buffer Sinks { uint words[]; } sink_values;  // float16, one a head, where the model has them
 
 layout(push_constant) uniform Push {
     uint heads;
@@ -31,6 +35,7 @@ layout(push_constant) uniform Push {
     uint score_stride;  // floats from one head's scores to the next
     uint scale_bits;  // 1 / sqrt(head_dim), as the bits of a float
     uint window;  // a sliding window's width, or 0 for none
+    uint sink;  // 1: each head has a learned logit of its own, attending to nothing, in the softmax
 };
 
 shared float s_reduce[64];
@@ -94,6 +99,9 @@ void main() {
     s_reduce[tid] = total;
     reduce_sum();
     total = s_reduce[0];
+    // a head's learned logit stands in the softmax as one more score, and takes its share of
+    // the weights away from every position: not multiplied by the scale, as the scores are
+    if (sink != 0u) total += exp(unpackHalf2x16(sink_values.words[head >> 1u])[head & 1u] - top);
     barrier();
 
     for (uint d = tid; d < head_dim; d += 64u) {

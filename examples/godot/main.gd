@@ -63,8 +63,8 @@ func _load() -> bool:
 	await get_tree().process_frame
 	var started := Time.get_ticks_msec()
 	_model = WaeqModel.open(_archive.text, _device)
-	if _model.shape.is_empty():
-		_status.text = "%s is not a .waeq archive" % _archive.text
+	if _model == null:
+		_status.text = "%s is not an archive the shaders run here: the log says why" % _archive.text
 		return false
 	_status.text = "%d layers, %.1f s to load, %.0f MB of float16 held" % [
 		_model.shape["layers"], (Time.get_ticks_msec() - started) / 1000.0, _model.held_bytes / 1e6]

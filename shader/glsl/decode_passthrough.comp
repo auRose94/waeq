@@ -11,9 +11,10 @@ layout(std430, binding = 1) buffer Weights { uint words[]; } out_weights;
 layout(push_constant) uniform Push {
     uint out_words;  // words to copy, two float16 to a word
     uint at;         // byte of the first word in the payload
+    uint out_at;     // byte of the first word in the output
 };
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i < out_words) out_weights.words[i] = payload.words[(at >> 2) + i];
+    if (i < out_words) out_weights.words[(out_at >> 2u) + i] = payload.words[(at >> 2) + i];
 }

@@ -3,8 +3,10 @@ extends SceneTree
 ##
 ##     godot --path examples/godot --script res://tests/run_model.gd -- --archive MODEL.waeq
 ##             --prompt "Hello" --tokens 32 [--residency weights|equations] [--temperature 0.8 --top-k 20 --seed 7]
+##             [--logits: the prompt's logits instead of a generation, a row a token]
 ##
-## Prints one line of JSON: the ids generated and the text, to compare with waeq's own runtime.
+## Prints one line of JSON: the ids generated and the text, or the logits, to compare with waeq's
+## own runtime.
 ## Godot in headless mode has no rendering device, so this needs a display.
 
 
@@ -34,11 +36,17 @@ func _init() -> void:
 		return
 	var model := WaeqModel.open(archive, device, residency)
 	var loaded := Time.get_ticks_msec()
-	if model.shape.is_empty():
-		print("RESULT " + JSON.stringify({"error": "not read"}))
+	if model == null:
+		print("RESULT " + JSON.stringify({"error": "not read, or a model these shaders do not run: the log says why"}))
 		quit(2)
 		return
 	var prompt_ids: PackedInt32Array = model.tokenizer.encode(prompt) if model.tokenizer != null else PackedInt32Array([1, 5, 7, 8, 9, 3, 12])
+	if "--logits" in args:
+		print("RESULT " + JSON.stringify({"logits": model.logits(prompt_ids), "vocab": model.shape["vocab"]}))
+		model.close()
+		device.free()
+		quit()
+		return
 	model.set_sampling(temperature, top_k, seed)
 	var out := model.generate(prompt_ids, tokens)
 	var done := Time.get_ticks_msec()

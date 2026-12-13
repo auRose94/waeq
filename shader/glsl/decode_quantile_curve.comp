@@ -27,6 +27,7 @@ layout(push_constant) uniform Push {
     uint count;       // coefficients of a page's polynomial, the degree plus one
     uint coeffs_at;   // byte of the first page's coefficients, float16 `count` a page
     uint idx_at;      // byte of the first packed coordinate
+    uint out_at;      // byte of the first weight's word in the output
 };
 
 const uint SLOTS = 128u;  // a workgroup's slots, which is 64 threads taking two each
@@ -76,5 +77,5 @@ void main() {
     }
     barrier();
     for (uint w = tid; w < SLOTS / 2u; w += 64u)
-        if ((first >> 1) + w < out_words) out_weights.words[(first >> 1) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16);
+        if ((first >> 1) + w < out_words) out_weights.words[(out_at >> 2u) + (first >> 1) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16);
 }

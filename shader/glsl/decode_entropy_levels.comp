@@ -42,6 +42,7 @@ layout(push_constant) uniform Push {
     uint centroids_at;      // byte of the first cell's mean in the payload, float32 a cell
     uint order_at;          // byte of `order` in the tables
     uint max_length;        // the longest code in the table
+    uint out_at;            // byte of the first weight's word in the output
 };
 
 // The three short tables, where a symbol reads them a few times.
@@ -105,6 +106,6 @@ void main() {
             float scale = half_of(payload.words[(scale_at >> 2u) + (page >> 1u)], page & 1u);
             word |= f32_to_f16_bits(mean * scale) << (16u * part);
         }
-        out_weights.words[(slot0 + i) >> 1u] = word;
+        out_weights.words[(out_at >> 2u) + ((slot0 + i) >> 1u)] = word;
     }
 }

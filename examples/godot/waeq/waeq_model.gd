@@ -4,8 +4,31 @@ extends RefCounted
 ##
 ## The same SPIR-V the Vulkan host of waeq runs (shader/glsl) does all the work: the page
 ## equations that make the archive's weights, and a Llama-family decoder layer, an RMSNorm,
-## rotary attention with grouped queries and a gated MLP, which is what Llama, Mistral and Qwen2
-## are. Nothing else is needed, no GDExtension, and it runs wherever Godot exports to.
+## rotary attention with grouped queries and a gated MLP, which is what Llama, Mistral, Qwen2,
+## Qwen3, SmolLM and Phi are. How each layer attends and where it turns its queries is read from
+## the archive's config: full or behind a sliding window, turned by a table of the default kind
+## or by none. Nothing else is needed, no GDExtension, and it runs wherever Godot exports to.
+##
+## A layer may route each token among experts, beside an expert every token goes to where the
+## model has one: the router is Qwen2's, Qwen3's, GLM's or Flint's, read from the config, and the
+## experts are held side by side in float16, the one way a mixture is held here. Flint's learned
+## logit a head is in the softmax where the model keeps one.
+##
+## Qwen3.5 keeps three layers in four from attending over a cache at all: a linear attention,
+## which holds what it has read in a state of its own, by a gated delta rule, in a buffer a layer
+## for its convolution and one for the rule. The fourth layer's attention output goes under a
+## gate, a quarter of each head turns, and every norm adds one to its gain. A checkpoint of the
+## family as released keeps its text under a vision tower, under `text_config` and
+## `model.language_model`: the text is read through both, and the tower is left where it lies.
+##
+## Godot binds whole buffers, with no offset into one. A family that fuses its matrices keeps the
+## keys and the values of a row after its queries, and the up of a row after its gate: the slice
+## kernel brings each into a buffer of its own first, and the Python runtime goes through the same
+## kernel, so the two dispatch the same shaders in the same order and give the same tokens.
+##
+## What this script does not make is the tables of the other kinds of rotary position, which the
+## Python runtime makes (waeq.shader.rope): an archive whose config scales its positions, or
+## stretches them past a training length, is refused at load with the reason.
 ##
 ## Three lists of dispatches are made once at load: one for a chunk of a prompt, one that also
 ## scores it, and one for a token. A token is its list run over again: the last kernel of the
@@ -13,7 +36,9 @@ extends RefCounted
 ##
 ## Under "weights" every page equation is evaluated at load and a token reads float16. Under
 ## "equations" each layer's tensors are evaluated into scratch by every token before it uses them:
-## a slower token, for a device that holds little more than the archive.
+## a slower token, for a device that holds little more than the archive. A mixture of experts is
+## held as float16 weights alone: under equations every expert of a layer would be evaluated at
+## every token, where a token goes to a few of them.
 ##
 ## A dispatch in Godot is not ordered after the one before it unless a barrier is put between
 ## them: ten of them in one list, each doubling what the one before wrote, end at twice the
@@ -25,20 +50,11 @@ const ROWS := 16
 const GENERATED := "res://waeq/generated"
 const DEFAULT_POSITIONS := 4096
 const RESIDENCIES := ["weights", "equations"]
-const LAYER_PARTS := [
-	["norm1", "input_layernorm.weight"],
-	["q", "self_attn.q_proj.weight"],
-	["q_bias", "self_attn.q_proj.bias"],
-	["k", "self_attn.k_proj.weight"],
-	["k_bias", "self_attn.k_proj.bias"],
-	["v", "self_attn.v_proj.weight"],
-	["v_bias", "self_attn.v_proj.bias"],
-	["o", "self_attn.o_proj.weight"],
-	["norm2", "post_attention_layernorm.weight"],
-	["gate", "mlp.gate_proj.weight"],
-	["up", "mlp.up_proj.weight"],
-	["down", "mlp.down_proj.weight"],
-]
+const FULL := "full_attention"
+const SLIDING := "sliding_attention"
+const LINEAR := "linear_attention"
+## The families whose every norm adds one to its gain before it multiplies by it.
+const PLUS_ONE := ["qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe"]
 
 
 class Step:
@@ -61,6 +77,7 @@ var shape: Dictionary = {}
 var tokenizer: WaeqTokenizer
 
 var _manifest: Dictionary = {}
+var _names: Dictionary = {}  ## the end of a model tensor's name -> its name in the archive
 var _entries: Dictionary = {}  ## an entry's name -> the entry
 var _members: Dictionary = {}  ## a tensor of a trajectory's name -> [its entry, which basis]
 var _payload_bytes := PackedByteArray()
@@ -77,18 +94,49 @@ var _params: RID
 var _tokens: RID
 var _x: RID
 var _normed: RID
+var _qkv: RID
+var _qg: RID  ## what a gated layer's query matrix makes: a head's queries, then its gate
+var _gate_up: RID
 var _q: RID
 var _qrot: RID
 var _attn: RID
 var _k: RID
 var _v: RID
+var _qn: RID  ## the queries and the keys, normalised
+var _kn: RID
 var _gate: RID
 var _up: RID
 var _scores: RID
 var _logits: RID
 var _cache_k: Array[RID] = []
 var _cache_v: Array[RID] = []
-var _rope: RID
+var _conv_state: Array[RID] = []  ## a linear-attention layer's convolution: the last inputs of a channel, a buffer a layer
+var _delta_state: Array[RID] = []  ## and what its delta rule holds, a matrix a value head
+var _conv_bytes := 0
+var _state_bytes := 0
+var _mixed: RID  ## what goes into the layer's convolution, and what it leaves
+var _conv_out: RID
+var _dz: RID  ## the gate of the layer's norm
+var _db: RID  ## a token's share
+var _da: RID  ## and its step
+var _core: RID  ## what the delta rule made
+var _normed_core: RID  ## and what it is under the layer's norm
+var _ones: RID  ## the gain of a query or key norm a checkpoint does not keep
+var _no_sink: RID  ## no logit attending to nothing: zeros, one a head
+var _no_correction: RID  ## no bias to choose experts by: zeros, one an expert
+var _ropes: Array[RID] = []  ## a table a kind of layer turns by
+var _expert_weights: Array = []  ## a layer -> [the gates and ups of its experts, their downs], or []
+var _corrections: Dictionary = {}  ## a router's correction, as float
+var _counts: Dictionary = {}  ## a number of slots -> a parameters block whose rows say it
+var _chosen: RID
+var _router: RID
+var _routing: RID
+var _expert_feed: RID
+var _expert_up: RID
+var _expert_act: RID
+var _expert_out: RID
+var _shared_out: RID
+var _shared_logit: RID
 var _prefill: Array[Step] = []
 var _score: Array[Step] = []
 var _decode: Array[Step] = []
@@ -102,6 +150,11 @@ static func open(path: String, device: RenderingDevice, residency := "weights", 
 	model.device = device
 	model.residency = residency
 	model._read(path)
+	if model.shape.is_empty():
+		return null
+	if residency == "equations" and model._routes():
+		push_error("a mixture of experts is held as float16 weights alone: under equations every expert of a layer would be evaluated at every token, where a token goes to a few of them")
+		return null
 	model.max_positions = maxi(
 		1,
 		max_positions
@@ -132,11 +185,11 @@ func close() -> void:
 ## The prompt's logits, a row a token: `count` floats for each of its tokens, read back flat.
 func logits(prompt: PackedInt32Array) -> PackedFloat32Array:
 	var out := PackedFloat32Array()
+	_reset()  # once a prompt: the chunks after the first read what a linear-attention layer kept of the ones before
 	var at := 0
 	while at < prompt.size():
 		var rows := mini(ROWS, prompt.size() - at)
-		_reset()
-		_place(at, prompt.slice(at, at + rows))
+		_place(at, prompt.slice(at, at + rows), prompt.size())
 		_run(_score)
 		var bytes := device.buffer_get_data(_logits, 0, 4 * rows * int(shape["vocab"]))
 		out.append_array(bytes.to_float32_array())
@@ -151,10 +204,10 @@ func begin(prompt: PackedInt32Array) -> void:
 	var at := 0
 	while at < prompt.size() - 1:
 		var rows := mini(ROWS, prompt.size() - 1 - at)
-		_place(at, prompt.slice(at, at + rows))
+		_place(at, prompt.slice(at, at + rows), prompt.size())
 		_run(_prefill)
 		at += rows
-	_place(prompt.size() - 1, prompt.slice(prompt.size() - 1, prompt.size()))
+	_place(prompt.size() - 1, prompt.slice(prompt.size() - 1, prompt.size()), prompt.size())
 
 
 ## One token: a step over the prompt's last token. Call `begin` first.
@@ -202,36 +255,358 @@ func _read(path: String) -> void:
 			for k in range(entry["member_names"].size()):
 				_members[entry["member_names"][k]] = [entry, k]
 
-	var config: Dictionary = _manifest["model_config"]
+	# the config of the text: a model with a vision tower keeps it apart under text_config and
+	# says nothing of it at the top, as the released Qwen3.5 checkpoints do. There the text's own
+	# config is laid over the whole's
+	var config := {}
+	config.merge(_manifest["model_config"])
+	if config.get("text_config") is Dictionary:
+		config.merge(config["text_config"], true)
+	var model: String = config.get("model_type", "")
+	_where()
 	if config.get("hidden_act", "silu") != "silu":
-		push_error("the shaders know silu, and this model's activation is %s" % config["hidden_act"])
-		return
+		return _refuse("the shaders know silu, and this model's activation is %s" % config["hidden_act"])
 	var heads := int(config["num_attention_heads"])
 	var kv_heads := int(config.get("num_key_value_heads", heads))
-	var embedding: Array = _pages("model.embed_tokens.weight")["shape"]
-	var q_width := int(_pages("model.layers.0.self_attn.q_proj.weight")["shape"][0])
+	@warning_ignore("integer_division")
+	var head_dim := int(config["head_dim"]) if config.get("head_dim") != null else int(config["hidden_size"]) / heads
 	var layers := 0
-	while not _entry("model.layers.%d.self_attn.o_proj.weight" % layers).is_empty():
+	while _names.has("layers.%d.input_layernorm.weight" % layers):  # the first norm of a layer, which every family keeps
 		layers += 1
-	var window := int(config["sliding_window"]) if config.get("use_sliding_window", false) else 0
+	# which layers keep a linear attention, and which an attention over a cache: one of the two
+	var linear := []
+	var attending := []
+	for layer in range(layers):
+		var keeps_linear := _names.has("layers.%d.linear_attn.out_proj.weight" % layer)
+		var keeps_attention := _names.has("layers.%d.self_attn.o_proj.weight" % layer)
+		if keeps_linear == keeps_attention:
+			return _refuse("%s keeps layer %d with %s" % [path, layer, "both a linear attention and a self-attention" if keeps_linear else "neither a linear attention nor a self-attention"])
+		if keeps_linear:
+			linear.append(layer)
+		else:
+			attending.append(layer)
+	if attending.is_empty():
+		return _refuse("the shaders run no model whose every layer is a linear attention")
+	var first_at := "layers.%d." % attending[0]
+	var fused := _names.has(first_at + "self_attn.qkv_proj.weight")
+	# a query matrix twice the width of the queries makes a gate beside each head's: Qwen3.5's
+	var gated := false
+	var q_width := heads * head_dim
+	var kv_width := kv_heads * head_dim
+	if not fused:
+		var kept := int(_pages(_names[first_at + "self_attn.q_proj.weight"])["shape"][0])
+		gated = kept == 2 * heads * head_dim
+		@warning_ignore("integer_division")
+		q_width = kept / 2 if gated else kept
+		kv_width = int(_pages(_names[first_at + "self_attn.k_proj.weight"])["shape"][0])
+		if gated and _names.has(first_at + "self_attn.q_proj.bias"):
+			return _refuse("the shaders read no bias beside a gated layer's queries")
+	# which layers route their tokens among experts, and which feed every token alike
+	var experts := []
+	var dense := []
+	for layer in range(layers):
+		if _names.has("layers.%d.mlp.gate.weight" % layer):
+			var read := _experts(config, layer)
+			if read.is_empty():
+				return  # refused, and the log says why
+			experts.append(read)
+		else:
+			experts.append({})
+			dense.append(layer)
+	var first := "layers.%d." % (dense[0] if not dense.is_empty() else 0)
+	var fused_feed := _names.has(first + "mlp.gate_up_proj.weight")
+	var intermediate := 0  # the width of a dense layer's gated MLP, 0 where the model has none
+	if not dense.is_empty():
+		@warning_ignore("integer_division")
+		intermediate = int(_pages(_names[first + "mlp.gate_up_proj.weight"])["shape"][0]) / 2 if fused_feed else int(_pages(_names[first + "mlp.gate_proj.weight"])["shape"][0])
+	var embedding: Array = _pages(_names["embed_tokens.weight"])["shape"]
+	var delta := {}  # what the linear-attention layers are
+	if not linear.is_empty():
+		delta = _delta(config, linear, int(embedding[1]))
+		if delta.is_empty():
+			return  # refused, and the log says why
+	var final_norm := ""
+	for candidate in ["norm.weight", "final_layernorm.weight"]:
+		if _names.has(candidate):
+			final_norm = candidate
+	if final_norm == "" or layers == 0:
+		return _refuse("%s keeps no final norm or no layer" % path)
+
+	# how each layer attends, and which table turns it: one a kind of layer, of the default rope
+	var types: Array = config.get("layer_types", [])
+	var scaling: Dictionary = config.get("rope_scaling") if config.get("rope_scaling") != null else config.get("rope_parameters", {})
+	if scaling.has("rope_type") or scaling.has("type"):
+		var kind_of_rope: String = scaling.get("rope_type", scaling.get("type"))
+		if kind_of_rope != "default":
+			return _refuse("this script makes the tables of the default rotary position alone, and this model's is %s: waeq.shader in Python runs it" % kind_of_rope)
+	@warning_ignore("integer_division")
+	var rotated := head_dim if config.get("partial_rotary_factor") == null else 2 * ((int(head_dim * float(config["partial_rotary_factor"])) + 1) / 2)
+	var tables := {}  # a kind of layer -> the index of its table
+	var ropes := []  # a table -> [the base period of its angles, the coordinates of a head that turn]
+	var plan := []
+	for layer in range(layers):
+		var kind: String = types[layer] if layer < types.size() else FULL
+		if kind != FULL and kind != SLIDING and kind != LINEAR:
+			return _refuse("the shaders know a layer in full attention, behind a sliding window, and Qwen3.5's linear attention, and layer %d is %s" % [layer, kind])
+		if linear.has(layer) != (kind == LINEAR):
+			return _refuse("the config kinds layer %d as %s and the archive keeps it as %s" % [layer, kind, "linear_attn" if linear.has(layer) else "self_attn"])
+		if kind == SLIDING and (int(config.get("sliding_window", 0)) <= 0 or (model == "smollm3" and not config.get("use_sliding_window", false))):
+			return _refuse("a layer behind a sliding window needs the width of it, sliding_window, in the config")
+		var index := -1
+		if kind != LINEAR and not _unplaced(config, layer):
+			if not tables.has(kind):
+				tables[kind] = ropes.size()
+				ropes.append([float(scaling.get("rope_theta", config.get("rope_theta", 10000.0))), rotated])
+			index = tables[kind]
+		plan.append({
+			"attention": kind,
+			"window": int(config["sliding_window"]) if kind == SLIDING else 0,
+			"rope": index,
+			"linear": linear.find(layer),  # its place among the layers that keep a state, -1 where it keeps none
+		})
 	shape = {
 		"hidden": int(embedding[1]),
 		"vocab": int(config.get("vocab_size", embedding[0])),
-		"intermediate": int(_pages("model.layers.0.mlp.gate_proj.weight")["shape"][0]),
+		"intermediate": intermediate,
 		"heads": heads,
 		"kv_heads": kv_heads,
-		"head_dim": q_width / heads,
+		"head_dim": head_dim,
 		"q_width": q_width,
-		"kv_width": q_width / heads * kv_heads,
+		"kv_width": kv_width,
 		"layers": layers,
 		"eps": float(config.get("rms_norm_eps", 1e-6)),
-		"rope_theta": float(config.get("rope_theta", 10000.0)),
-		"window": window,
+		"norm": final_norm,
+		"fused": fused,
+		"fused_feed": fused_feed,
+		"qk_norm": _names.has(first_at + "self_attn.q_norm.weight"),
+		"gated": gated,
+		"plus_one": model in PLUS_ONE,
+		"delta": delta,
+		"experts": experts,
+		"plan": plan,
+		"ropes": ropes,
 	}
 	if _manifest.get("tokenizer_files", {}).has("tokenizer.json"):
 		tokenizer = WaeqTokenizer.from_bytes(_manifest["tokenizer_files"]["tokenizer.json"])
 		if tokenizer == null:
-			push_warning("the archive's tokenizer is not one WaeqTokenizer reads: give ids to generate")
+			push_warning("the archive's tokenizer is left unread, so nothing can be typed to it: generate takes ids, and the log above says what in it was not read")
+
+
+## A model this script does not run: said why, and nothing is left of it to build.
+func _refuse(reason: String) -> void:
+	push_error(reason)
+	shape = {}
+
+
+## Whether any layer routes its tokens among experts.
+func _routes() -> bool:
+	for layer in range(int(shape["layers"])):
+		if not shape["experts"][layer].is_empty():
+			return true
+	return false
+
+
+## Where a layer keeps the expert every token goes to, by the ends of its tensors' names, or "":
+## GLM names it in the plural.
+func _shared(at: String) -> String:
+	for end in ["mlp.shared_experts", "mlp.shared_expert"]:
+		if _names.has(at + end + ".gate_proj.weight"):
+			return at + end
+	return ""
+
+
+## The mixture of experts of a layer: what there is from the archive, and what is done with it
+## from the config. Empty where the model is refused, the log saying why.
+func _experts(config: Dictionary, layer: int) -> Dictionary:
+	var at := "layers.%d." % layer
+	var count := 0
+	while _names.has("%smlp.experts.%d.gate_proj.weight" % [at, count]):
+		count += 1
+	if count < 2:
+		_refuse("layer %d of this model routes its tokens among %d experts" % [layer, count])
+		return {}
+	for index in range(count):
+		if _names.has("%smlp.experts.%d.gate_proj.bias" % [at, index]):
+			_refuse("the shaders read an expert without biases")
+			return {}
+		for part in ["gate", "up", "down"]:
+			if not _names.has("%smlp.experts.%d.%s_proj.weight" % [at, index, part]):
+				_refuse("the archive keeps expert %d of layer %d without its matrices" % [index, layer])
+				return {}
+	var width := int(_pages(_names["%smlp.experts.0.gate_proj.weight" % at])["shape"][0])
+	if width % 2 == 1:
+		_refuse("an expert of layer %d is %d wide, which puts a weight across the edge of a word" % [layer, width])
+		return {}
+	var taken := int(config["num_experts_per_tok"])
+	if taken < 1 or taken > 64 or taken > count:
+		_refuse("the config sends a token to %d of layer %d's %d experts" % [taken, layer, count])
+		return {}
+	var shared_at := _shared(at)
+	var shared := int(_pages(_names[shared_at + ".gate_proj.weight"])["shape"][0]) if shared_at != "" else 0
+	var kind: String = config.get("model_type", "")
+	var declared := {"qwen3_moe": config.get("num_experts"), "qwen3_5_moe_text": config.get("num_experts"), "qwen2_moe": config.get("num_experts"), "flint": config.get("num_experts")}
+	declared["glm4_moe"] = config.get("num_local_experts", config.get("n_routed_experts"))
+	if declared.has(kind) and declared[kind] != null and int(declared[kind]) != count:
+		_refuse("the config counts %d experts and the archive keeps %d in layer %d" % [int(declared[kind]), count, layer])
+		return {}
+	var ways := {
+		"qwen3_moe": {"sigmoid": false, "epsilon": false, "scale": 1.0, "groups": 1, "keep": 1},
+		# Qwen3.5's mixture: a softmax, the best few shared out again, beside a shared expert under a gate
+		"qwen3_5_moe_text": {"sigmoid": false, "epsilon": false, "scale": 1.0, "groups": 1, "keep": 1},
+		"qwen2_moe": {"sigmoid": false, "epsilon": false, "scale": 1.0, "groups": 1, "keep": 1},
+		"flint": {"sigmoid": true, "epsilon": false, "scale": 1.0, "groups": 1, "keep": 1},
+		"glm4_moe": {
+			"sigmoid": true,
+			"epsilon": true,
+			"scale": float(config.get("routed_scaling_factor", 1.0)),
+			"groups": int(config.get("n_group") if config.get("n_group") != null else 1),
+			"keep": int(config.get("topk_group") if config.get("topk_group") != null else 1),
+		},
+	}
+	if not ways.has(kind):
+		_refuse("the shaders know the routers of Qwen2, Qwen3, Qwen3.5's, GLM and Flint, and this model's is %s" % kind)
+		return {}
+	if kind == "flint" and config.get("router_score_function", "sigmoid") != "sigmoid":
+		_refuse("the shaders know Flint's sigmoid router, and this one's is %s" % config["router_score_function"])
+		return {}
+	var way: Dictionary = ways[kind]
+	var groups := int(way["groups"])
+	if groups < 1 or groups > 64 or count % groups != 0 or int(way["keep"]) < 1 or int(way["keep"]) > groups:
+		_refuse("the experts of layer %d come in %d groups of which %d are kept, which is not read" % [layer, groups, int(way["keep"])])
+		return {}
+	return {
+		"count": count,
+		"taken": taken,
+		"intermediate": width,
+		"sigmoid": way["sigmoid"],
+		"normalise": bool(config.get("norm_topk_prob", true)),
+		"epsilon": way["epsilon"],
+		"scale": way["scale"],
+		"groups": groups,
+		"keep": int(way["keep"]),
+		"shared": shared,
+		"shared_at": shared_at,
+		"gated": _names.has(at + "mlp.shared_expert_gate.weight"),
+	}
+
+
+## What the linear-attention layers of a model are, read from the first of them: the widths from
+## the tensors, which are the truth of a checkpoint, and the count of key heads from the config,
+## which no shape says. Empty where the model is refused, the log saying why.
+func _delta(config: Dictionary, linear: Array, hidden: int) -> Dictionary:
+	var at := "layers.%d.linear_attn." % linear[0]
+	var shapes := {}
+	for part in ["in_proj_qkv.weight", "in_proj_z.weight", "in_proj_b.weight", "in_proj_a.weight", "conv1d.weight", "A_log", "dt_bias", "norm.weight", "out_proj.weight"]:
+		if not _names.has(at + part):
+			_refuse("the archive does not keep %s%s" % [at, part])
+			return {}
+		shapes[part] = _shape_of(at + part)
+	for layer in linear:
+		if _names.has("layers.%d.linear_attn.conv1d.bias" % layer):
+			_refuse("the shaders read a linear attention's convolution without a bias")
+			return {}
+	var conv_width := int(shapes["in_proj_qkv.weight"][0])
+	var value_width := int(shapes["out_proj.weight"][1])
+	var value_heads := int(shapes["in_proj_b.weight"][0])
+	var kernel := int(shapes["conv1d.weight"][shapes["conv1d.weight"].size() - 1])
+	if not config.has("linear_num_key_heads"):
+		_refuse("this model keeps a linear attention whose config does not say how many key heads it has")
+		return {}
+	var key_heads := int(config["linear_num_key_heads"])
+	@warning_ignore("integer_division")
+	var value_dim := value_width / value_heads
+	@warning_ignore("integer_division")
+	var key_width := (conv_width - value_width) / 2
+	@warning_ignore("integer_division")
+	var key_dim := key_width / key_heads
+	if value_heads % key_heads != 0 or value_width % value_heads != 0 or (conv_width - value_width) % 2 != 0 or key_width % key_heads != 0 or kernel < 1:
+		_refuse("this model keeps a linear attention of %d value heads over %d key heads and %d channels of convolution, which make no whole heads" % [value_heads, key_heads, conv_width])
+		return {}
+	var wanted := {
+		"in_proj_qkv.weight": [conv_width, hidden],
+		"in_proj_z.weight": [value_width, hidden],
+		"in_proj_b.weight": [value_heads, hidden],
+		"in_proj_a.weight": [value_heads, hidden],
+		"conv1d.weight": [conv_width, 1, kernel],
+		"A_log": [value_heads],
+		"dt_bias": [value_heads],
+		"norm.weight": [value_dim],
+		"out_proj.weight": [hidden, value_width],
+	}
+	for part in wanted:
+		if shapes[part] != wanted[part]:
+			_refuse("the archive keeps %s%s as %s, not %s" % [at, part, shapes[part], wanted[part]])
+			return {}
+	for layer in linear.slice(1):
+		for check in [["in_proj_qkv.weight", 0, conv_width], ["out_proj.weight", 1, value_width]]:
+			var other := "layers.%d.linear_attn.%s" % [layer, check[0]]
+			if not _names.has(other) or _shape_of(other)[check[1]] != check[2]:
+				_refuse("the shaders keep one width for every linear-attention layer, and layer %d's %s is not layer %d's" % [layer, check[0], linear[0]])
+				return {}
+	return {
+		"key_heads": key_heads,
+		"key_dim": key_dim,
+		"value_heads": value_heads,
+		"value_dim": value_dim,
+		"kernel": kernel,
+		"key_width": key_width,
+		"value_width": value_width,
+		"conv_width": conv_width,
+	}
+
+
+## A tensor's shape as whole numbers: it comes out of the manifest as floats, and two arrays of a different kind never match.
+func _shape_of(name: String) -> Array:
+	return _pages(_names[name])["shape"].map(func(width) -> int: return int(width))
+
+
+## The model's tensors by the end of their names, under the one prefix that the most layers have.
+## A checkpoint names its tensors by its own tree (a Qwen3.5 text checkpoint says
+## `model.language_model.layers...`), and some keep a second set of layers under another tree,
+## which is not the model's.
+func _where() -> void:
+	var layered := RegEx.create_from_string("^(.*?)layers\\.(\\d+)\\.")
+	var counts := {}  # a prefix -> the numbers of its layers
+	var every := _entries.keys()
+	every.append_array(_members.keys())
+	for name in every:
+		var found := layered.search(name)
+		if found != null:
+			if not counts.has(found.get_string(1)):
+				counts[found.get_string(1)] = {}
+			counts[found.get_string(1)][found.get_string(2)] = true
+	if counts.is_empty():
+		push_error("no tensor of the archive is named like layers.0...")
+		return
+	var prefix := ""
+	var most := -1
+	var tied := false
+	for candidate in counts:
+		if counts[candidate].size() > most:
+			prefix = candidate
+			most = counts[candidate].size()
+			tied = false
+		elif counts[candidate].size() == most:
+			tied = true
+	if tied:
+		push_error("two trees of %d layers, and which is the model's is not said" % most)
+	for name in every:
+		if name.begins_with(prefix) or layered.search(name) == null:
+			_names[name.substr(prefix.length())] = name
+
+
+## Whether a layer turns its queries and keys by no table at all. SmolLM3 says one layer in four
+## by a list of flags, Flint says the layers by their numbers.
+static func _unplaced(config: Dictionary, layer: int) -> bool:
+	if config.get("model_type", "") == "smollm3":
+		var flags: Array = config.get("no_rope_layers", [])
+		return layer < flags.size() and int(flags[layer]) == 0
+	# the layers by their numbers, each as Godot's JSON gives a number, a float: Array.has takes
+	# one for another only of the same kind, and would never find an integer layer in them
+	for index in config.get("no_rope_layer_indices", []):
+		if int(index) == layer:
+			return true
+	return false
 
 
 ## Where an archive keeps a model tensor: [its entry, which basis of a trajectory, or -1]. A
@@ -298,7 +673,7 @@ func _build() -> void:
 	_dummy = _buffer(PackedByteArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
 	_payload = _buffer(_payload_bytes)
 	for name in ["decode_passthrough", "decode_spline_quantile", "decode_quantile_curve", "decode_entropy_levels",
-			"embed", "linear", "linear16", "rmsnorm", "rope", "attention", "swiglu", "sample"]:
+			"embed", "slice", "linear", "linear16", "rmsnorm", "rope", "attention", "gate", "swiglu", "route", "moe_sum", "conv", "delta", "gnorm", "sample"]:
 		var spirv := RDShaderSPIRV.new()
 		spirv.bytecode_compute = FileAccess.get_file_as_bytes("%s/spirv/%s.spv" % [GENERATED, name])
 		var shader := device.shader_create_from_spirv(spirv, name)
@@ -314,23 +689,86 @@ func _build() -> void:
 	var q_width := int(shape["q_width"])
 	var kv_width := int(shape["kv_width"])
 	var intermediate := int(shape["intermediate"])
+	# room for the widest MLP a token goes through: a dense layer's or a shared expert's
+	for mixture in shape["experts"]:
+		if not mixture.is_empty():
+			intermediate = maxi(intermediate, int(mixture["shared"]))
+	# a model may have no MLP that every token goes through: a buffer is still made, of one
+	intermediate = maxi(intermediate, 1)
+	var taken := 0  # the most experts a token goes to in any layer
+	var width := 0  # and the widest of them
+	var most := 1  # the most experts a layer has
+	for mixture in shape["experts"]:
+		if not mixture.is_empty():
+			taken = maxi(taken, int(mixture["taken"]))
+			width = maxi(width, int(mixture["intermediate"]))
+			most = maxi(most, int(mixture["count"]))
+	var slots := rows * taken  # a row a slot for each expert its token goes to
 	_params = _buffer(_zeros(32))
 	_tokens = _buffer(_zeros(4 * rows))
 	_x = _f32(rows * hidden)
 	_normed = _f32(rows * hidden)
+	_qkv = _f32(rows * (q_width + 2 * kv_width))
+	_qg = _f32(rows * 2 * q_width) if shape["gated"] else RID()
+	_gate_up = _f32(rows * 2 * int(shape["intermediate"])) if shape["fused_feed"] else RID()
 	_q = _f32(rows * q_width)
 	_qrot = _f32(rows * q_width)
 	_attn = _f32(rows * q_width)
 	_k = _f32(rows * kv_width)
 	_v = _f32(rows * kv_width)
+	_qn = _f32(rows * q_width)
+	_kn = _f32(rows * kv_width)
 	_gate = _f32(rows * intermediate)
 	_up = _f32(rows * intermediate)
 	_scores = _f32(rows * int(shape["heads"]) * max_positions)
 	_logits = _f32(rows * int(shape["vocab"]))
+	# the layers that attend over a cache have one each. A linear-attention layer keeps a state
+	# of its own instead, and takes no room of the cache
 	for layer in range(int(shape["layers"])):
-		_cache_k.append(_f32(max_positions * kv_width))
-		_cache_v.append(_f32(max_positions * kv_width))
-	_rope = _buffer(_rope_table())
+		var attends: bool = shape["plan"][layer]["attention"] != LINEAR
+		_cache_k.append(_f32(max_positions * kv_width) if attends else RID())
+		_cache_v.append(_f32(max_positions * kv_width) if attends else RID())
+	var delta: Dictionary = shape["delta"]
+	if not delta.is_empty():
+		var conv_width := int(delta["conv_width"])
+		var value_width := int(delta["value_width"])
+		var value_heads := int(delta["value_heads"])
+		# each of these a buffer of its own: a kernel reads what the one before it wrote
+		_mixed = _f32(rows * conv_width)
+		_conv_out = _f32(rows * conv_width)
+		_dz = _f32(rows * value_width)
+		_db = _f32(maxi(rows, value_heads) * value_heads)
+		_da = _f32(maxi(rows, value_heads) * value_heads)
+		_core = _f32(rows * value_width)
+		_normed_core = _f32(rows * value_width)
+		_conv_bytes = 4 * conv_width * int(delta["kernel"])
+		_state_bytes = 4 * value_heads * int(delta["key_dim"]) * int(delta["value_dim"])
+		for layer in range(int(shape["layers"])):
+			if shape["plan"][layer]["attention"] == LINEAR:
+				_conv_state.append(_f32(conv_width * int(delta["kernel"])))
+				_delta_state.append(_f32(value_heads * int(delta["key_dim"]) * int(delta["value_dim"])))
+	for table in shape["ropes"]:
+		_ropes.append(_buffer(_rope_table(table[0], table[1])))
+	var ones := PackedByteArray()
+	for i in range(int(shape["head_dim"])):
+		ones.append(0)
+		ones.append(60)  # 1.0 in float16
+	_ones = _buffer(ones)
+	# a mixture of experts: what a layer routes by, and a slot for each expert a token goes to
+	_chosen = _buffer(_zeros(4 * slots)) if taken > 0 else _dummy
+	_no_correction = _f32(most)
+	var sink := PackedByteArray()
+	sink.resize(2 * int(shape["heads"]))
+	_no_sink = _buffer(sink)
+	if taken > 0:
+		_router = _f32(rows * most)  # a token's score for each expert
+		_routing = _f32(rows * taken)
+		_expert_feed = _f32(slots * 2 * width)  # a slot's gate, then its up
+		_expert_up = _f32(slots * width)
+		_expert_act = _f32(slots * width)
+		_expert_out = _f32(slots * hidden)
+		_shared_out = _f32(rows * hidden)
+		_shared_logit = _f32(rows)
 
 	_prefill = _record(true, false)
 	_score = _record(true, true)
@@ -349,13 +787,13 @@ static func _zeros(count: int) -> PackedByteArray:
 
 ## A row a position: the cosines of its angles, then the sines. An angle is the position times
 ## the negative powers of theta, as transformers makes them. A device's own sine and cosine are
-## approximations, and how far they are out grows with the angle.
-func _rope_table() -> PackedByteArray:
-	var head_dim := int(shape["head_dim"])
-	var half := head_dim / 2
+## approximations, and how far they are out grows with the angle. `rotated` is the coordinates of
+## a head that turn, all of them or the first part of them.
+func _rope_table(theta: float, rotated: int) -> PackedByteArray:
+	var half := rotated / 2
 	var inv_freq := PackedFloat64Array()
-	for i in range(0, head_dim, 2):
-		inv_freq.append(1.0 / pow(shape["rope_theta"], float(i) / head_dim))
+	for i in range(0, rotated, 2):
+		inv_freq.append(1.0 / pow(theta, float(i) / rotated))
 	var values := PackedFloat32Array()
 	for position in range(max_positions):
 		for i in half:
@@ -366,16 +804,19 @@ func _rope_table() -> PackedByteArray:
 
 
 func _load_tensors() -> void:
-	var names: Array[String] = ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"]
+	var names: Array[String] = ["embed_tokens.weight", shape["norm"], "lm_head.weight", "lm_head.bias"]
 	for layer in range(int(shape["layers"])):
-		for part in LAYER_PARTS:
-			names.append("model.layers.%d.%s" % [layer, part[1]])
+		names.append_array(_layer_tensors(layer))
 	var by_entry := {}
 	var to_decode: Array[Step] = []
 	for name in names:
-		var found := _entry(name)
+		var kept: String = _names.get(name, name)  # a tied head is kept under no name of its own
+		var found := _entry(kept)
 		if found.is_empty():
-			if name.ends_with(".bias"):
+			# a family keeps the biases or not, a query or key norm's gain or not, a sink, a
+			# router's correction, and a shared expert or not
+			var optional := name.ends_with(".bias") or name.ends_with("_norm.weight") or name.ends_with("softmax_offset")
+			if optional or name.ends_with("e_score_correction_bias") or ".mlp.shared_expert" in name:
 				continue
 			push_error("the archive does not keep %s" % name)
 			return
@@ -383,43 +824,127 @@ func _load_tensors() -> void:
 		if by_entry.has(key):
 			_weights[name] = by_entry[key]  # tied: read the embedding's buffer, not a second one
 			continue
-		var pages := _pages(name)
+		var pages := _pages(kept)
 		var numel := _numel(pages)
 		if pages["codec"] == "passthrough":
 			_weights[name] = _buffer(_payload_bytes.slice(_at(pages, "weights"), _at(pages, "weights") + 2 * numel))
 		else:
 			@warning_ignore("integer_division")
 			var bytes := (2 * numel + 7) / 8 * 8
-			var evaluate := residency == "equations" and name.begins_with("model.layers.")
+			var evaluate := residency == "equations" and name.begins_with("layers.")
 			if not evaluate:
 				held_bytes += bytes
 				_weights[name] = _buffer(_zeros(bytes))
-				to_decode.append(_decode_step(pages, _weights[name]))
+				to_decode.append(_decode_step(pages, _weights[name], 0))
 			else:
 				# a place a step evaluates the tensor into: one a kind of tensor, shared by the layers
-				var role: String = LAYER_PARTS[0][0]
-				for part in LAYER_PARTS:
-					if name.ends_with(part[1]):
-						role = part[0]
+				var role := name.replace("layers.%d." % int(name.split(".")[1]), "layers.")
 				if not _scratch_steps.has(role):
 					_scratch_steps[role] = {"buffer": _buffer(_zeros(bytes)), "layers": {}}
 				_weights[name] = _scratch_steps[role]["buffer"]
-				_scratch_steps[role]["layers"][name.split(".")[2]] = _decode_step(pages, _weights[name])
+				_scratch_steps[role]["layers"][name.split(".")[1]] = _decode_step(pages, _weights[name], 0)
 		by_entry[key] = _weights[name]
+	_hold_experts(to_decode)
 	for step in to_decode:
 		step.ordered = false
 	_run(to_decode)
+	# a router's correction is what the experts are chosen by. It is decoded into half like every
+	# other weight, and held again as it was decoded, in float: a kernel that read the halves as
+	# floats would take two of them for one number.
+	for name in _weights:
+		if name.ends_with("mlp.gate.e_score_correction_bias"):
+			var count := _numel(_pages(_names.get(name, name)))
+			var halves := device.buffer_get_data(_weights[name], 0, 2 * count)
+			var exact := PackedFloat32Array()
+			for index in range(count):
+				exact.append(halves.decode_half(2 * index))
+			_corrections[name] = _buffer(exact.to_byte_array())
 
 
-## The dispatch that writes a tensor's page equations into `out` as float16.
-func _decode_step(pages: Dictionary, out: RID) -> Step:
+## The experts of each layer side by side in float16: their gates and ups in one buffer, an
+## expert's gate over its up, and their downs in another. The decodes go among `to_decode`, each
+## told the byte it writes at.
+func _hold_experts(to_decode: Array[Step]) -> void:
+	var hidden := int(shape["hidden"])
+	for layer in range(int(shape["layers"])):
+		_expert_weights.append([])
+	for layer in range(int(shape["layers"])):
+		var mixture: Dictionary = shape["experts"][layer]
+		if mixture.is_empty():
+			continue
+		var at := "layers.%d." % layer
+		var count := int(mixture["count"])
+		var width := int(mixture["intermediate"])
+		var gate_up := count * 2 * width * hidden * 2
+		var down := count * hidden * width * 2
+		held_bytes += gate_up + down
+		_expert_weights[layer] = [_buffer(_zeros(gate_up)), _buffer(_zeros(down))]
+		for index in range(count):
+			for part in ["gate", "up", "down"]:
+				var pages := _pages(_names["%smlp.experts.%d.%s_proj.weight" % [at, index, part]])
+				var target: RID = _expert_weights[layer][1 if part == "down" else 0]
+				var at_byte := index * hidden * width * 2  # a down alone
+				if part != "down":
+					# a gate over its up, in the order of the experts
+					at_byte = (index * 2 * width + (width if part == "up" else 0)) * hidden * 2
+				to_decode.append(_decode_step(pages, target, at_byte))
+
+
+## The tensors a layer is made of, by the ends of their names: its weights, and the biases and the
+## query and key norms the archive may or may not keep. An expert's matrices are not among them:
+## a layer's experts are read together, into buffers of their own.
+func _layer_tensors(layer: int) -> Array[String]:
+	var at := "layers.%d." % layer
+	var names: Array[String] = [at + "input_layernorm.weight", at + "post_attention_layernorm.weight"]
+	if shape["plan"][layer]["attention"] == LINEAR:
+		# a linear-attention layer: four matrices, its convolution, its decay and its step, a
+		# norm, and its way out
+		var inner := at + "linear_attn."
+		for part in ["in_proj_qkv.weight", "in_proj_z.weight", "in_proj_b.weight", "in_proj_a.weight", "conv1d.weight", "A_log", "dt_bias", "norm.weight", "out_proj.weight"]:
+			names.append(inner + part)
+	else:
+		if shape["fused"]:
+			names.append(at + "self_attn.qkv_proj.weight")
+		else:
+			for part in ["q", "k", "v"]:
+				names.append(at + "self_attn.%s_proj.bias" % part)
+				names.append(at + "self_attn.%s_proj.weight" % part)
+		names.append(at + "self_attn.o_proj.weight")
+		names.append(at + "self_attn.o_proj.bias")
+		names.append(at + "self_attn.q_norm.weight")
+		names.append(at + "self_attn.k_norm.weight")
+		names.append(at + "self_attn.softmax_offset")
+	var mixture: Dictionary = shape["experts"][layer]
+	if not mixture.is_empty():
+		names.append(at + "mlp.gate.weight")
+		names.append(at + "mlp.gate.e_score_correction_bias")
+		names.append(at + "mlp.shared_expert_gate.weight")
+		if mixture["shared_at"] != "":
+			var every: String = mixture["shared_at"].trim_suffix(".")
+			for part in ["gate", "up", "down"]:
+				names.append("%s.%s_proj.weight" % [every, part])
+				names.append("%s.%s_proj.bias" % [every, part])
+		return names
+	if shape["fused_feed"]:
+		names.append(at + "mlp.gate_up_proj.weight")
+	else:
+		for part in ["gate", "up"]:
+			names.append(at + "mlp.%s_proj.weight" % part)
+			names.append(at + "mlp.%s_proj.bias" % part)
+	names.append(at + "mlp.down_proj.weight")
+	names.append(at + "mlp.down_proj.bias")
+	return names
+
+
+## The dispatch that writes a tensor's page equations into `out` as float16, from the byte `out_at`.
+func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var codec: String = pages["codec"]
 	var meta: Dictionary = pages["meta"]
 	var numel := _numel(pages)
 	if codec == "passthrough":
 		@warning_ignore("integer_division")
 		var words := (numel + 1) / 2
-		return _step("decode_passthrough", [_payload, out], [words, _at(pages, "weights")], (words + 63) / 64)
+		return _step("decode_passthrough", [_payload, out], [words, _at(pages, "weights"), out_at], (words + 63) / 64)
 	var page_len := int(meta["page_size"])
 	var num_pages := int(meta["num_pages"])
 	var bits := int(meta["bits"])
@@ -429,7 +954,7 @@ func _decode_step(pages: Dictionary, out: RID) -> Step:
 			"decode_spline_quantile",
 			[_payload, out, axis],
 			[num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
-			_at(pages, "x_knots"), _at(pages, "y_knots"), _at(pages, "packed_idx")],
+			_at(pages, "x_knots"), _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at],
 			num_pages
 		)
 	if codec == "quantile_curve":
@@ -437,7 +962,7 @@ func _decode_step(pages: Dictionary, out: RID) -> Step:
 		return _step(
 			"decode_quantile_curve",
 			[_payload, out, axis],
-			[(slots + 1) / 2, slots, page_len, bits, int(meta["degree"]) + 1, _at(pages, "coeffs"), _at(pages, "packed_idx")],
+			[(slots + 1) / 2, slots, page_len, bits, int(meta["degree"]) + 1, _at(pages, "coeffs"), _at(pages, "packed_idx"), out_at],
 			(slots + 127) / 128
 		)
 	if codec != "entropy_levels":
@@ -450,7 +975,7 @@ func _decode_step(pages: Dictionary, out: RID) -> Step:
 		"decode_entropy_levels",
 		[_payload, out, _huffman(pages)],
 		[num_pages * page_len, page_len, per_segment, segments, _at(pages, "stream"), _at(pages, "segment_offsets"),
-		_at(pages, "scale"), _at(pages, "centroids"), 192 * 4, _longest_code],
+		_at(pages, "scale"), _at(pages, "centroids"), 192 * 4, _longest_code, out_at],
 		(segments + 63) / 64
 	)
 
@@ -511,7 +1036,8 @@ func _step(shader: String, buffers: Array, words: Array, groups_x := 1, groups_y
 		var uniform := RDUniform.new()
 		uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
 		uniform.binding = uniforms.size()
-		uniform.add_id(_dummy if rid == null else rid)
+		# no buffer where the model has none: bound to one of no use, which the kernel does not read
+		uniform.add_id(_dummy if rid == null or not rid.is_valid() else rid)
 		uniforms.append(uniform)
 	step.uniforms = device.uniform_set_create(uniforms, _shaders[shader], 0)
 	_sets.append(step.uniforms)
@@ -529,13 +1055,13 @@ func _step(shader: String, buffers: Array, words: Array, groups_x := 1, groups_y
 func _record(wide: bool, head: bool, rows := ROWS) -> Array[Step]:
 	var steps: Array[Step] = []
 	var hidden := int(shape["hidden"])
-	steps.append(_step("embed", [_params, _tokens, _weights["model.embed_tokens.weight"], _x], [hidden], rows))
+	steps.append(_step("embed", [_params, _tokens, _weights["embed_tokens.weight"], _x], [hidden], rows))
 	var kernel := "linear16" if wide else "linear"
 	for layer in range(int(shape["layers"])):
 		_layer(steps, layer, kernel, rows)
 	if head:
-		steps.append(_step("rmsnorm", [_params, _x, _weights["model.norm.weight"], _normed], [hidden, hidden, _bits(shape["eps"])], rows))
-		steps.append(_linear(kernel, _normed, "lm_head.weight", _logits, hidden, int(shape["vocab"]), "", null))
+		_norm(steps, shape["norm"], rows)
+		steps.append(_linear(kernel, _normed, "lm_head.weight", _logits, hidden, int(shape["vocab"]), _bias("lm_head.bias"), false))
 	return steps
 
 
@@ -544,24 +1070,60 @@ func _w(name: String) -> Variant:
 	return _weights.get(name)
 
 
-func _linear(kernel: String, x: RID, weight: String, y: RID, inputs: int, outputs: int, bias: String, residual) -> Step:
-	var flags := (1 if bias != "" else 0) | (2 if residual != null else 0)
+## The name of a bias the archive keeps, or "": a family has them or has them not.
+func _bias(name: String) -> String:
+	return name if _weights.has(name) else ""
+
+
+## `width` floats of each of the `rows` rows of `source`, from `skip` into the row, into `target`:
+## where a kernel that binds whole buffers reads the keys of a fused row, or its up. `params` is
+## the block the rows are read from: the counted one where the rows are slots.
+func _slice(params: RID, source: RID, target: RID, width: int, stride: int, skip: int, rows: int) -> Step:
+	return _step("slice", [params, source, target], [width, stride, skip], (width + 63) / 64, rows)
+
+
+func _linear(kernel: String, x: RID, weight: String, y: RID, inputs: int, outputs: int, bias: String, residual: bool = false) -> Step:
+	return _matrix(kernel, _params, x, _weights[weight], y, inputs, outputs, bias, residual, 0, 0, 1)
+
+
+## One matrix over `x`: a tensor's, each row of `y` a token's; or where `select` is not 0, an
+## expert's out of `matrix`, each row of `y` a slot that chose its own. The residual is what `y`
+## holds already, read through y's own binding. `select` is the words one
+## expert's matrix takes, and `per_row` the slots a row of x has: a token's row goes to each of
+## the experts it chose, and a slot's own row, an activation, to one. `params` is the block the
+## rows are read from, and the list is launched over `groups` rows of blocks.
+func _matrix(
+	kernel: String, params: RID, x: RID, matrix: RID, y: RID, inputs: int, outputs: int, bias: String, residual: bool,
+	select: int, per_row: int, groups: int
+) -> Step:
+	var flags := (1 if bias != "" else 0) | (2 if residual else 0)
 	return _step(
 		kernel,
-		[_params, x, _weights[weight], y, _w(bias), residual],
-		[inputs, outputs, inputs, outputs, flags],
-		(outputs + 63) / 64
+		[params, x, matrix, y, _w(bias), _chosen],
+		[inputs, outputs, inputs, outputs, flags, select, per_row],
+		(outputs + 63) / 64,
+		groups
 	)
 
 
+## A block of parameters whose second word says `slots` rows, for a kernel that takes the number
+## from its first buffer and is run over slots rather than tokens.
+func _counted(slots: int) -> RID:
+	if not _counts.has(slots):
+		_counts[slots] = _buffer(_words([0, slots, 0, 0, 0, 0, 0, 0]))
+	return _counts[slots]
+
+
+static func _words(values: Array) -> PackedByteArray:
+	var bytes := StreamPeerBuffer.new()
+	bytes.big_endian = false
+	for value in values:
+		bytes.put_32(int(value))
+	return bytes.data_array
+
+
 func _layer(steps: Array[Step], layer: int, kernel: String, rows: int) -> void:
-	var hidden := int(shape["hidden"])
-	var heads := int(shape["heads"])
-	var head_dim := int(shape["head_dim"])
-	var q_width := int(shape["q_width"])
-	var kv_width := int(shape["kv_width"])
-	var intermediate := int(shape["intermediate"])
-	var at := "model.layers.%d." % layer
+	var at := "layers.%d." % layer
 	var first := true
 	for role in _scratch_steps:
 		if _scratch_steps[role]["layers"].has(str(layer)):
@@ -571,27 +1133,181 @@ func _layer(steps: Array[Step], layer: int, kernel: String, rows: int) -> void:
 			decode.ordered = first
 			first = false
 			steps.append(decode)
-	steps.append(_step("rmsnorm", [_params, _x, _w(at + "input_layernorm.weight"), _normed], [hidden, hidden, _bits(shape["eps"])], rows))
-	for which in [["q", _q, q_width], ["k", _k, kv_width], ["v", _v, kv_width]]:
-		steps.append(_linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], at + "self_attn.%s_proj.bias" % which[0], null))
+	_norm(steps, at + "input_layernorm.weight", rows)
+	if shape["plan"][layer]["attention"] == LINEAR:
+		_linear_attention(steps, layer, kernel, rows)
+	else:
+		_attend(steps, layer, kernel, rows)
+	_norm(steps, at + "post_attention_layernorm.weight", rows)
+	if not shape["experts"][layer].is_empty():
+		_mixture(steps, layer, kernel, rows)
+		return
+	var hidden := int(shape["hidden"])
+	var intermediate := int(shape["intermediate"])
+	if shape["fused_feed"]:
+		# a row of the one output is the gate, then the up
+		steps.append(_linear(kernel, _normed, at + "mlp.gate_up_proj.weight", _gate_up, hidden, 2 * intermediate, "", false))
+		steps.append(_slice(_params, _gate_up, _gate, intermediate, 2 * intermediate, 0, rows))
+		steps.append(_slice(_params, _gate_up, _up, intermediate, 2 * intermediate, intermediate, rows))
+	else:
+		for which in [["gate", _gate], ["up", _up]]:
+			steps.append(_linear(kernel, _normed, at + "mlp.%s_proj.weight" % which[0], which[1], hidden, intermediate, _bias(at + "mlp.%s_proj.bias" % which[0]), false))
+	steps.append(_step("swiglu", [_params, _up, _gate], [intermediate], (intermediate + 63) / 64, rows))
+	steps.append(_linear(kernel, _gate, at + "mlp.down_proj.weight", _x, intermediate, hidden, _bias(at + "mlp.down_proj.bias"), true))
+
+
+## An RMSNorm of the hidden state over `rows` rows, onto the normalised buffer, by `gain`: which a
+## family may add one to before it multiplies by it, as Qwen3.5 does everywhere it normalises.
+func _norm(steps: Array[Step], gain: String, rows: int) -> void:
+	var hidden := int(shape["hidden"])
+	steps.append(_step("rmsnorm", [_params, _x, _w(gain), _normed], [hidden, hidden, _bits(shape["eps"]), 1 if shape["plus_one"] else 0], rows))
+
+
+## The attention of a layer over the cache: its queries, keys and values, normalised and turned
+## where the layer does, the keys and values into the cache, every row against all that came
+## before it, and the output, under a gate where the family keeps one, onto the residual.
+func _attend(steps: Array[Step], layer: int, kernel: String, rows: int) -> void:
+	var hidden := int(shape["hidden"])
+	var heads := int(shape["heads"])
+	var head_dim := int(shape["head_dim"])
+	var q_width := int(shape["q_width"])
+	var kv_width := int(shape["kv_width"])
+	var at := "layers.%d." % layer
+	if shape["fused"]:
+		# a row of the one output is the queries, then the keys, then the values: each comes out into
+		# a buffer of its own, where the next kernels read rows at their own stride
+		var fused := q_width + 2 * kv_width
+		steps.append(_linear(kernel, _normed, at + "self_attn.qkv_proj.weight", _qkv, hidden, fused, "", false))
+		steps.append(_slice(_params, _qkv, _q, q_width, fused, 0, rows))
+		steps.append(_slice(_params, _qkv, _k, kv_width, fused, q_width, rows))
+		steps.append(_slice(_params, _qkv, _v, kv_width, fused, q_width + kv_width, rows))
+	elif shape["gated"]:
+		# the query matrix makes a head's queries and, after them, a gate of its own. A head's
+		# queries are not one run of the row: each is the first half of what the matrix made for
+		# that head, so a row of the head's width is cut for every head of every row, and the
+		# gate is read where the matrix left it
+		steps.append(_linear(kernel, _normed, at + "self_attn.q_proj.weight", _qg, hidden, 2 * q_width, "", false))
+		steps.append(_slice(_counted(rows * heads), _qg, _q, head_dim, 2 * head_dim, 0, rows * heads))
+		for which in [["k", _k, kv_width], ["v", _v, kv_width]]:
+			steps.append(_linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], _bias(at + "self_attn.%s_proj.bias" % which[0]), false))
+	else:
+		for which in [["q", _q, q_width], ["k", _k, kv_width], ["v", _v, kv_width]]:
+			steps.append(_linear(kernel, _normed, at + "self_attn.%s_proj.weight" % which[0], which[1], hidden, which[2], _bias(at + "self_attn.%s_proj.bias" % which[0]), false))
+	var queries := _q  # what the rotary kernel turns, and what it writes into the cache
+	var keys := _k
+	if shape["qk_norm"]:
+		# a head at a time, over their own coordinates, before anything is turned. Into buffers of
+		# their own: a kernel that wrote over what it read would have one buffer bound as read-only
+		# and as writable at once, which Vulkan leaves undefined, and a device may then read what was
+		# written: Godot's did, and gave another answer every run.
+		for pair in [[_q, heads, _qn, "q"], [_k, shape["kv_heads"], _kn, "k"]]:
+			var gain: Variant = _w(at + "self_attn.%s_norm.weight" % pair[3])
+			steps.append(_step("rmsnorm", [_params, pair[0], _ones if gain == null else gain, pair[2]], [head_dim, head_dim, _bits(shape["eps"]), 1 if shape["plus_one"] else 0], pair[1] * rows))
+		queries = _qn
+		keys = _kn
+	var plan: Dictionary = shape["plan"][layer]
+	var table: RID = _dummy  # bound by a layer that turns nothing, and never read
+	var turned := 0
+	if plan["rope"] >= 0:
+		table = _ropes[plan["rope"]]
+		turned = shape["ropes"][plan["rope"]][1]
 	steps.append(_step(
 		"rope",
-		[_params, _q, _k, _v, _qrot, _cache_k[layer], _cache_v[layer], _rope],
-		[heads, shape["kv_heads"], head_dim, kv_width],
+		[_params, queries, keys, _v, _qrot, _cache_k[layer], _cache_v[layer], table],
+		[heads, shape["kv_heads"], head_dim, kv_width, turned, 0, 0],
 		heads, rows
 	))
+	# a head's learned logit stands in the softmax as one more score, where the model keeps one
+	var sinks: Variant = _w(at + "self_attn.softmax_offset")
 	steps.append(_step(
 		"attention",
-		[_params, _qrot, _cache_k[layer], _cache_v[layer], _scores, _attn],
-		[heads, shape["kv_heads"], head_dim, kv_width, max_positions, _bits(pow(head_dim, -0.5)), shape["window"]],
+		[_params, _qrot, _cache_k[layer], _cache_v[layer], _scores, _attn, _no_sink if sinks == null else sinks],
+		[heads, shape["kv_heads"], head_dim, kv_width, max_positions, _bits(pow(head_dim, -0.5)), plan["window"], 0 if sinks == null else 1],
 		heads, rows
 	))
-	steps.append(_linear(kernel, _attn, at + "self_attn.o_proj.weight", _x, q_width, hidden, "", _x))
-	steps.append(_step("rmsnorm", [_params, _x, _w(at + "post_attention_layernorm.weight"), _normed], [hidden, hidden, _bits(shape["eps"])], rows))
-	steps.append(_linear(kernel, _normed, at + "mlp.gate_proj.weight", _gate, hidden, intermediate, "", null))
-	steps.append(_linear(kernel, _normed, at + "mlp.up_proj.weight", _up, hidden, intermediate, "", null))
-	steps.append(_step("swiglu", [_params, _gate, _up, _gate], [intermediate], (intermediate + 63) / 64, rows))
-	steps.append(_linear(kernel, _gate, at + "mlp.down_proj.weight", _x, intermediate, hidden, "", _x))
+	if shape["gated"]:
+		# each coordinate of the output under the sigmoid of the gate its head made
+		steps.append(_step("gate", [_params, _attn, _qg], [heads, head_dim], (q_width + 63) / 64, rows))
+	steps.append(_linear(kernel, _attn, at + "self_attn.o_proj.weight", _x, q_width, hidden, _bias(at + "self_attn.o_proj.bias"), true))
+
+
+## The linear attention of a layer, Qwen3.5's: four matrices over the rows, the queries, keys and
+## values through the layer's convolution, the gated delta rule over the state the layer keeps,
+## its norm under the gate of its own, and out onto the residual.
+func _linear_attention(steps: Array[Step], layer: int, kernel: String, rows: int) -> void:
+	var hidden := int(shape["hidden"])
+	var w: Dictionary = shape["delta"]
+	var inner := "layers.%d.linear_attn." % layer
+	var conv_width := int(w["conv_width"])
+	var value_width := int(w["value_width"])
+	var value_heads := int(w["value_heads"])
+	var place: int = shape["plan"][layer]["linear"]  # where this layer's states are, among the linear-attention layers'
+	steps.append(_linear(kernel, _normed, inner + "in_proj_qkv.weight", _mixed, hidden, conv_width, "", false))
+	steps.append(_step("conv", [_params, _mixed, _conv_state[place], _conv_out, _w(inner + "conv1d.weight")], [conv_width, int(w["kernel"])], (conv_width + 63) / 64))
+	steps.append(_linear(kernel, _normed, inner + "in_proj_z.weight", _dz, hidden, value_width, "", false))
+	steps.append(_linear(kernel, _normed, inner + "in_proj_b.weight", _db, hidden, value_heads, "", false))
+	steps.append(_linear(kernel, _normed, inner + "in_proj_a.weight", _da, hidden, value_heads, "", false))
+	steps.append(_step(
+			"delta",
+			[_params, _conv_out, _db, _da, _w(inner + "A_log"), _w(inner + "dt_bias"), _delta_state[place], _core],
+			[int(w["key_heads"]), int(w["key_dim"]), value_heads, int(w["value_dim"]), conv_width, _bits(pow(int(w["key_dim"]), -0.5))],
+			(value_width + 63) / 64
+	))
+	steps.append(_step("gnorm", [_params, _core, _dz, _w(inner + "norm.weight"), _normed_core], [int(w["value_dim"]), value_width, _bits(shape["eps"])], value_heads, rows))
+	steps.append(_linear(kernel, _normed_core, inner + "out_proj.weight", _x, value_width, hidden, "", true))
+
+
+## The MLP of a layer of a mixture: a row's token goes to the experts its router picks, each
+## under its weight, beside the expert every token goes to, where the model has one.
+func _mixture(steps: Array[Step], layer: int, kernel: String, rows: int) -> void:
+	var hidden := int(shape["hidden"])
+	var mixture: Dictionary = shape["experts"][layer]
+	var at := "layers.%d." % layer
+	var taken := int(mixture["taken"])
+	var width := int(mixture["intermediate"])
+	var slots := rows * taken
+	var counted := _counted(slots)  # what runs over slots takes their number from its first buffer
+	steps.append(_linear(kernel, _normed, at + "mlp.gate.weight", _router, hidden, int(mixture["count"]), "", false))
+	var correction: Variant = _corrections.get(at + "mlp.gate.e_score_correction_bias")
+	var way := (1 if mixture["sigmoid"] else 0) | (2 if mixture["normalise"] else 0) | (4 if mixture["epsilon"] else 0)
+	steps.append(_step(
+		"route",
+		[_params, _router, _no_correction if correction == null else correction, _chosen, _routing],
+		[int(mixture["count"]), taken, way, int(mixture["groups"]), int(mixture["keep"]), _bits(float(mixture["scale"]))],
+		1,
+		rows
+	))
+	# a slot: its expert's gate and up, what they make, and its expert's down
+	steps.append(_matrix("linear", _params, _normed, _expert_weights[layer][0], _expert_feed, hidden, 2 * width, "", false, width * hidden, taken, slots))
+	steps.append(_slice(counted, _expert_feed, _expert_act, width, 2 * width, 0, slots))
+	steps.append(_slice(counted, _expert_feed, _expert_up, width, 2 * width, width, slots))
+	steps.append(_step("swiglu", [counted, _expert_up, _expert_act], [width], (width + 63) / 64, slots))
+	# each slot's activation is a row of x of its own, read by its own expert: a row has one slot
+	@warning_ignore("integer_division")
+	steps.append(_matrix("linear", counted, _expert_act, _expert_weights[layer][1], _expert_out, width, hidden, "", false, hidden * width / 2, 1, slots))
+	# the expert every token goes to
+	var summed := 0
+	var shared := int(mixture["shared"])
+	if shared > 0:
+		var every: String = mixture["shared_at"]  # the tree of the expert, as layers.0.mlp.shared_expert
+		for part in ["gate", "up"]:
+			steps.append(_linear(
+				kernel, _normed, "%s.%s_proj.weight" % [every, part], _gate if part == "gate" else _up, hidden, shared,
+				_bias("%s.%s_proj.bias" % [every, part]), false
+			))
+		steps.append(_step("swiglu", [_params, _up, _gate], [shared], (shared + 63) / 64, rows))
+		steps.append(_linear(kernel, _gate, every + ".down_proj.weight", _shared_out, shared, hidden, _bias(every + ".down_proj.bias"), false))
+		summed |= 1
+		if mixture["gated"]:
+			steps.append(_linear(kernel, _normed, at + "mlp.shared_expert_gate.weight", _shared_logit, hidden, 1, "", false))
+			summed |= 2
+	steps.append(_step(
+		"moe_sum",
+		[_params, _expert_out, _routing, _shared_out, _shared_logit, _x],
+		[hidden, taken, summed],
+		(hidden + 63) / 64,
+		rows
+	))
 
 
 ## A token's list: the layers on one row, the head, and the sampler with how it chooses.
@@ -611,10 +1327,16 @@ func _make_decode(temperature: float, top_k: int, seed: int) -> void:
 
 func _reset() -> void:
 	_write_params([0, 0, 0, 0, 0])
+	# nothing held in what a linear-attention layer keeps, where the cache needs no clearing: its
+	# positions say what was never written
+	for rid in _conv_state:
+		device.buffer_clear(rid, 0, _conv_bytes)
+	for rid in _delta_state:
+		device.buffer_clear(rid, 0, _state_bytes)
 
 
-func _place(position: int, chunk: PackedInt32Array) -> void:
-	_write_params([position, chunk.size(), 0, 0, 0])
+func _place(position: int, chunk: PackedInt32Array, length := 0) -> void:
+	_write_params([position, chunk.size(), length, 0, 0])
 	var tokens := PackedInt32Array()
 	tokens.resize(ROWS)
 	for i in range(chunk.size()):
@@ -622,7 +1344,8 @@ func _place(position: int, chunk: PackedInt32Array) -> void:
 	device.buffer_update(_tokens, 0, 4 * ROWS, tokens.to_byte_array())
 
 
-## The parameters block the kernels read: the position, the rows, and the step the sampler is seeded by.
+## The parameters block the kernels read: the position, the rows, the prompt's length, and the step
+## the sampler is seeded by.
 func _write_params(words: Array) -> void:
 	var params := StreamPeerBuffer.new()
 	for word in words:

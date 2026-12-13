@@ -1,14 +1,15 @@
 """The page equations on the GPU: what a page codec stored for a tensor, to a buffer of its
 float16 weights.
 
-An archive's payload is bound whole, and each array is found in it by the byte the manifest
-gives, so an archive is uploaded once and every tensor is decoded from where it lies. The
-weights are the Python decoders': the same arithmetic in the same precision, and the tests hold
-them to the bit.
+An archive's payload is uploaded once, and each array is found in it by the byte the manifest
+gives, so every tensor is decoded from where it lies. A device binds so much of a buffer at
+once, and an archive can be larger: a tensor past that reach is read from a binding that begins
+just before its first array. The weights are the Python decoders': the same arithmetic in the
+same precision, and the tests hold them to the bit.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import numpy as np
@@ -34,8 +35,9 @@ WORD = 4
 class PageData:
     """What a page codec stored for one tensor, and where each array lies in the payload.
 
-    `arrays` gives the byte of each array. `fetch` reads an array's bytes back for the host,
-    which the entropy code needs for its tables and nothing else needs.
+    `arrays` gives the byte of each array and `sizes` the bytes it takes, so a tensor's whole
+    span in the archive is known. `fetch` reads an array's bytes back for the host, which the
+    entropy code needs for its tables and nothing else needs.
     """
 
     codec: str
@@ -43,6 +45,7 @@ class PageData:
     meta: dict[str, Any]
     arrays: dict[str, int]
     fetch: Callable[[str], bytes] | None = None
+    sizes: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -65,15 +68,17 @@ def of_blob(blob: EncodedBlob) -> tuple[bytes, PageData]:
     """
     chunks: list[bytes] = []
     offsets: dict[str, int] = {}
+    sizes: dict[str, int] = {}
     at = 0
     for name, raw in blob.arrays.items():
         # the zero bytes that take an array to its 8-byte boundary, as the container writes them
         chunks.append(bytes(_aligned8(at) - at))
         at = _aligned8(at)
         offsets[name] = at
+        sizes[name] = len(raw)
         chunks.append(raw)
         at += len(raw)
-    data = PageData(blob.codec, tuple(blob.shape), dict(blob.meta), offsets, dict(blob.arrays).__getitem__)
+    data = PageData(blob.codec, tuple(blob.shape), dict(blob.meta), offsets, dict(blob.arrays).__getitem__, sizes)
     return b"".join(chunks), data
 
 
@@ -95,6 +100,7 @@ def of_entry(reader: WaeqReader, entry: BlobIndexEntry) -> PageData:
         dict(entry.meta),
         {name: int(info["offset"]) for name, info in entry.arrays.items()},
         _fetcher(reader, entry, {name: name for name in entry.arrays}),
+        {name: int(info["length"]) for name, info in entry.arrays.items()},
     )
 
 
@@ -115,6 +121,7 @@ def of_basis(reader: WaeqReader, entry: BlobIndexEntry, k: int) -> PageData:
         dict(entry.meta["sub_metas"][k]),
         {name: int(entry.arrays[stored]["offset"]) for name, stored in names.items()},
         _fetcher(reader, entry, names),
+        {name: int(entry.arrays[stored]["length"]) for name, stored in names.items()},
     )
 
 
@@ -140,8 +147,10 @@ class Equations:
     `device.submit` after), so that a whole model is decoded in one submit.
     """
 
-    def __init__(self, device: Device) -> None:
+    def __init__(self, device: Device, max_range: int | None = None) -> None:
         self.device = device
+        # how many bytes of a buffer one binding reaches: the device says, and a test may say less
+        self.max_range = int(device.max_storage_range if max_range is None else max_range)
         # Where the levels sit on the u axis for a width of 1 to 8 bits, as the encoder's
         # linspace gave them; the curve codecs are evaluated at these and no others.
         self.axis = device.buffer(4 * (2**9 - 2))
@@ -151,11 +160,14 @@ class Equations:
         return 4 * ((1 << bits) - 2)
 
     def decode(
-        self, payload: Buffer, data: PageData, *, out: Buffer | None = None, code: Code | None = None, independent: bool = False
+        self, payload: Buffer, data: PageData, *, out: Buffer | tuple[Buffer, int] | None = None, code: Code | None = None, independent: bool = False
     ) -> Buffer:
         """Record the dispatches that write `data`'s weights as float16, and return the buffer.
 
-        `out` is a buffer of `weight_bytes` bytes, made here unless given. A tensor coded with
+        `out` is a buffer of `weight_bytes` bytes, made here unless given, or a buffer and the
+        byte in it to write at: the decoders are told where they write as they are told where
+        they read, so a layer's experts go side by side into one buffer, which a Godot script
+        needs, since it binds whole buffers. A tensor coded with
         `entropy_levels` needs its decode tables on the device too (`huffman_tables`): made
         here unless given, as a model that decodes the same tensor on every step gives them.
 
@@ -166,17 +178,41 @@ class Equations:
         """
         if out is None:
             out = self.device.buffer(weight_bytes(data))
+        if isinstance(out, tuple):
+            # bound whole and told the byte: the buffer is bound the same way wherever it writes
+            out, at = out
+            if at % 4:
+                raise ValueError(f"a decode writes its weights from byte {at}, not on a word")
+        else:
+            at = 0
+        payload, data = self._within_reach(payload, data)
         if data.codec == "passthrough":
-            self._passthrough(payload, data, out, independent)
+            self._passthrough(payload, data, out, at, independent)
         elif data.codec == "spline_quantile":
-            self._spline(payload, data, out, independent)
+            self._spline(payload, data, out, at, independent)
         elif data.codec == "quantile_curve":
-            self._chebyshev(payload, data, out, independent)
+            self._chebyshev(payload, data, out, at, independent)
         elif data.codec == "entropy_levels":
-            self._entropy(payload, data, out, code, independent)
+            self._entropy(payload, data, out, at, code, independent)
         else:
             raise ValueError(f"the shaders do not read pages of {data.codec!r}")
         return out
+
+    def _within_reach(self, payload: Buffer, data: PageData) -> tuple[Buffer | tuple[Buffer, int], PageData]:
+        """The payload as a binding reaches the whole of a tensor, and the tensor's arrays as
+        bytes into what is bound. Where the tensor lies beyond the reach, the binding begins
+        256 bytes before its first array at most, and every array is taken from there."""
+        first = min(data.arrays.values())
+        last = max(at + data.sizes.get(name, 0) for name, at in data.arrays.items())
+        if last <= self.max_range:
+            return payload, data
+        base = first // 256 * 256
+        if last - base > self.max_range:
+            raise ValueError(
+                f"a tensor's pages take {last - base} bytes of the archive from its byte {base}, and a binding "
+                f"on this device reaches {self.max_range}"
+            )
+        return (payload, base), replace(data, arrays={name: at - base for name, at in data.arrays.items()})
 
     def _at(self, data: PageData, name: str) -> int:
         at = data.arrays[name]
@@ -191,17 +227,17 @@ class Equations:
             raise ValueError(f"a page of {page_len} weights is more than the {MAX_PAGE} the shaders have room for")
         return num_pages, page_len
 
-    def _passthrough(self, payload: Buffer, data: PageData, out: Buffer, independent: bool) -> None:
+    def _passthrough(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool) -> None:
         words = (_numel(data) + 1) // 2
         self.device.dispatch(
             "decode_passthrough",
             (payload, out),
-            {"out_words": words, "at": self._at(data, "weights")},
+            {"out_words": words, "at": self._at(data, "weights"), "out_at": at},
             x=(words + 63) // 64,
             independent=independent,
         )
 
-    def _spline(self, payload: Buffer, data: PageData, out: Buffer, independent: bool) -> None:
+    def _spline(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool) -> None:
         num_pages, page_len = self._pages(data)
         bits = int(data.meta["bits"])
         knots = int(data.meta["num_knots"])
@@ -222,12 +258,13 @@ class Equations:
                 "x_at": self._at(data, "x_knots"),
                 "y_at": self._at(data, "y_knots"),
                 "idx_at": self._at(data, "packed_idx"),
+                "out_at": at,
             },
             x=num_pages,
             independent=independent,
         )
 
-    def _chebyshev(self, payload: Buffer, data: PageData, out: Buffer, independent: bool) -> None:
+    def _chebyshev(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool) -> None:
         num_pages, page_len = self._pages(data)
         bits = int(data.meta["bits"])
         slots = num_pages * page_len
@@ -242,6 +279,7 @@ class Equations:
                 "count": int(data.meta["degree"]) + 1,
                 "coeffs_at": self._at(data, "coeffs"),
                 "idx_at": self._at(data, "packed_idx"),
+                "out_at": at,
             },
             x=(slots + 127) // 128,
             independent=independent,
@@ -274,7 +312,7 @@ class Equations:
         tables.write(words)
         return Code(tables, int(table.max_length))
 
-    def _entropy(self, payload: Buffer, data: PageData, out: Buffer, code: Code | None, independent: bool) -> None:
+    def _entropy(self, payload: Buffer, data: PageData, out: Buffer, at: int, code: Code | None, independent: bool) -> None:
         num_pages, page_len = self._pages(data)
         if page_len % 2:
             raise ValueError(f"a page of {page_len} weights is an odd number, and two go to a word")
@@ -296,6 +334,7 @@ class Equations:
                 "centroids_at": self._at(data, "centroids"),
                 "order_at": 192 * 4,
                 "max_length": code.max_length,
+                "out_at": at,
             },
             x=(segments + 63) // 64,
             independent=independent,

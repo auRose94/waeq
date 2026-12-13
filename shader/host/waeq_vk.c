@@ -849,7 +849,13 @@ static int dispatch(
                 return 0;
             }
         }
-        infos[i] = (VkDescriptorBufferInfo){.buffer = b->handle, .offset = at, .range = b->size - at};
+        /* A device binds no more than maxStorageBufferRange of a buffer at once. A payload past
+         * that is read a tensor at a time, each from where it lies: the range stops at the limit
+         * rather than at the end of the buffer, and what is bound still covers the tensor. */
+        uint64_t range = b->size - at;
+        if (range > v->props.limits.maxStorageBufferRange)
+            range = v->props.limits.maxStorageBufferRange;
+        infos[i] = (VkDescriptorBufferInfo){.buffer = b->handle, .offset = at, .range = range};
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set,
