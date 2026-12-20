@@ -443,6 +443,25 @@ def _tensor_snr_costs(tensors_path: Path | None, label: str) -> dict[str, float]
     return {k: statistics.fmean(v) for k, v in per_key.items()}
 
 
+def _float16_encode_sec() -> dict | None:
+    """The encode times of the float16-knot baselines, when they were timed here.
+
+    A run that reuses the committed token NLLs does not encode the float16-knot
+    archives, so their encode times are measured separately and land in
+    results/curve_record_fp16_encode_sec.json (encode-only, through
+    bench_full_model.encode_one, at the thread count of the record encodes they are
+    compared with; the compensated baselines take their calibration statistics from the
+    warm hessian cache). None when that file is absent.
+    """
+    path = RESULTS_DIR / "curve_record_fp16_encode_sec.json"
+    if not path.exists():
+        return None
+    doc = json.loads(path.read_text())
+    doc["measured"] = ("encode-only through bench_full_model.encode_one; token NLLs were not "
+                       "re-measured, the pairs still read the reused ones")
+    return doc
+
+
 def _tier_rows(results: dict, snr_costs: dict[str, float | None]) -> list[dict]:
     """One row for each record and each width: the numbers someone choosing reads."""
     rows = []
@@ -510,6 +529,7 @@ def _assemble(src_dir: Path, out_dir: Path, commit_path: Path, label: str,
         "record_configs": [record_name(b, w) for b in BASE_CONFIGS for w in RECORD_WIDTHS],
         "baselines": reuse,
         "source_anchor": anchor,
+        "float16_encode_sec": _float16_encode_sec(),
         "gate_35": gate,
         "gate_pairs": [f"{record_name(f'v2_hybrid_pchip_{b}b', 35)} - v2_hybrid_pchip_{b}b" for b in GATE_WIDTHS],
         "tier_table": table,
