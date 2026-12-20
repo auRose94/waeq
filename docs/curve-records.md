@@ -82,8 +82,8 @@ A record's fields, least significant bit first, in the bitstream `pack_bits` wri
 
 | Field | Bits | Holds |
 |---|---:|---|
-| `maximum` | 16 | the float16 bits of M, the larger in magnitude of the page's two tail knots (the first and the last), 0 for a page of all zeros |
-| `end` | 1 | 1 when the last knot is that end, 0 when the first is; a tie is 1 |
+| `maximum` | 16 | the float16 bits of M, the larger in magnitude of the page's two tail knots (the first and the last); 0 for a page of all zeros, whose record is zeros |
+| `end` | 1 | 1 when the last knot is that end, 0 when the first is; two tails equal in magnitude give 1 |
 | `tail` | 8 | t, the other tail's magnitude as a share of M |
 | `curve` | log2(curves) | the index of the page's curve |
 | `residual` | inner_bits, two's complement | an inner knot's difference from its curve, in steps; six of them, from the second knot to the seventh |
@@ -97,11 +97,24 @@ other   = -t * 2^-8 * M when end, +t * 2^-8 * M when not; +0 when t is 0
 inner_k = M * (templates[curve][k] + residual_k) * 2^-s_k      for the six inner knots
 ```
 
-then puts the knots in order (the first knot is `held` or `other`, the last the other of the two)
-and takes a running maximum over them. M has eleven significant bits, t eight, and the integer of
-an inner knot at most thirteen (a curve is kept within 4095 and a difference within 64), so each
-product is exact in float32: a decoder rounds once, to float16, ties to even, and every decoder
-gets the same knots. They are monotone unless a residual was clipped.
+then puts the knots in order (the first knot is `other` when `end` and `held` when not, the last
+the other of the two), takes a running maximum over them, and rounds each once, to float16, ties
+to even. A knot the maximum clamped is the knot that clamped it. M has eleven significant bits,
+t eight, and the integer of an inner knot at most thirteen (a curve is kept within 4095 and a
+difference within 64), so each product is exact in float32 and every decoder gets the same knots.
+They are monotone unless a residual was clipped.
+
+Three things a decoder in another language needs to know:
+
+- A knot that is zero is +0, the pattern 0x0000, whatever the maximum made of the two zeros. So
+  a page of all zeros has eight knots of 0x0000.
+- A rounding to even is monotone, so a decoder may round each product before the running maximum
+  instead; the bits are the same.
+- The last byte's spare bits are zero from the encoder, and no decoder reads them.
+
+A decoder checks nothing. The encoder never writes a negative `maximum`, a step above 12, a curve
+beyond 4095 or a residual outside its code; a record it did not write decodes to whatever the
+formulas give.
 
 A record is used for a blob only when the fit gives eight knots and at least eight levels (3 to 8
 bits), the blob has as many pages as there are curves, and every page's first knot is at most 0
