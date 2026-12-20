@@ -35,9 +35,10 @@ WORD = 4
 class PageData:
     """What a page codec stored for one tensor, and where each array lies in the payload.
 
-    `arrays` gives the byte of each array and `sizes` the bytes it takes, so a tensor's whole
-    span in the archive is known. `fetch` reads an array's bytes back for the host, which the
-    entropy code needs for its tables and nothing else needs.
+    `arrays` gives the byte of each array, `sizes` the bytes it takes and `shapes` the shape its
+    manifest entry says, so a tensor's whole span and layout are known. `fetch` reads an array's
+    bytes back for the host, which the entropy code needs for its tables and nothing else needs.
+    `name` is the tensor's name in the archive, for the errors.
     """
 
     codec: str
@@ -46,6 +47,8 @@ class PageData:
     arrays: dict[str, int]
     fetch: Callable[[str], bytes] | None = None
     sizes: dict[str, int] = field(default_factory=dict)
+    shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,7 @@ def of_blob(blob: EncodedBlob) -> tuple[bytes, PageData]:
     chunks: list[bytes] = []
     offsets: dict[str, int] = {}
     sizes: dict[str, int] = {}
+    shapes: dict[str, tuple[int, ...]] = {}
     at = 0
     for name, raw in blob.arrays.items():
         # the zero bytes that take an array to its 8-byte boundary, as the container writes them
@@ -76,9 +80,10 @@ def of_blob(blob: EncodedBlob) -> tuple[bytes, PageData]:
         at = _aligned8(at)
         offsets[name] = at
         sizes[name] = len(raw)
+        shapes[name] = tuple(int(d) for d in blob.array_shapes[name])
         chunks.append(raw)
         at += len(raw)
-    data = PageData(blob.codec, tuple(blob.shape), dict(blob.meta), offsets, dict(blob.arrays).__getitem__, sizes)
+    data = PageData(blob.codec, tuple(blob.shape), dict(blob.meta), offsets, dict(blob.arrays).__getitem__, sizes, shapes, blob.name)
     return b"".join(chunks), data
 
 
@@ -101,6 +106,8 @@ def of_entry(reader: WaeqReader, entry: BlobIndexEntry) -> PageData:
         {name: int(info["offset"]) for name, info in entry.arrays.items()},
         _fetcher(reader, entry, {name: name for name in entry.arrays}),
         {name: int(info["length"]) for name, info in entry.arrays.items()},
+        {name: tuple(int(d) for d in info["shape"]) for name, info in entry.arrays.items()},
+        entry.name,
     )
 
 
@@ -115,6 +122,7 @@ def of_basis(reader: WaeqReader, entry: BlobIndexEntry, k: int) -> PageData:
     sub_codec = str(entry.meta.get("sub_codec", "quantile_curve"))
     keys = entry.meta.get("sub_array_keys", [["coeffs", "packed_idx"]] * int(entry.meta["num_basis"]))[k]
     names = {name: f"basis_{k}.{name}" for name in keys}
+    members = tuple(entry.member_names)
     return PageData(
         sub_codec,
         tuple(int(d) for d in entry.meta["layer_shape"]),
@@ -122,6 +130,8 @@ def of_basis(reader: WaeqReader, entry: BlobIndexEntry, k: int) -> PageData:
         {name: int(entry.arrays[stored]["offset"]) for name, stored in names.items()},
         _fetcher(reader, entry, names),
         {name: int(entry.arrays[stored]["length"]) for name, stored in names.items()},
+        {name: tuple(int(d) for d in entry.arrays[stored]["shape"]) for name, stored in names.items()},
+        members[k] if k < len(members) else entry.name,
     )
 
 
@@ -245,6 +255,11 @@ class Equations:
             raise ValueError(f"a page of {page_len} weights is an odd number, and two go to a word")
         if knots > MAX_KNOTS:
             raise ValueError(f"{knots} knots is more than the {MAX_KNOTS} the shader has room for")
+        if "curve_record" in data.meta:
+            # the knot values come out of the records the blob keeps in y_knots' place
+            knots_at = self._record(data, num_pages, knots)
+        else:
+            knots_at = {"y_at": self._at(data, "y_knots"), "rec_at": 0, "rec_bits": 0, "tpl_at": 0, "steps_at": 0, "curve_bits": 0, "inner_bits": 0}
         self.device.dispatch(
             "decode_spline_quantile",
             (payload, out, (self.axis, self.axis_at(bits))),
@@ -256,13 +271,53 @@ class Equations:
                 "knots": knots,
                 "levels": 1 << bits,
                 "x_at": self._at(data, "x_knots"),
-                "y_at": self._at(data, "y_knots"),
                 "idx_at": self._at(data, "packed_idx"),
                 "out_at": at,
+                **knots_at,
             },
             x=num_pages,
             independent=independent,
         )
+
+    def _record(self, data: PageData, num_pages: int, knots: int) -> dict[str, int]:
+        """The push constants a page curve record adds: where the records, the curve templates and
+        their step exponents lie, and how wide the fields of a record are.
+
+        The width and the shape of `curve_templates` say everything about the layout: the curve
+        index is as wide as the count of curves is bits, and what of the width is left over after
+        the 25 bits of the two tails is six residuals of one width.
+        """
+        rec_bits = int(data.meta["curve_record"])
+        if knots != 8:
+            raise ValueError(f"a page curve record keeps two tails and six inner knots, and this tensor's pages have {knots} knots")
+        templates = data.shapes.get("curve_templates", ())
+        if len(templates) != 2 or templates[1] != 6:
+            raise ValueError(f"curve_templates of shape {templates} is not one shape of six inner knots a curve")
+        curves = int(templates[0])
+        if curves < 1 or curves & (curves - 1):
+            raise ValueError(f"a page curve record chooses among {curves} curves, and a record's curve index names a power of two")
+        steps = data.shapes.get("curve_steps", ())
+        if tuple(steps) != (6,):
+            raise ValueError(f"curve_steps of shape {steps} is not a step exponent a piece for each of the six inner knots")
+        curve_bits = (curves - 1).bit_length()
+        rest = rec_bits - 25 - curve_bits
+        if rest < 0 or rest % 6:
+            raise ValueError(f"a record of {rec_bits} bits is not 25, a curve index of {curve_bits} and six residuals of one width")
+        inner_bits = rest // 6
+        if inner_bits > 8:
+            raise ValueError(f"a residual of {inner_bits} bits is wider than the shader reads one field of a record")
+        want = (num_pages * rec_bits + 7) // 8
+        if data.sizes.get("knot_records", 0) < want:
+            raise ValueError(f"knot_records of {data.sizes.get('knot_records', 0)} bytes holds fewer than the {want} the {num_pages} records of {rec_bits} bits take")
+        return {
+            "y_at": 0,  # never read where the knots come from the records
+            "rec_at": self._at(data, "knot_records"),
+            "rec_bits": rec_bits,
+            "tpl_at": self._at(data, "curve_templates"),
+            "steps_at": self._at(data, "curve_steps"),
+            "curve_bits": curve_bits,
+            "inner_bits": inner_bits,
+        }
 
     def _chebyshev(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool) -> None:
         num_pages, page_len = self._pages(data)

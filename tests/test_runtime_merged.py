@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM
 
 import waeq.piece_workers
 import waeq.runtime
+from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.eval import compare_source_vs_waeq
 from waeq.native import native_module, plan_pieces, slot_offset
@@ -520,3 +521,134 @@ def test_a_tensor_the_rust_decoder_cannot_read_is_synthesized_in_python(
             assert quick.store._native_reads.get(quick.store.lookup(name)[0].name) is False
     with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
         assert torch.equal(got, slow.store.synthesize_tensor(name, dtype=torch.float32))
+
+
+# ---------------------------------------------------------------------------
+# page curve records: WoEQ's Rust module does not read them yet, so this package decodes
+# ---------------------------------------------------------------------------
+
+RECORD_LOSSLESS = CodecConfig(
+    codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+    bits=4, num_knots=8, page_size=32, curve_record=67,
+)
+
+
+def _tiny_moe_record_archive(tmp_path: Path, *, num_experts: int = 4) -> Path:
+    """The MoE archive whose matrices can carry a curve record: the expert pieces are widened
+    past the `_tiny_moe_checkpoint` sizes, and pages of 32 give the smallest matrix of the
+    model (64 x 64) the 128 pages it needs past the 103 where a 67-bit record starts to pay
+    (a page of a handful of weights is single-signed, and its tails then straddle no zero,
+    so the record refuses it -- as it should)."""
+    pytest.importorskip("transformers.models.qwen3_moe")
+    from transformers import AutoModelForCausalLM, Qwen3MoeConfig
+
+    config = Qwen3MoeConfig(
+        hidden_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        intermediate_size=128, moe_intermediate_size=128, num_experts=num_experts, num_experts_per_tok=2,
+        vocab_size=96, tie_word_embeddings=False, bos_token_id=1, eos_token_id=2, pad_token_id=0,
+    )
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(config)
+    model_dir = tmp_path / "moe"
+    checkpoint = {}
+    for name, value in model.state_dict().items():
+        prefix = None
+        if name.endswith("gate_up_proj"):
+            prefix = name[: len(name) - len("gate_up_proj")]
+        elif name.endswith("down_proj"):
+            prefix = name[: len(name) - len("down_proj")]
+        if prefix is None:
+            checkpoint[name] = value.contiguous()
+        elif name.endswith("gate_up_proj"):
+            for expert in range(num_experts):
+                gate, up = value[expert].chunk(2, dim=0)
+                checkpoint[f"{prefix}{expert}.gate_proj.weight"] = gate.contiguous()
+                checkpoint[f"{prefix}{expert}.up_proj.weight"] = up.contiguous()
+        else:
+            for expert in range(num_experts):
+                checkpoint[f"{prefix}{expert}.down_proj.weight"] = value[expert].contiguous()
+    model_dir.mkdir(parents=True, exist_ok=True)
+    config.to_json_file(model_dir / "config.json")
+    save_file(checkpoint, str(model_dir / "model.safetensors"))
+    waeq_path = tmp_path / "moe_record.waeq"
+    encode_safetensors_model(model_dir, waeq_path, RECORD_LOSSLESS, device="cpu")
+    return waeq_path
+
+
+class RecordingArchive:
+    """Stands in for the Rust module's view of the archive, and remembers every ask."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.asked: list[str] = []
+        self.decoded: list[str] = []
+        monkeypatch.setattr(waeq.runtime, "_native_archive", lambda store: self)
+
+    def unsupported(self, names):
+        self.asked.extend(names)
+        return []
+
+    def shape(self, name):
+        return torch.Size([1])
+
+    def decode_into(self, name, out, dtype, workers=1, x=None):
+        self.decoded.append(name)
+        out.zero_()
+
+    def decode_into_many(self, pieces, out, dtype, workers=1):
+        self.decoded.extend(name for name, _ in pieces)
+        out.zero_()
+
+
+def _record_names() -> list[str]:
+    return [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.embed_tokens.weight",
+    ]
+
+
+def test_a_record_archive_never_reaches_the_rust_decoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiny_hf_llama_factory
+) -> None:
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "record.waeq"
+    encode_safetensors_model(src_dir, waeq_path, RECORD_LOSSLESS, device="cpu")
+    native = RecordingArchive(monkeypatch)
+    names = [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.2.mlp.down_proj.weight",
+        "model.embed_tokens.weight",
+    ]
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as quick:
+        got = {name: quick.store.synthesize_tensor(name, dtype=torch.float32) for name in names}
+        for name in names:
+            entry = quick.store.lookup(name)[0]
+            assert waeq.runtime._carries_curve_record(entry), name
+            # the gate keeps the entry from the module before anyone asks whether it reads it
+            assert entry.name not in quick.store._native_reads, name
+    assert not any(name in native.decoded for name in names), "the module decoded a record blob"
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
+        for name in names:
+            assert torch.equal(got[name], slow.store.synthesize_tensor(name, dtype=torch.float32)), name
+
+
+def test_a_stacked_expert_parameter_with_records_loads_in_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waeq_path = _tiny_moe_record_archive(tmp_path)
+    forked = _record_assemblies(monkeypatch)
+    native = RecordingArchive(monkeypatch)
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as lm:
+        merged = _stacked_parameters(lm)
+    assert len(merged) == 4 and not any(param.is_meta for param in merged.values())
+    assert forked == [False] * 4, "the pieces loaded in this process"
+    # what the module decoded must be exactly what carries no record: norms, the router gate
+    with WaeqReader(waeq_path) as reader:
+        record_names = set()
+        for entry in reader.manifest.entries:
+            if waeq.runtime._carries_curve_record(entry):
+                record_names.update(entry.member_names if entry.kind == "trajectory" else (entry.name,))
+    assert record_names and not record_names.intersection(native.decoded), \
+        "the module decoded a record piece"
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
+        python = _stacked_parameters(slow)
+    for name, value in merged.items():
+        assert torch.equal(value, python[name]), name

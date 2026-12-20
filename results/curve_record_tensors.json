@@ -1,0 +1,3942 @@
+{
+  "meta": {
+    "snr": "compute_error_metrics[4]: float64 reductions, 20 log10(|src| / |err|)",
+    "snr_reference": "the source tensor as read (float16 on disk), .float()",
+    "snr_vs_float16": "against decode_tensor of the float16-knot blob of the same tensor and width",
+    "curve_bytes": "the curve arrays as the container stores them, each padded to eight bytes",
+    "clipped_share": "share of pages whose residual did not fit its code, from the fitted knots and the blob's tables (waeq.codecs.curve_record._page_fields)",
+    "config": {
+      "codec": "spline_quantile",
+      "num_knots": 8,
+      "page_size": 512
+    },
+    "bits": [
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "records": [
+      67,
+      73,
+      35
+    ],
+    "doc_embed_rows": 4096,
+    "doc_layers": {
+      "mlp.down_proj": 14,
+      "mlp.gate_proj": 26,
+      "self_attn.q_proj": 14,
+      "self_attn.o_proj": 7
+    },
+    "threads": 4,
+    "started": "2026-12-20T01:00:55",
+    "finished": "2026-12-20T01:07:54"
+  },
+  "models": {
+    "qwen25-1.5b": {
+      "path": "/home/rose/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "num_hidden_layers": 28,
+      "tensors": [
+        {
+          "name": "model.layers.14.mlp.down_proj.weight",
+          "role": "mlp.down_proj",
+          "shape": [
+            1536,
+            8960
+          ],
+          "numel": 13762560,
+          "pages": 26880,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 13.938127740466017,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 0.9308718359970953,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 13.937420990827281,
+                "snr_vs_float16_db": 30.182331230353082,
+                "curve_bytes": 225896,
+                "encode_sec": 1.602907366999716,
+                "clipped_share": 0.0012276785714285714,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 13.937926573390275,
+                "snr_vs_float16_db": 32.94567464266124,
+                "curve_bytes": 246056,
+                "encode_sec": 1.578783201999613,
+                "clipped_share": 0.0012276785714285714,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 13.888802775437355,
+                "snr_vs_float16_db": 19.137412537280916,
+                "curve_bytes": 129896,
+                "encode_sec": 8.572587452003063,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.22374689882709,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.0245132010022644,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.222715877643886,
+                "snr_vs_float16_db": 32.102352929686525,
+                "curve_bytes": 225896,
+                "encode_sec": 1.7377142980003555,
+                "clipped_share": 0.0010788690476190477,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.223310305610433,
+                "snr_vs_float16_db": 35.02504440635633,
+                "curve_bytes": 246056,
+                "encode_sec": 1.7136733000006643,
+                "clipped_share": 0.0009672619047619048,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.133338993160596,
+                "snr_vs_float16_db": 20.966130495972173,
+                "curve_bytes": 129896,
+                "encode_sec": 8.073416418003035,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.085437268601446,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.3092912479987717,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.0839678656191,
+                "snr_vs_float16_db": 35.11845875660373,
+                "curve_bytes": 225896,
+                "encode_sec": 1.9913089750007202,
+                "clipped_share": 0.00026041666666666666,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.08488704456513,
+                "snr_vs_float16_db": 38.057659684415164,
+                "curve_bytes": 246056,
+                "encode_sec": 1.9789994530001422,
+                "clipped_share": 0.0002232142857142857,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 24.970025703977416,
+                "snr_vs_float16_db": 25.514664430751907,
+                "curve_bytes": 129896,
+                "encode_sec": 8.097332163997635,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.126231079299718,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.4927232330010156,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.12385779336382,
+                "snr_vs_float16_db": 37.95178540529986,
+                "curve_bytes": 225896,
+                "encode_sec": 2.199666292999609,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.125174195961037,
+                "snr_vs_float16_db": 40.84240152763159,
+                "curve_bytes": 246056,
+                "encode_sec": 2.235486788002163,
+                "clipped_share": 0.0009300595238095238,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.033267963018165,
+                "snr_vs_float16_db": 30.076374554746167,
+                "curve_bytes": 129896,
+                "encode_sec": 8.369887305998418,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.18304283201414,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.7611966020012915,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.17535841589191,
+                "snr_vs_float16_db": 41.05304094778542,
+                "curve_bytes": 225896,
+                "encode_sec": 2.4968584300004295,
+                "clipped_share": 0.0008928571428571428,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.17991226035916,
+                "snr_vs_float16_db": 43.88093294360853,
+                "curve_bytes": 246056,
+                "encode_sec": 2.484830787001556,
+                "clipped_share": 0.0008928571428571428,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.09894786178051,
+                "snr_vs_float16_db": 34.83696738856007,
+                "curve_bytes": 129896,
+                "encode_sec": 8.436015367999062,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.21153629917624,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 2.052896261000569,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.194346855253336,
+                "snr_vs_float16_db": 44.21878809650947,
+                "curve_bytes": 225896,
+                "encode_sec": 2.8682450289998087,
+                "clipped_share": 0.0008928571428571428,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.20359761875178,
+                "snr_vs_float16_db": 46.93343154536841,
+                "curve_bytes": 246056,
+                "encode_sec": 2.8272409419987525,
+                "clipped_share": 0.0008556547619047619,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.14755281605852,
+                "snr_vs_float16_db": 40.13525031470788,
+                "curve_bytes": 129896,
+                "encode_sec": 9.056686238000111,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.26.mlp.gate_proj.weight",
+          "role": "mlp.gate_proj",
+          "shape": [
+            8960,
+            1536
+          ],
+          "numel": 13762560,
+          "pages": 26880,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.388795926926182,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 0.929691264002031,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.387852041853478,
+                "snr_vs_float16_db": 30.92161477759094,
+                "curve_bytes": 225896,
+                "encode_sec": 1.5787727099996118,
+                "clipped_share": 0.0013392857142857143,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.388232671158958,
+                "snr_vs_float16_db": 33.51747839916115,
+                "curve_bytes": 246056,
+                "encode_sec": 1.6029185830011556,
+                "clipped_share": 0.0013764880952380953,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.346810956559688,
+                "snr_vs_float16_db": 20.400542609768554,
+                "curve_bytes": 129896,
+                "encode_sec": 8.34060309599954,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.750374084823658,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.0466094729999895,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.748901813793985,
+                "snr_vs_float16_db": 33.49424710928596,
+                "curve_bytes": 225896,
+                "encode_sec": 1.6866842640010873,
+                "clipped_share": 0.0011904761904761906,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.74938625540879,
+                "snr_vs_float16_db": 36.3246906241702,
+                "curve_bytes": 246056,
+                "encode_sec": 1.7270706919989607,
+                "clipped_share": 0.0011160714285714285,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.67003655202622,
+                "snr_vs_float16_db": 22.117376627911757,
+                "curve_bytes": 129896,
+                "encode_sec": 8.538339406000887,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.65370670284998,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.341799482001079,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.652414518473492,
+                "snr_vs_float16_db": 36.4274800848138,
+                "curve_bytes": 225896,
+                "encode_sec": 2.025456846000452,
+                "clipped_share": 0.0009672619047619048,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.652999708071043,
+                "snr_vs_float16_db": 39.24949302650355,
+                "curve_bytes": 246056,
+                "encode_sec": 2.0107983340021747,
+                "clipped_share": 0.0009672619047619048,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.5458338351744,
+                "snr_vs_float16_db": 26.530672859966295,
+                "curve_bytes": 129896,
+                "encode_sec": 8.015200015997834,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.694796289363865,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.5372436459983874,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.69273981519146,
+                "snr_vs_float16_db": 39.10047410580643,
+                "curve_bytes": 225896,
+                "encode_sec": 2.221882537000056,
+                "clipped_share": 0.0009300595238095238,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.6939662531429,
+                "snr_vs_float16_db": 41.96096300390914,
+                "curve_bytes": 246056,
+                "encode_sec": 2.2219261290010763,
+                "clipped_share": 0.0009300595238095238,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.604702744238654,
+                "snr_vs_float16_db": 31.08114221027344,
+                "curve_bytes": 129896,
+                "encode_sec": 7.929116505998536,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.75064690296294,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.7646774389977509,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.74546648957825,
+                "snr_vs_float16_db": 42.7029566581104,
+                "curve_bytes": 225896,
+                "encode_sec": 2.4898748390005494,
+                "clipped_share": 0.0013764880952380953,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.748445389689714,
+                "snr_vs_float16_db": 45.54941709519356,
+                "curve_bytes": 246056,
+                "encode_sec": 2.4888574219985458,
+                "clipped_share": 0.0013392857142857143,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.666889786137844,
+                "snr_vs_float16_db": 35.97999376891346,
+                "curve_bytes": 129896,
+                "encode_sec": 9.37630515300043,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.77321676893913,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 430080,
+                "encode_sec": 1.9585839609972027,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.760706965945246,
+                "snr_vs_float16_db": 45.254410271533686,
+                "curve_bytes": 225896,
+                "encode_sec": 2.7597106819994224,
+                "clipped_share": 0.0007068452380952381,
+                "curve_bytes_theory": 225896
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.76687591305956,
+                "snr_vs_float16_db": 47.969628732157375,
+                "curve_bytes": 246056,
+                "encode_sec": 2.7755078640002466,
+                "clipped_share": 0.0007068452380952381,
+                "curve_bytes_theory": 246056
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.71200922032767,
+                "snr_vs_float16_db": 40.824722743999466,
+                "curve_bytes": 129896,
+                "encode_sec": 9.625277446000837,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 129896
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.14.self_attn.q_proj.weight",
+          "role": "self_attn.q_proj",
+          "shape": [
+            1536,
+            1536
+          ],
+          "numel": 2359296,
+          "pages": 4608,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 13.952758437116382,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.15295835600045393,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 13.952308259056593,
+                "snr_vs_float16_db": 30.481332068512998,
+                "curve_bytes": 39368,
+                "encode_sec": 0.2783220980018086,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 13.952600108144571,
+                "snr_vs_float16_db": 33.28833422446301,
+                "curve_bytes": 42824,
+                "encode_sec": 0.27531640700181015,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 13.930045140941175,
+                "snr_vs_float16_db": 21.372715565248228,
+                "curve_bytes": 32456,
+                "encode_sec": 1.1955848719990172,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.176540610806487,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.16686295500039705,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.175227447912235,
+                "snr_vs_float16_db": 32.32698234704216,
+                "curve_bytes": 39368,
+                "encode_sec": 0.30108557200219366,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.176049773476077,
+                "snr_vs_float16_db": 35.18794870891221,
+                "curve_bytes": 42824,
+                "encode_sec": 0.31173653500081855,
+                "clipped_share": 0.0010850694444444445,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.124006556391826,
+                "snr_vs_float16_db": 22.743204435969922,
+                "curve_bytes": 32456,
+                "encode_sec": 1.1538930979986617,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 24.957013650563088,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.2190306539996527,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 24.956036026720888,
+                "snr_vs_float16_db": 35.6572044003631,
+                "curve_bytes": 39368,
+                "encode_sec": 0.36127460799980327,
+                "clipped_share": 0.00021701388888888888,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 24.95667648763027,
+                "snr_vs_float16_db": 38.59678896971409,
+                "curve_bytes": 42824,
+                "encode_sec": 0.35540189599851146,
+                "clipped_share": 0.00021701388888888888,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 24.88192604328291,
+                "snr_vs_float16_db": 26.86773800225753,
+                "curve_bytes": 32456,
+                "encode_sec": 1.1474675099998422,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 30.97374848786217,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.2582386439971742,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 30.971320379315234,
+                "snr_vs_float16_db": 38.327130811031495,
+                "curve_bytes": 39368,
+                "encode_sec": 0.4015489350022108,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 30.97401631562601,
+                "snr_vs_float16_db": 41.90108012613411,
+                "curve_bytes": 42824,
+                "encode_sec": 0.4010766909996164,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 30.906426227239905,
+                "snr_vs_float16_db": 31.268015710695774,
+                "curve_bytes": 32456,
+                "encode_sec": 1.2905679469986353,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.02604734231966,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.293938121998508,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.018899898049845,
+                "snr_vs_float16_db": 41.975346207232185,
+                "curve_bytes": 39368,
+                "encode_sec": 0.4403607940002985,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.02357629301218,
+                "snr_vs_float16_db": 45.59799961555846,
+                "curve_bytes": 42824,
+                "encode_sec": 0.4350109019978845,
+                "clipped_share": 0.0010850694444444445,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 36.967802549575865,
+                "snr_vs_float16_db": 36.23999225760698,
+                "curve_bytes": 32456,
+                "encode_sec": 1.1118616759995348,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.05080420975319,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.3272177159997227,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.04003757796475,
+                "snr_vs_float16_db": 45.89574113983914,
+                "curve_bytes": 39368,
+                "encode_sec": 0.48857780099933734,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.04367211503943,
+                "snr_vs_float16_db": 48.75791488602707,
+                "curve_bytes": 42824,
+                "encode_sec": 0.48996318699937547,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 42.99151537315755,
+                "snr_vs_float16_db": 40.830691961204224,
+                "curve_bytes": 32456,
+                "encode_sec": 1.1670616649971635,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.7.self_attn.o_proj.weight",
+          "role": "self_attn.o_proj",
+          "shape": [
+            1536,
+            1536
+          ],
+          "numel": 2359296,
+          "pages": 4608,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.091292861518689,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.15646836100131623,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.090868334533251,
+                "snr_vs_float16_db": 30.902471311585895,
+                "curve_bytes": 39368,
+                "encode_sec": 0.29021870399810723,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.091218557900245,
+                "snr_vs_float16_db": 34.342924501974544,
+                "curve_bytes": 42824,
+                "encode_sec": 0.3033004399985657,
+                "clipped_share": 0.0013020833333333333,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.068084456012455,
+                "snr_vs_float16_db": 21.42885940132681,
+                "curve_bytes": 32456,
+                "encode_sec": 0.953768138999294,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.401550674083087,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.17786757000067155,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.401281879500235,
+                "snr_vs_float16_db": 33.76721144599011,
+                "curve_bytes": 39368,
+                "encode_sec": 0.35386156999811647,
+                "clipped_share": 0.001953125,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.40144219623399,
+                "snr_vs_float16_db": 36.74567717437158,
+                "curve_bytes": 42824,
+                "encode_sec": 0.3436223169992445,
+                "clipped_share": 0.001953125,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.352603100611134,
+                "snr_vs_float16_db": 22.954039056700264,
+                "curve_bytes": 32456,
+                "encode_sec": 1.538984447997791,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.2756213971224,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.2342777859994385,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.275239644187927,
+                "snr_vs_float16_db": 37.580127534727076,
+                "curve_bytes": 39368,
+                "encode_sec": 0.4154820469993865,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.275318212223418,
+                "snr_vs_float16_db": 40.505846004120336,
+                "curve_bytes": 42824,
+                "encode_sec": 0.3896547929980443,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.205756301148924,
+                "snr_vs_float16_db": 27.236207153456235,
+                "curve_bytes": 32456,
+                "encode_sec": 1.1853563359982218,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.31542268821141,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.26423185100065893,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.314016988166017,
+                "snr_vs_float16_db": 40.08900912106196,
+                "curve_bytes": 39368,
+                "encode_sec": 0.41415897800106904,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.314394316754672,
+                "snr_vs_float16_db": 42.969029516780765,
+                "curve_bytes": 42824,
+                "encode_sec": 0.4045197699997516,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.257814516899955,
+                "snr_vs_float16_db": 31.591844117220738,
+                "curve_bytes": 32456,
+                "encode_sec": 0.9712184879972483,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.3676774109676,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.31916796600125963,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.36476909380019,
+                "snr_vs_float16_db": 43.15115456731297,
+                "curve_bytes": 39368,
+                "encode_sec": 0.4627298779996636,
+                "clipped_share": 0.00021701388888888888,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.36620369419067,
+                "snr_vs_float16_db": 46.081269069063985,
+                "curve_bytes": 42824,
+                "encode_sec": 0.4760890940015088,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.30521585845598,
+                "snr_vs_float16_db": 36.68314226771947,
+                "curve_bytes": 32456,
+                "encode_sec": 1.3797277819976443,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.39740670922378,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 73728,
+                "encode_sec": 0.3371927919979498,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.3906231060704,
+                "snr_vs_float16_db": 46.75086494478614,
+                "curve_bytes": 39368,
+                "encode_sec": 0.5093799200003559,
+                "clipped_share": 0.0008680555555555555,
+                "curve_bytes_theory": 39368
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.39340216122289,
+                "snr_vs_float16_db": 49.92722355529406,
+                "curve_bytes": 42824,
+                "encode_sec": 0.5164129149998189,
+                "clipped_share": 0.0015190972222222222,
+                "curve_bytes_theory": 42824
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.33845770506059,
+                "snr_vs_float16_db": 41.20650915086198,
+                "curve_bytes": 32456,
+                "encode_sec": 1.3279290240025148,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 32456
+              }
+            }
+          }
+        },
+        {
+          "name": "model.embed_tokens.weight",
+          "role": "embed_tokens",
+          "shape": [
+            4096,
+            1536
+          ],
+          "numel": 6291456,
+          "pages": 12288,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.619903995312418,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 196608,
+                "encode_sec": 0.4399708519995329,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.61962479463958,
+                "snr_vs_float16_db": 32.337029109510354,
+                "curve_bytes": 103688,
+                "encode_sec": 0.9179655659972923,
+                "clipped_share": 0.0008138020833333334,
+                "curve_bytes_theory": 103688
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.619801334716636,
+                "snr_vs_float16_db": 34.90837793879767,
+                "curve_bytes": 112904,
+                "encode_sec": 0.9028067779981939,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 112904
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.590131135331962,
+                "snr_vs_float16_db": 21.414040437009696,
+                "curve_bytes": 66056,
+                "encode_sec": 5.928339912999945,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 66056
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 20.02351229448697,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 196608,
+                "encode_sec": 0.48011246099849814,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 20.022822137708665,
+                "snr_vs_float16_db": 33.67392076256135,
+                "curve_bytes": 103688,
+                "encode_sec": 0.9494704450007703,
+                "clipped_share": 0.0004069010416666667,
+                "curve_bytes_theory": 103688
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 20.023377052534,
+                "snr_vs_float16_db": 36.8119874858418,
+                "curve_bytes": 112904,
+                "encode_sec": 0.9706792760007374,
+                "clipped_share": 0.0013020833333333333,
+                "curve_bytes_theory": 112904
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.962425880354434,
+                "snr_vs_float16_db": 23.143529134022533,
+                "curve_bytes": 66056,
+                "encode_sec": 5.269869005998771,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 66056
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.959791587823116,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 196608,
+                "encode_sec": 0.6236642940020829,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.958964807026486,
+                "snr_vs_float16_db": 37.54716362566286,
+                "curve_bytes": 103688,
+                "encode_sec": 1.1094301840021217,
+                "clipped_share": 0.0004069010416666667,
+                "curve_bytes_theory": 103688
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.95958252970274,
+                "snr_vs_float16_db": 40.325215318913806,
+                "curve_bytes": 112904,
+                "encode_sec": 1.1301352019982005,
+                "clipped_share": 0.0003255208333333333,
+                "curve_bytes_theory": 112904
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.874251220023044,
+                "snr_vs_float16_db": 27.381231362414375,
+                "curve_bytes": 66056,
+                "encode_sec": 4.153245089997654,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 66056
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 32.018857315378405,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 196608,
+                "encode_sec": 0.7399001829980989,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 32.01725804316038,
+                "snr_vs_float16_db": 40.81772376419476,
+                "curve_bytes": 103688,
+                "encode_sec": 1.2977281009989383,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 103688
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 32.01824000007515,
+                "snr_vs_float16_db": 43.55838224544574,
+                "curve_bytes": 112904,
+                "encode_sec": 1.2422953150016838,
+                "clipped_share": 0.0010579427083333333,
+                "curve_bytes_theory": 112904
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.946368981302605,
+                "snr_vs_float16_db": 31.83277080399129,
+                "curve_bytes": 66056,
+                "encode_sec": 4.471765633999894,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 66056
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 38.077860321030876,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 196608,
+                "encode_sec": 0.8235669189998589,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 38.073768297074814,
+                "snr_vs_float16_db": 43.82683239125164,
+                "curve_bytes": 103688,
+                "encode_sec": 1.3250562749999517,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 103688
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 38.07574047356628,
+                "snr_vs_float16_db": 46.64605537229274,
+                "curve_bytes": 112904,
+                "encode_sec": 1.3163363979983842,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 112904
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 38.004093101759054,
+                "snr_vs_float16_db": 36.8579989928288,
+                "curve_bytes": 66056,
+                "encode_sec": 5.661949508001271,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 66056
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 44.10429962781731,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 196608,
+                "encode_sec": 0.9281696650032245,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 44.09543264489698,
+                "snr_vs_float16_db": 46.91956251275283,
+                "curve_bytes": 103688,
+                "encode_sec": 1.4431141460008803,
+                "clipped_share": 0.0005696614583333334,
+                "curve_bytes_theory": 103688
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 44.099533916569655,
+                "snr_vs_float16_db": 49.6232093953558,
+                "curve_bytes": 112904,
+                "encode_sec": 1.4547810410003876,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 112904
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 44.04747237963801,
+                "snr_vs_float16_db": 41.43754909954766,
+                "curve_bytes": 66056,
+                "encode_sec": 5.941364690999762,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 66056
+              }
+            }
+          }
+        }
+      ]
+    },
+    "qwen3-0.6b": {
+      "path": "/home/rose/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca",
+      "num_hidden_layers": 28,
+      "tensors": [
+        {
+          "name": "model.layers.14.mlp.down_proj.weight",
+          "role": "mlp.down_proj",
+          "shape": [
+            1024,
+            3072
+          ],
+          "numel": 3145728,
+          "pages": 6144,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 13.996883546863202,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.20704282299993793,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 13.996288887053785,
+                "snr_vs_float16_db": 30.47687093102388,
+                "curve_bytes": 52232,
+                "encode_sec": 0.40592479900078615,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 13.996700542150911,
+                "snr_vs_float16_db": 33.31611840545908,
+                "curve_bytes": 56840,
+                "encode_sec": 0.396660141999746,
+                "clipped_share": 0.0008138020833333334,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 13.966074957760197,
+                "snr_vs_float16_db": 20.38252736756146,
+                "curve_bytes": 39176,
+                "encode_sec": 2.5411128960004135,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.29506183526029,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.2294279080015258,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.294444115288858,
+                "snr_vs_float16_db": 33.00075077823323,
+                "curve_bytes": 52232,
+                "encode_sec": 0.438504230001854,
+                "clipped_share": 0.0008138020833333334,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.294869676357674,
+                "snr_vs_float16_db": 35.7863264232147,
+                "curve_bytes": 56840,
+                "encode_sec": 0.4351658560008218,
+                "clipped_share": 0.0008138020833333334,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.233739647207052,
+                "snr_vs_float16_db": 22.072490612718045,
+                "curve_bytes": 39176,
+                "encode_sec": 2.019575293001253,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.16067129451999,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.29688730199995916,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.159055772036858,
+                "snr_vs_float16_db": 35.79432382411623,
+                "curve_bytes": 52232,
+                "encode_sec": 0.515960303000611,
+                "clipped_share": 0.0008138020833333334,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.159710805115584,
+                "snr_vs_float16_db": 38.585177206650265,
+                "curve_bytes": 56840,
+                "encode_sec": 0.5029603689981741,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.078663220799523,
+                "snr_vs_float16_db": 26.43443688591851,
+                "curve_bytes": 39176,
+                "encode_sec": 1.7442776349998894,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.204873904336058,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.3405358619966137,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.20286726110813,
+                "snr_vs_float16_db": 38.43048270009263,
+                "curve_bytes": 52232,
+                "encode_sec": 0.5642925249994732,
+                "clipped_share": 0.0013020833333333333,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.2044382153638,
+                "snr_vs_float16_db": 41.29607790232868,
+                "curve_bytes": 56840,
+                "encode_sec": 0.5427770990027057,
+                "clipped_share": 0.00146484375,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.134266238774728,
+                "snr_vs_float16_db": 30.885070731774263,
+                "curve_bytes": 39176,
+                "encode_sec": 1.677520203997119,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.26063968511776,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.38810781000211136,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.25280836420983,
+                "snr_vs_float16_db": 41.26843929068525,
+                "curve_bytes": 52232,
+                "encode_sec": 0.6024157620013284,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.25782584500442,
+                "snr_vs_float16_db": 44.102998248038865,
+                "curve_bytes": 56840,
+                "encode_sec": 0.6081552449977607,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.18606545814799,
+                "snr_vs_float16_db": 35.796359704465885,
+                "curve_bytes": 39176,
+                "encode_sec": 1.9209405039982812,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.28185418379376,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.43942921200141427,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.26821163958046,
+                "snr_vs_float16_db": 44.41779251638762,
+                "curve_bytes": 52232,
+                "encode_sec": 0.6601187100022798,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.274632860876075,
+                "snr_vs_float16_db": 47.15230205283477,
+                "curve_bytes": 56840,
+                "encode_sec": 0.6593182939977851,
+                "clipped_share": 0.0008138020833333334,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.23193874140691,
+                "snr_vs_float16_db": 40.54201972006287,
+                "curve_bytes": 39176,
+                "encode_sec": 1.6837585239991313,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.26.mlp.gate_proj.weight",
+          "role": "mlp.gate_proj",
+          "shape": [
+            3072,
+            1024
+          ],
+          "numel": 3145728,
+          "pages": 6144,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.285139613102281,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.20643377300075372,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.284531805810643,
+                "snr_vs_float16_db": 31.21922106408535,
+                "curve_bytes": 52232,
+                "encode_sec": 0.41969664900170756,
+                "clipped_share": 0.00146484375,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.284826992044668,
+                "snr_vs_float16_db": 34.29704068749398,
+                "curve_bytes": 56840,
+                "encode_sec": 0.417151580000791,
+                "clipped_share": 0.00146484375,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.25907025840323,
+                "snr_vs_float16_db": 21.3321630043771,
+                "curve_bytes": 39176,
+                "encode_sec": 2.1069333189989266,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.65548364549649,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.22974605699710082,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.655013044330712,
+                "snr_vs_float16_db": 33.72813701635011,
+                "curve_bytes": 52232,
+                "encode_sec": 0.4340427550014283,
+                "clipped_share": 0.0011393229166666667,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.65518002763031,
+                "snr_vs_float16_db": 36.50243891886726,
+                "curve_bytes": 56840,
+                "encode_sec": 0.4300010109982395,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.600393876926237,
+                "snr_vs_float16_db": 23.052210658660282,
+                "curve_bytes": 39176,
+                "encode_sec": 1.6351783700010856,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.534149404880665,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.3010548279999057,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.533134864580866,
+                "snr_vs_float16_db": 36.35999320053489,
+                "curve_bytes": 52232,
+                "encode_sec": 0.5188993230003689,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.533805697201615,
+                "snr_vs_float16_db": 39.24968759458717,
+                "curve_bytes": 56840,
+                "encode_sec": 0.49513662200115505,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.45168038209531,
+                "snr_vs_float16_db": 27.139820749355557,
+                "curve_bytes": 39176,
+                "encode_sec": 1.6208901130012237,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.581059170724682,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.34298908800337813,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.580237743034406,
+                "snr_vs_float16_db": 40.283309034725605,
+                "curve_bytes": 52232,
+                "encode_sec": 0.5667095680000784,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.580301956332377,
+                "snr_vs_float16_db": 43.077056706500336,
+                "curve_bytes": 56840,
+                "encode_sec": 0.5496548330011137,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.511654740420155,
+                "snr_vs_float16_db": 31.53183528221171,
+                "curve_bytes": 39176,
+                "encode_sec": 1.4646514400010346,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.63853213059766,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.3928378770033305,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.63460968588329,
+                "snr_vs_float16_db": 43.35513314542084,
+                "curve_bytes": 52232,
+                "encode_sec": 0.6120125300003565,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.637213808203455,
+                "snr_vs_float16_db": 46.669052624843246,
+                "curve_bytes": 56840,
+                "encode_sec": 0.6132092150000972,
+                "clipped_share": 0.0011393229166666667,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.573320274832064,
+                "snr_vs_float16_db": 36.505802885427855,
+                "curve_bytes": 39176,
+                "encode_sec": 1.5221799680002732,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.66563093504369,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 98304,
+                "encode_sec": 0.44515666799998144,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.65655645562618,
+                "snr_vs_float16_db": 46.42955264589887,
+                "curve_bytes": 52232,
+                "encode_sec": 0.670556076001958,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 52232
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.66015426202899,
+                "snr_vs_float16_db": 49.113127404713026,
+                "curve_bytes": 56840,
+                "encode_sec": 0.6693346579995705,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 56840
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.602150816864196,
+                "snr_vs_float16_db": 41.2423416839038,
+                "curve_bytes": 39176,
+                "encode_sec": 1.6898768470018695,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 39176
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.14.self_attn.q_proj.weight",
+          "role": "self_attn.q_proj",
+          "shape": [
+            2048,
+            1024
+          ],
+          "numel": 2097152,
+          "pages": 4096,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.287575698022042,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.14288683800259605,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.28737891792856,
+                "snr_vs_float16_db": 31.498151387777945,
+                "curve_bytes": 35080,
+                "encode_sec": 0.25483238600281766,
+                "clipped_share": 0.00146484375,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.287521257851864,
+                "snr_vs_float16_db": 34.31480068155337,
+                "curve_bytes": 38152,
+                "encode_sec": 0.2596907810002449,
+                "clipped_share": 0.001220703125,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.265272231130108,
+                "snr_vs_float16_db": 21.80536382612842,
+                "curve_bytes": 30216,
+                "encode_sec": 0.9388543120003305,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.63760990892492,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.15014899000016158,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.637328983176033,
+                "snr_vs_float16_db": 33.9922600776761,
+                "curve_bytes": 35080,
+                "encode_sec": 0.2763846689995262,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.637434862638138,
+                "snr_vs_float16_db": 37.10951169017537,
+                "curve_bytes": 38152,
+                "encode_sec": 0.2650891609991959,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.59291073840371,
+                "snr_vs_float16_db": 23.50338238368412,
+                "curve_bytes": 30216,
+                "encode_sec": 0.8386562399973627,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.53627055621353,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.1970422710001003,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.53522133487349,
+                "snr_vs_float16_db": 36.43419121356308,
+                "curve_bytes": 35080,
+                "encode_sec": 0.31458010600181296,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.536089502544485,
+                "snr_vs_float16_db": 39.38289333298744,
+                "curve_bytes": 38152,
+                "encode_sec": 0.32245993000105955,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.472562636823582,
+                "snr_vs_float16_db": 27.69570285530689,
+                "curve_bytes": 30216,
+                "encode_sec": 0.8799352189998899,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.585876566143902,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.23082694199911202,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.58394607304007,
+                "snr_vs_float16_db": 40.37892847922171,
+                "curve_bytes": 35080,
+                "encode_sec": 0.34959204199913074,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.58482523602372,
+                "snr_vs_float16_db": 43.24505373537325,
+                "curve_bytes": 38152,
+                "encode_sec": 0.36767965800027014,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.527401331444022,
+                "snr_vs_float16_db": 32.02397976198336,
+                "curve_bytes": 30216,
+                "encode_sec": 1.1289731419965392,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.640949866401286,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.26099373400211334,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.63813749454133,
+                "snr_vs_float16_db": 44.335081485375724,
+                "curve_bytes": 35080,
+                "encode_sec": 0.3912699419997807,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.63919883884946,
+                "snr_vs_float16_db": 47.17259161008947,
+                "curve_bytes": 38152,
+                "encode_sec": 0.3896075509983348,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.58221372851977,
+                "snr_vs_float16_db": 37.16566119150877,
+                "curve_bytes": 30216,
+                "encode_sec": 0.9806888950006396,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.669008186445566,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.2879805070006114,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.663610307359576,
+                "snr_vs_float16_db": 47.48872649126581,
+                "curve_bytes": 35080,
+                "encode_sec": 0.43618671799777076,
+                "clipped_share": 0.000244140625,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.66333794910198,
+                "snr_vs_float16_db": 50.17086487237051,
+                "curve_bytes": 38152,
+                "encode_sec": 0.4354018990015902,
+                "clipped_share": 0.000244140625,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.61349393180677,
+                "snr_vs_float16_db": 41.62555589644654,
+                "curve_bytes": 30216,
+                "encode_sec": 1.181328303002374,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.7.self_attn.o_proj.weight",
+          "role": "self_attn.o_proj",
+          "shape": [
+            1024,
+            2048
+          ],
+          "numel": 2097152,
+          "pages": 4096,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.25612392206797,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.13572698500138358,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.255741800772636,
+                "snr_vs_float16_db": 31.85109381715082,
+                "curve_bytes": 35080,
+                "encode_sec": 0.2586461400023836,
+                "clipped_share": 0.001220703125,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.255907715694601,
+                "snr_vs_float16_db": 34.48029095187033,
+                "curve_bytes": 38152,
+                "encode_sec": 0.2625169310013007,
+                "clipped_share": 0.00146484375,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.23558580756364,
+                "snr_vs_float16_db": 21.96474743480646,
+                "curve_bytes": 30216,
+                "encode_sec": 1.021996080999088,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.592109142819076,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.15079790299932938,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.591459074573724,
+                "snr_vs_float16_db": 33.79105329560687,
+                "curve_bytes": 35080,
+                "encode_sec": 0.27210777800064534,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.591880392272152,
+                "snr_vs_float16_db": 36.71584180450615,
+                "curve_bytes": 38152,
+                "encode_sec": 0.27209861200026353,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.548109707172145,
+                "snr_vs_float16_db": 23.496757596239,
+                "curve_bytes": 30216,
+                "encode_sec": 0.8543889329994272,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.484748101766513,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.19764207100161002,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.48401031182106,
+                "snr_vs_float16_db": 37.75662305196283,
+                "curve_bytes": 35080,
+                "encode_sec": 0.3199593469980755,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.484613218673594,
+                "snr_vs_float16_db": 40.622223051505046,
+                "curve_bytes": 38152,
+                "encode_sec": 0.3154455430012604,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.421150183443967,
+                "snr_vs_float16_db": 27.647326595156436,
+                "curve_bytes": 30216,
+                "encode_sec": 0.9484234869996726,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.541237809767388,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.2284531449986389,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.54027719007454,
+                "snr_vs_float16_db": 40.885480343774745,
+                "curve_bytes": 35080,
+                "encode_sec": 0.36816021900085616,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.540700194409954,
+                "snr_vs_float16_db": 43.7835631625464,
+                "curve_bytes": 38152,
+                "encode_sec": 0.35230091699850163,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.48629441477543,
+                "snr_vs_float16_db": 32.036364849715305,
+                "curve_bytes": 30216,
+                "encode_sec": 0.8673981969986926,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.604812419929544,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.26066941599856364,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.60199417034604,
+                "snr_vs_float16_db": 44.43255678720732,
+                "curve_bytes": 35080,
+                "encode_sec": 0.3824351189978188,
+                "clipped_share": 0.000244140625,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.60367243803444,
+                "snr_vs_float16_db": 47.16897594078867,
+                "curve_bytes": 38152,
+                "encode_sec": 0.3757258389996423,
+                "clipped_share": 0.000244140625,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.54336973265024,
+                "snr_vs_float16_db": 37.07360066069717,
+                "curve_bytes": 30216,
+                "encode_sec": 0.8770610659994418,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.62670536234628,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 65536,
+                "encode_sec": 0.28809982799793943,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.61888366085359,
+                "snr_vs_float16_db": 46.95584188488269,
+                "curve_bytes": 35080,
+                "encode_sec": 0.4151146250005695,
+                "clipped_share": 0.000244140625,
+                "curve_bytes_theory": 35080
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.62251977074911,
+                "snr_vs_float16_db": 50.2127952474327,
+                "curve_bytes": 38152,
+                "encode_sec": 0.41400101899853325,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 38152
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.57405763238531,
+                "snr_vs_float16_db": 41.64113894808543,
+                "curve_bytes": 30216,
+                "encode_sec": 1.039561704001244,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 30216
+              }
+            }
+          }
+        },
+        {
+          "name": "model.embed_tokens.weight",
+          "role": "embed_tokens",
+          "shape": [
+            4096,
+            1024
+          ],
+          "numel": 4194304,
+          "pages": 8192,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.725720851278524,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 131072,
+                "encode_sec": 0.2845169719985279,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.725440712621754,
+                "snr_vs_float16_db": 32.59754091173316,
+                "curve_bytes": 69384,
+                "encode_sec": 0.575712638998084,
+                "clipped_share": 0.0010986328125,
+                "curve_bytes_theory": 69384
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.72563903788744,
+                "snr_vs_float16_db": 35.27332547233221,
+                "curve_bytes": 75528,
+                "encode_sec": 0.5934447750005347,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 75528
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.69965173119611,
+                "snr_vs_float16_db": 21.89955928346336,
+                "curve_bytes": 48136,
+                "encode_sec": 3.591055975997733,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 48136
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 20.148165406088868,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 131072,
+                "encode_sec": 0.31999650899888366,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 20.14771472430065,
+                "snr_vs_float16_db": 34.98975649801993,
+                "curve_bytes": 69384,
+                "encode_sec": 0.6408651019992249,
+                "clipped_share": 0.0010986328125,
+                "curve_bytes_theory": 69384
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 20.147975282992086,
+                "snr_vs_float16_db": 37.814608209225526,
+                "curve_bytes": 75528,
+                "encode_sec": 0.6403680290022749,
+                "clipped_share": 0.0009765625,
+                "curve_bytes_theory": 75528
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 20.0922460923801,
+                "snr_vs_float16_db": 23.604429514053198,
+                "curve_bytes": 48136,
+                "encode_sec": 2.7672359770003823,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 48136
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 26.094331444955973,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 131072,
+                "encode_sec": 0.40758881000147085,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 26.093751546865516,
+                "snr_vs_float16_db": 38.398083896281385,
+                "curve_bytes": 69384,
+                "encode_sec": 0.7151165550021688,
+                "clipped_share": 0.00048828125,
+                "curve_bytes_theory": 69384
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 26.094197408000323,
+                "snr_vs_float16_db": 41.15865781956547,
+                "curve_bytes": 75528,
+                "encode_sec": 0.7272803699997894,
+                "clipped_share": 0.0003662109375,
+                "curve_bytes_theory": 75528
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 26.017585287427796,
+                "snr_vs_float16_db": 27.86679861291885,
+                "curve_bytes": 48136,
+                "encode_sec": 2.702043286000844,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 48136
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 32.15481964036308,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 131072,
+                "encode_sec": 0.4702462849963922,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 32.15360757778019,
+                "snr_vs_float16_db": 41.47321545911656,
+                "curve_bytes": 69384,
+                "encode_sec": 0.7794927599970833,
+                "clipped_share": 0.0008544921875,
+                "curve_bytes_theory": 69384
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 32.154382612606454,
+                "snr_vs_float16_db": 44.259019657262996,
+                "curve_bytes": 75528,
+                "encode_sec": 0.7832780250028009,
+                "clipped_share": 0.0010986328125,
+                "curve_bytes_theory": 75528
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 32.087097401598776,
+                "snr_vs_float16_db": 32.21826963612577,
+                "curve_bytes": 48136,
+                "encode_sec": 2.8761637179995887,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 48136
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 38.21101004206194,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 131072,
+                "encode_sec": 0.539120310000726,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 38.20833663497175,
+                "snr_vs_float16_db": 44.99626226124172,
+                "curve_bytes": 69384,
+                "encode_sec": 0.8693604420004704,
+                "clipped_share": 0.0008544921875,
+                "curve_bytes_theory": 69384
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 38.20928708587711,
+                "snr_vs_float16_db": 47.76509510424056,
+                "curve_bytes": 75528,
+                "encode_sec": 0.84932734999893,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 75528
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 38.14625796982455,
+                "snr_vs_float16_db": 37.324808855760196,
+                "curve_bytes": 48136,
+                "encode_sec": 3.7415492569998605,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 48136
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 44.238973396316496,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 131072,
+                "encode_sec": 0.6070095309987664,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 44.231195819352266,
+                "snr_vs_float16_db": 48.023980105176506,
+                "curve_bytes": 69384,
+                "encode_sec": 0.9272342059994116,
+                "clipped_share": 0.000732421875,
+                "curve_bytes_theory": 69384
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 44.234643406110266,
+                "snr_vs_float16_db": 50.73227846149939,
+                "curve_bytes": 75528,
+                "encode_sec": 0.9260300860005373,
+                "clipped_share": 0.0008544921875,
+                "curve_bytes_theory": 75528
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 44.18116506863187,
+                "snr_vs_float16_db": 41.86506796768464,
+                "curve_bytes": 48136,
+                "encode_sec": 3.2861963379982626,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 48136
+              }
+            }
+          }
+        }
+      ]
+    },
+    "smollm2-360m": {
+      "path": "/home/rose/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-360M-Instruct/snapshots/a10cc1512eabd3dde888204e902eca88bddb4951",
+      "num_hidden_layers": 32,
+      "tensors": [
+        {
+          "name": "model.layers.14.mlp.down_proj.weight",
+          "role": "mlp.down_proj",
+          "shape": [
+            960,
+            2560
+          ],
+          "numel": 2457600,
+          "pages": 4800,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.10812748293682,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.1611586430008174,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.107696399526834,
+                "snr_vs_float16_db": 31.1008105921845,
+                "curve_bytes": 40976,
+                "encode_sec": 0.3029349110001931,
+                "clipped_share": 0.000625,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.107922290416768,
+                "snr_vs_float16_db": 33.74148646499514,
+                "curve_bytes": 44576,
+                "encode_sec": 0.3014529350002704,
+                "clipped_share": 0.0004166666666666667,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.083613494891981,
+                "snr_vs_float16_db": 21.199910900677658,
+                "curve_bytes": 33296,
+                "encode_sec": 1.1849909709999338,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.430276364797244,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.1784565020025184,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.429974510868234,
+                "snr_vs_float16_db": 33.42880969130285,
+                "curve_bytes": 40976,
+                "encode_sec": 0.31575102699935087,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.43001412014702,
+                "snr_vs_float16_db": 36.41293877562526,
+                "curve_bytes": 44576,
+                "encode_sec": 0.31954211099946406,
+                "clipped_share": 0.0008333333333333334,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.37961717353639,
+                "snr_vs_float16_db": 22.706824877903333,
+                "curve_bytes": 33296,
+                "encode_sec": 1.1118304330011597,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.321447982495343,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.22933422300047823,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.320110601829185,
+                "snr_vs_float16_db": 36.04925715932196,
+                "curve_bytes": 40976,
+                "encode_sec": 0.3756358949976857,
+                "clipped_share": 0.00020833333333333335,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.32088766650958,
+                "snr_vs_float16_db": 39.01184206086985,
+                "curve_bytes": 44576,
+                "encode_sec": 0.3795945989986649,
+                "clipped_share": 0.00020833333333333335,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.247621088195814,
+                "snr_vs_float16_db": 27.01261212239831,
+                "curve_bytes": 33296,
+                "encode_sec": 1.0181706059993303,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.37499909829652,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.2618942090011842,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.372171535247134,
+                "snr_vs_float16_db": 38.707906344314125,
+                "curve_bytes": 40976,
+                "encode_sec": 0.4138143440031854,
+                "clipped_share": 0.0004166666666666667,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.373979139873818,
+                "snr_vs_float16_db": 41.42625624227885,
+                "curve_bytes": 44576,
+                "encode_sec": 0.4199970339977881,
+                "clipped_share": 0.0004166666666666667,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.31376147096955,
+                "snr_vs_float16_db": 31.431874025162763,
+                "curve_bytes": 33296,
+                "encode_sec": 0.9814739339999505,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.421209846824325,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.30447471399747883,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.41858123001988,
+                "snr_vs_float16_db": 43.07616560062722,
+                "curve_bytes": 40976,
+                "encode_sec": 0.45236416300031124,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.4202571548078,
+                "snr_vs_float16_db": 45.90739628493132,
+                "curve_bytes": 44576,
+                "encode_sec": 0.44972403300198494,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.36122413698909,
+                "snr_vs_float16_db": 36.437073223755505,
+                "curve_bytes": 33296,
+                "encode_sec": 1.342999852997309,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.46127292395131,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.33442832899891073,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.450088855872565,
+                "snr_vs_float16_db": 46.17028588303218,
+                "curve_bytes": 40976,
+                "encode_sec": 0.504919842001982,
+                "clipped_share": 0.0008333333333333334,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.45723606305722,
+                "snr_vs_float16_db": 48.902824544175644,
+                "curve_bytes": 44576,
+                "encode_sec": 0.4959967629984021,
+                "clipped_share": 0.000625,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.40116483323432,
+                "snr_vs_float16_db": 41.07001500309853,
+                "curve_bytes": 33296,
+                "encode_sec": 1.202720130000671,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.26.mlp.gate_proj.weight",
+          "role": "mlp.gate_proj",
+          "shape": [
+            2560,
+            960
+          ],
+          "numel": 2457600,
+          "pages": 4800,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.283458278459412,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.1617355239977769,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.283034358865036,
+                "snr_vs_float16_db": 31.44096455391098,
+                "curve_bytes": 40976,
+                "encode_sec": 0.29331645000274875,
+                "clipped_share": 0.00125,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.283299670400666,
+                "snr_vs_float16_db": 34.08540900889796,
+                "curve_bytes": 44576,
+                "encode_sec": 0.3114200280033401,
+                "clipped_share": 0.0014583333333333334,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.259720814365215,
+                "snr_vs_float16_db": 21.605542798421304,
+                "curve_bytes": 33296,
+                "encode_sec": 2.102193961996818,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.6131331654021,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.17919581699970877,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.612603096359663,
+                "snr_vs_float16_db": 33.42894120783078,
+                "curve_bytes": 40976,
+                "encode_sec": 0.3234740059997421,
+                "clipped_share": 0.0008333333333333334,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.612894521725963,
+                "snr_vs_float16_db": 36.43209168617389,
+                "curve_bytes": 44576,
+                "encode_sec": 0.3215024759992957,
+                "clipped_share": 0.0008333333333333334,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.56186156382029,
+                "snr_vs_float16_db": 23.176285344054108,
+                "curve_bytes": 33296,
+                "encode_sec": 1.201058867998654,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.501047327607857,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.22983163200115087,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.500155392620208,
+                "snr_vs_float16_db": 36.14472268976751,
+                "curve_bytes": 40976,
+                "encode_sec": 0.3708389460007311,
+                "clipped_share": 0.00020833333333333335,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.500935472716186,
+                "snr_vs_float16_db": 39.149397614523906,
+                "curve_bytes": 44576,
+                "encode_sec": 0.37883616799808806,
+                "clipped_share": 0.0004166666666666667,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.42806969973182,
+                "snr_vs_float16_db": 27.40521302749424,
+                "curve_bytes": 33296,
+                "encode_sec": 1.185581802001252,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.544886843619153,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.2735002310000709,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.543481849828858,
+                "snr_vs_float16_db": 38.87443435625772,
+                "curve_bytes": 40976,
+                "encode_sec": 0.4089355540018005,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.544357220256025,
+                "snr_vs_float16_db": 41.6939048494836,
+                "curve_bytes": 44576,
+                "encode_sec": 0.40357592099826434,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.484162494464133,
+                "snr_vs_float16_db": 31.824324754872443,
+                "curve_bytes": 33296,
+                "encode_sec": 1.1290495050016034,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.60207657464991,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.3030145850025292,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.59648664124636,
+                "snr_vs_float16_db": 42.54191564207438,
+                "curve_bytes": 40976,
+                "encode_sec": 0.4582108850008808,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.60006423391292,
+                "snr_vs_float16_db": 45.289430405947456,
+                "curve_bytes": 44576,
+                "encode_sec": 0.45479150299797766,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.54130145996117,
+                "snr_vs_float16_db": 36.82313923206786,
+                "curve_bytes": 33296,
+                "encode_sec": 1.3517150200023025,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.629736878143945,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 76800,
+                "encode_sec": 0.34316536799815367,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.621912460583054,
+                "snr_vs_float16_db": 46.33110512404262,
+                "curve_bytes": 40976,
+                "encode_sec": 0.4925879369984614,
+                "clipped_share": 0.0014583333333333334,
+                "curve_bytes_theory": 40976
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.62454686678844,
+                "snr_vs_float16_db": 49.07480429642157,
+                "curve_bytes": 44576,
+                "encode_sec": 0.5001397429987264,
+                "clipped_share": 0.0014583333333333334,
+                "curve_bytes_theory": 44576
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.57722142664616,
+                "snr_vs_float16_db": 41.4237891907932,
+                "curve_bytes": 33296,
+                "encode_sec": 1.7707845160002762,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 33296
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.14.self_attn.q_proj.weight",
+          "role": "self_attn.q_proj",
+          "shape": [
+            960,
+            960
+          ],
+          "numel": 921600,
+          "pages": 1800,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.180498484504682,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.06401266000102623,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.180212719882805,
+                "snr_vs_float16_db": 31.55166296263324,
+                "curve_bytes": 15856,
+                "encode_sec": 0.11297087999992073,
+                "clipped_share": 0.0005555555555555556,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.180398103356541,
+                "snr_vs_float16_db": 34.02026787423683,
+                "curve_bytes": 17208,
+                "encode_sec": 0.10950831000081962,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.172532135756699,
+                "snr_vs_float16_db": 24.838686640915636,
+                "curve_bytes": 20176,
+                "encode_sec": 0.24722229600229184,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.503687218138218,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.0657399660012743,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.503436244637495,
+                "snr_vs_float16_db": 33.785536084068596,
+                "curve_bytes": 15856,
+                "encode_sec": 0.11929850600063219,
+                "clipped_share": 0.0005555555555555556,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.503587131929415,
+                "snr_vs_float16_db": 36.76636849163143,
+                "curve_bytes": 17208,
+                "encode_sec": 0.11681762400257867,
+                "clipped_share": 0.0005555555555555556,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.484499866296254,
+                "snr_vs_float16_db": 26.07532310728387,
+                "curve_bytes": 20176,
+                "encode_sec": 0.2584358650019567,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.370235060947447,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.08468245999756618,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.369694317404164,
+                "snr_vs_float16_db": 36.21453320968415,
+                "curve_bytes": 15856,
+                "encode_sec": 0.13905833800163236,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.370139867477132,
+                "snr_vs_float16_db": 40.64469544502415,
+                "curve_bytes": 17208,
+                "encode_sec": 0.13950726500115707,
+                "clipped_share": 0.0022222222222222222,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.342446429796958,
+                "snr_vs_float16_db": 30.028237586696655,
+                "curve_bytes": 20176,
+                "encode_sec": 0.2479957559989998,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.43267582676534,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.09859466700072517,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.43197376228199,
+                "snr_vs_float16_db": 40.36311722576652,
+                "curve_bytes": 15856,
+                "encode_sec": 0.15252614099881612,
+                "clipped_share": 0.0005555555555555556,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.431942798524062,
+                "snr_vs_float16_db": 43.17489483191287,
+                "curve_bytes": 17208,
+                "encode_sec": 0.15257380199909676,
+                "clipped_share": 0.0005555555555555556,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.406338099221163,
+                "snr_vs_float16_db": 34.40722975943329,
+                "curve_bytes": 20176,
+                "encode_sec": 0.2906594939995557,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.48082517926243,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.11647910499959835,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.47564931392725,
+                "snr_vs_float16_db": 43.168977868349984,
+                "curve_bytes": 15856,
+                "encode_sec": 0.17351843899814412,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.48040445467206,
+                "snr_vs_float16_db": 46.10236879941094,
+                "curve_bytes": 17208,
+                "encode_sec": 0.16863838700010092,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.44739983508893,
+                "snr_vs_float16_db": 39.17379907583913,
+                "curve_bytes": 20176,
+                "encode_sec": 0.30181695300052525,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.495061974870175,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.12598248299764236,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.48577858657677,
+                "snr_vs_float16_db": 46.82350999383565,
+                "curve_bytes": 15856,
+                "encode_sec": 0.18318114200155833,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.490516953252616,
+                "snr_vs_float16_db": 49.83674377553413,
+                "curve_bytes": 17208,
+                "encode_sec": 0.1858005560025049,
+                "clipped_share": 0.0011111111111111111,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.46574371055645,
+                "snr_vs_float16_db": 43.642697118022824,
+                "curve_bytes": 20176,
+                "encode_sec": 0.28921475500101224,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            }
+          }
+        },
+        {
+          "name": "model.layers.7.self_attn.o_proj.weight",
+          "role": "self_attn.o_proj",
+          "shape": [
+            960,
+            960
+          ],
+          "numel": 921600,
+          "pages": 1800,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 13.942571733987304,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.05763333499999135,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 13.942366415626523,
+                "snr_vs_float16_db": 30.83229710016259,
+                "curve_bytes": 15856,
+                "encode_sec": 0.10808617499787943,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 13.94242568903705,
+                "snr_vs_float16_db": 33.55582864915955,
+                "curve_bytes": 17208,
+                "encode_sec": 0.10891635599909932,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 13.933569280337096,
+                "snr_vs_float16_db": 24.38157939414422,
+                "curve_bytes": 20176,
+                "encode_sec": 0.2773183909994259,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.20633626736376,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.06554775399854407,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.205540992826407,
+                "snr_vs_float16_db": 33.03389224325898,
+                "curve_bytes": 15856,
+                "encode_sec": 0.11768303600183572,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.206283841967714,
+                "snr_vs_float16_db": 35.90376325259794,
+                "curve_bytes": 17208,
+                "encode_sec": 0.11616614699960337,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.186016598273742,
+                "snr_vs_float16_db": 25.747870894697744,
+                "curve_bytes": 20176,
+                "encode_sec": 0.21960971700173104,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.03333224313673,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.08528271500108531,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.032943807113814,
+                "snr_vs_float16_db": 35.67302616302203,
+                "curve_bytes": 15856,
+                "encode_sec": 0.13356774099884205,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.033094175962884,
+                "snr_vs_float16_db": 38.60879312063106,
+                "curve_bytes": 17208,
+                "encode_sec": 0.13135558599969954,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.00605413580533,
+                "snr_vs_float16_db": 29.837284500739386,
+                "curve_bytes": 20176,
+                "encode_sec": 0.24366659600127605,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.051261951736823,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.09894890400028089,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.050958130534315,
+                "snr_vs_float16_db": 39.98788931920607,
+                "curve_bytes": 15856,
+                "encode_sec": 0.1524567910018959,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.05083987787671,
+                "snr_vs_float16_db": 42.7430791181265,
+                "curve_bytes": 17208,
+                "encode_sec": 0.15173997599777067,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.027481885262958,
+                "snr_vs_float16_db": 33.90894045684064,
+                "curve_bytes": 20176,
+                "encode_sec": 0.29082280099828495,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.105049302752235,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.11428577200058498,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.10119057842035,
+                "snr_vs_float16_db": 43.83024978047107,
+                "curve_bytes": 15856,
+                "encode_sec": 0.1694939839981089,
+                "clipped_share": 0.0022222222222222222,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.10347291495809,
+                "snr_vs_float16_db": 46.531824938554024,
+                "curve_bytes": 17208,
+                "encode_sec": 0.1690079850013717,
+                "clipped_share": 0.0016666666666666668,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.06993003886202,
+                "snr_vs_float16_db": 38.89827467782834,
+                "curve_bytes": 20176,
+                "encode_sec": 0.3097934239995084,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.10748576738813,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 28800,
+                "encode_sec": 0.12495191400012118,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.104740953213074,
+                "snr_vs_float16_db": 46.38751653353637,
+                "curve_bytes": 15856,
+                "encode_sec": 0.1815343540001777,
+                "clipped_share": 0.0005555555555555556,
+                "curve_bytes_theory": 15856
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.10370044356777,
+                "snr_vs_float16_db": 49.5119497946795,
+                "curve_bytes": 17208,
+                "encode_sec": 0.1785752069990849,
+                "clipped_share": 0.0011111111111111111,
+                "curve_bytes_theory": 17208
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.07383058653989,
+                "snr_vs_float16_db": 43.410087829380075,
+                "curve_bytes": 20176,
+                "encode_sec": 0.3282162219984457,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 20176
+              }
+            }
+          }
+        },
+        {
+          "name": "model.embed_tokens.weight",
+          "role": "embed_tokens",
+          "shape": [
+            4096,
+            960
+          ],
+          "numel": 3932160,
+          "pages": 7680,
+          "on_disk_dtype": "BF16",
+          "cells": {
+            "3b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 14.266630611730204,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 122880,
+                "encode_sec": 0.25862707499982207,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 14.265215138655027,
+                "snr_vs_float16_db": 29.787842541247368,
+                "curve_bytes": 65096,
+                "encode_sec": 0.5273544490009954,
+                "clipped_share": 0.001171875,
+                "curve_bytes_theory": 65096
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 14.266230827595937,
+                "snr_vs_float16_db": 32.562134201934455,
+                "curve_bytes": 70856,
+                "encode_sec": 0.5326087190005637,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 70856
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 14.217032016329483,
+                "snr_vs_float16_db": 19.367327418929897,
+                "curve_bytes": 45896,
+                "encode_sec": 2.416491996998957,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 45896
+              }
+            },
+            "4b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 19.599697807669145,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 122880,
+                "encode_sec": 0.286263598001824,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 19.59817018100876,
+                "snr_vs_float16_db": 31.969993489852094,
+                "curve_bytes": 65096,
+                "encode_sec": 0.5580290020006942,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 65096
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 19.599145127599833,
+                "snr_vs_float16_db": 34.87590075320368,
+                "curve_bytes": 70856,
+                "encode_sec": 0.5616748699976597,
+                "clipped_share": 0.0006510416666666666,
+                "curve_bytes_theory": 70856
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 19.516808486996926,
+                "snr_vs_float16_db": 21.514173257220563,
+                "curve_bytes": 45896,
+                "encode_sec": 2.7924344669991115,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 45896
+              }
+            },
+            "5b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 25.428941317165403,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 122880,
+                "encode_sec": 0.3648886199989647,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 25.426464757690148,
+                "snr_vs_float16_db": 34.48020427459391,
+                "curve_bytes": 65096,
+                "encode_sec": 0.6507571330002975,
+                "clipped_share": 0.00013020833333333333,
+                "curve_bytes_theory": 65096
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 25.42802530592698,
+                "snr_vs_float16_db": 37.57848003550981,
+                "curve_bytes": 70856,
+                "encode_sec": 0.6496457169996575,
+                "clipped_share": 0.0010416666666666667,
+                "curve_bytes_theory": 70856
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 25.338299175457415,
+                "snr_vs_float16_db": 25.82317876622293,
+                "curve_bytes": 45896,
+                "encode_sec": 3.1340679729983094,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 45896
+              }
+            },
+            "6b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 31.505012180819058,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 122880,
+                "encode_sec": 0.4203013980004471,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 31.49958601827261,
+                "snr_vs_float16_db": 36.84391161797369,
+                "curve_bytes": 65096,
+                "encode_sec": 0.6914287990002776,
+                "clipped_share": 0.00026041666666666666,
+                "curve_bytes_theory": 65096
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 31.503510729580665,
+                "snr_vs_float16_db": 40.01328504232841,
+                "curve_bytes": 70856,
+                "encode_sec": 0.6733738319999247,
+                "clipped_share": 0.0009114583333333333,
+                "curve_bytes_theory": 70856
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 31.42812968620408,
+                "snr_vs_float16_db": 30.53039639978907,
+                "curve_bytes": 45896,
+                "encode_sec": 2.4305353929994453,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 45896
+              }
+            },
+            "7b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 37.55386846911079,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 122880,
+                "encode_sec": 0.4902794059998996,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 37.53980416527214,
+                "snr_vs_float16_db": 40.3370420498836,
+                "curve_bytes": 65096,
+                "encode_sec": 0.7743391459989653,
+                "clipped_share": 0.00078125,
+                "curve_bytes_theory": 65096
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 37.54790736563581,
+                "snr_vs_float16_db": 43.09432460187023,
+                "curve_bytes": 70856,
+                "encode_sec": 0.758334140999068,
+                "clipped_share": 0.0005208333333333333,
+                "curve_bytes_theory": 70856
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 37.475797758532735,
+                "snr_vs_float16_db": 35.54238974157734,
+                "curve_bytes": 45896,
+                "encode_sec": 2.755808120000438,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 45896
+              }
+            },
+            "8b": {
+              "float16": {
+                "took_record": false,
+                "curve_record": null,
+                "snr_db": 43.578634311576614,
+                "snr_vs_float16_db": 0.0,
+                "curve_bytes": 122880,
+                "encode_sec": 0.5406371929966554,
+                "clipped_share": null
+              },
+              "r67": {
+                "took_record": true,
+                "curve_record": 67,
+                "snr_db": 43.55434120564789,
+                "snr_vs_float16_db": 43.945523698163115,
+                "curve_bytes": 65096,
+                "encode_sec": 0.8276282219994755,
+                "clipped_share": 0.0009114583333333333,
+                "curve_bytes_theory": 65096
+              },
+              "r73": {
+                "took_record": true,
+                "curve_record": 73,
+                "snr_db": 43.56453130474896,
+                "snr_vs_float16_db": 46.46674415206324,
+                "curve_bytes": 70856,
+                "encode_sec": 0.8117831490017124,
+                "clipped_share": 0.0009114583333333333,
+                "curve_bytes_theory": 70856
+              },
+              "r35": {
+                "took_record": true,
+                "curve_record": 35,
+                "snr_db": 43.519048297161305,
+                "snr_vs_float16_db": 40.73195116553456,
+                "curve_bytes": 45896,
+                "encode_sec": 2.870502426998428,
+                "clipped_share": 0.0,
+                "curve_bytes_theory": 45896
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

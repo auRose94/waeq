@@ -618,6 +618,12 @@ class ShaderCausalLM:
         self._no_correction.write(np.zeros(most, np.float32))
         self._no_sink = device.buffer(2 * s.heads)  # zeros: no logit attending to nothing
         self._no_sink.write(np.zeros(s.heads, np.float16))
+        # The batches recorded from here are run once as they are recorded, on whatever the
+        # parameters and the tokens hold, and a driver's fresh memory is not promised to be zero:
+        # a position, a count of rows or a token read from it unzeroed takes a kernel past the
+        # ends of the cache and of the embedding. So both are zeroed, as `reset` leaves them.
+        self.reset()
+        self.tokens.write(np.zeros(ROWS, np.uint32))
 
         self._record(PREFILL, wide=True, head=False, sample=None)
         self._record(SCORE, wide=True, head=True, sample=None)

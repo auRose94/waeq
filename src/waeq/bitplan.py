@@ -54,6 +54,15 @@ from waeq.types import CodecConfig
 CURVE_BITS = 0.25  # the page curve costs 16 bytes per 512-weight page at every width
 
 
+def curve_bits_for(config: CodecConfig) -> float:
+    """Bits of page curve a parameter costs under `config`: the record's width a page, or float16 knots.
+
+    Without a record every page curve costs its 128 float16 bits over 512 weights, as
+    `CURVE_BITS` says; with one, its `curve_record` bits over the same 512.
+    """
+    return config.curve_record / 512.0 if config.curve_record else CURVE_BITS
+
+
 @dataclass(frozen=True)
 class TensorSensitivity:
     """A matrix and the squared output error per token of rounding it, alone, at each width."""
@@ -406,6 +415,7 @@ __all__ = [
     "TensorSensitivity",
     "budget_for_average",
     "bytes_for",
+    "curve_bits_for",
     "describe_plan",
     "edge_layer_plan",
     "equivalent_uniform_width",

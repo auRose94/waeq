@@ -587,3 +587,52 @@ def test_workers_do_not_change_a_compensated_archive(tmp_path: Path, tiny_hf_lla
     ).manifest
     assert four.sha256 == one.sha256
     assert four.payload_bytes == one.payload_bytes
+
+
+# ---------------------------------------------------------------------------
+# the curve record: gptq chooses against the levels the archive will store
+# ---------------------------------------------------------------------------
+
+def test_page_quantizer_takes_the_levels_the_record_blob_stores() -> None:
+    # 200 pages, past the 103 where a 67-bit record pays
+    torch.manual_seed(21)
+    w = (torch.randn(200 * 512, dtype=torch.float16) * 0.04)
+    w[0], w[1] = 5.0, -7.0
+    cfg = CodecConfig(codec="spline_quantile", bits=4, num_knots=8, page_size=512, curve_record=67)
+    quantizer = make_quantizer(w.reshape(200, 512), cfg)
+    blob = encode_spline_quantile("w", w.reshape(200, 512), cfg)
+
+    # the blob's knots are the records' knots, and the quantizer's nearest level of every
+    # weight is the index the archive stores: nearest rounding chose against those levels
+    from waeq.codecs.base import blob_y_knots
+    knots = blob_y_knots(blob, 200, "cpu")
+    nearest = quantizer.assign(w.float(), quantizer.page_ids(torch.arange(200 * 512)))
+    stored = torch.from_numpy(unpack_bits(blob.arrays["packed_idx"], 200 * 512, 4))
+    assert torch.equal(nearest.to(torch.uint8), stored)
+
+    # gptq's indices decode to the quantizer's own levels, which are the blob's
+    hessian = _correlated_hessian(512, 64, rho=0.5, seed=1)
+    result = gptq_indices(w.reshape(200, 512), hessian, quantizer)
+    picked = encode_spline_quantile("w", w.reshape(200, 512), cfg, indices=result.indices)
+    recon = decode_tensor(picked, dtype=torch.float32)
+    pids = quantizer.page_ids(torch.arange(200 * 512)).reshape(200, 512)
+    expected = quantizer.value(result.indices, pids)
+    assert torch.equal(recon.reshape(200, 512), expected)
+
+    # and the archive kept the record: the same choice at the same width, no fallback
+    assert picked.meta.get("curve_record") == 67
+
+
+def test_the_record_fallback_changes_the_quantizer_the_same_way_it_changes_the_blob() -> None:
+    # a tensor of all-positive pages takes no record; the quantizer's levels are then the
+    # float16 knots', which is what the fallback blob stores
+    g = torch.Generator().manual_seed(22)
+    w = (torch.rand(70 * 512, generator=g) * 0.05 + 0.02).to(torch.float16).reshape(70, 512)
+    cfg = CodecConfig(codec="spline_quantile", bits=4, num_knots=8, page_size=512, curve_record=67)
+    quantizer = make_quantizer(w, cfg)
+    blob = encode_spline_quantile("w", w, cfg)
+    assert "curve_record" not in blob.meta
+    from waeq.codecs.base import curve_record_bundle, config_curve_record_layout, pad_to_pages
+    pages, _ = pad_to_pages(w.float().reshape(-1), 512)
+    _, y_knots, _ = fit_spline_quantile_pages(pages, bits=4, num_knots=8, lloyd_iters=10)
+    assert curve_record_bundle(y_knots, config_curve_record_layout(cfg)) is None

@@ -14,8 +14,8 @@ from transformers import AutoTokenizer
 from collections.abc import Callable
 
 from waeq.bitplan import (
-    CURVE_BITS,
     budget_for_average,
+    curve_bits_for,
     describe_plan,
     edge_layer_plan,
     expected_error,
@@ -25,6 +25,7 @@ from waeq.bitplan import (
     sensitivities_to_json,
 )
 from waeq.codecs import ALL_CODECS
+from waeq.codecs.curve_record import OFFERED
 from waeq.compensate import COMPENSATION_MODES
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
@@ -45,6 +46,63 @@ def _fmt_bytes(n: int | float) -> str:
             return f"{val:.2f} {unit}"
         val /= 1024.0
     return f"{val:.2f} TB"
+
+
+def _record_metas(entries):
+    """The meta of every blob, or hybrid basis, that stores a curve record."""
+    for entry in entries:
+        if entry.kind == "trajectory":
+            for meta in entry.meta.get("sub_metas") or []:
+                if "curve_record" in meta:
+                    yield meta
+        elif "curve_record" in entry.meta:
+            yield entry.meta
+
+
+def _curve_record_summary(entries) -> dict | None:
+    """What a manifest's curve records do, for the encode summary and `waeq inspect`.
+
+    Each page with a record would have carried eight float16 knots, 16 bytes; it carries
+    its record instead, with its share of the tensor's curve table, and what that saves
+    against the float16 knots is what the summary counts. The saving is the format's own
+    arithmetic, `record_bytes`, which keeps the arrays as the container stores them, each
+    padded to eight bytes; only a blob the recordable rule accepted is counted, so every
+    line of it is positive.
+    """
+    from waeq.codecs.curve_record import layout_of, record_bytes
+
+    widths: set[int] = set()
+    curves: set[int] = set()
+    pages = 0
+    saved = 0
+    blobs = 0
+    for meta in _record_metas(entries):
+        layout = layout_of(meta)
+        blob_pages = int(meta["num_pages"])
+        widths.add(layout.width)
+        curves.add(layout.curves)
+        pages += blob_pages
+        saved += blob_pages * 16 - record_bytes(blob_pages, layout)
+        blobs += 1
+    if not blobs:
+        return None
+    return {
+        "widths": sorted(widths),
+        "curves": sorted(curves),
+        "blobs": blobs,
+        "pages": pages,
+        "saved_bytes": saved,
+    }
+
+
+def _record_line(summary: dict) -> str:
+    widths = " and ".join(str(w) for w in summary["widths"])
+    curves = "/".join(str(c) for c in summary["curves"])
+    return (
+        f"  Curve record: {widths} bits a page on {summary['blobs']} blobs "
+        f"({summary['pages']:,} pages, {curves} curves a table), "
+        f"{_fmt_bytes(summary['saved_bytes'])} saved against float16 knots"
+    )
 
 
 def _codec_config(args: argparse.Namespace) -> CodecConfig:
@@ -74,6 +132,7 @@ def _codec_config(args: argparse.Namespace) -> CodecConfig:
         gptq_blocksize=getattr(args, "gptq_blocksize", 128),
         gptq_damp=getattr(args, "gptq_damp", 0.01),
         gptq_act_order=getattr(args, "act_order", False),
+        curve_record=getattr(args, "curve_record", 0),
         calibration_samples=getattr(args, "calib_samples", 8),
         calibration_length=getattr(args, "calib_length", 1024),
         calibration_seed=getattr(args, "calib_seed", 0),
@@ -134,6 +193,9 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         "elapsed_sec": round(report.elapsed_sec, 3),
         "summary_metrics": m.summary_metrics,
     }
+    record_summary = _curve_record_summary(m.entries) if cfg.curve_record else None
+    if record_summary is not None:
+        summary["curve_record"] = record_summary
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
@@ -144,6 +206,10 @@ def _cmd_encode(args: argparse.Namespace) -> int:
             f"  WAEQ payload: {_fmt_bytes(m.payload_bytes)} (file {_fmt_bytes(out_file_size)})\n"
             f"  Compression:  {m.compression_ratio:.2f}x ({m.bits_per_param:.2f} bits/param)"
         )
+        if cfg.curve_record:
+            # what the pages did with the record: some tensors may have kept their float16 knots
+            print(_record_line(record_summary) if record_summary else
+                  f"  Curve record: asked for {cfg.curve_record} bits a page; every tensor kept its float16 knots")
         # only what was computed: --skip-metrics leaves the metrics out, and a compensated encode
         # still has its compensation summary in the same dictionary
         if "global_rmse" in m.summary_metrics:
@@ -178,9 +244,10 @@ def _cmd_plan_bits(args: argparse.Namespace) -> int:
     base = cfg.bits
     if base not in widths:
         raise SystemExit(f"--bits {base} is not among the measured widths {widths}; the plan is compared against --bits")
-    budget_bits = args.budget_bits if args.budget_bits is not None else base + CURVE_BITS
+    curve_bits = curve_bits_for(cfg)
+    budget_bits = args.budget_bits if args.budget_bits is not None else base + curve_bits
     budget = budget_for_average(sensitivities, budget_bits)
-    plan = plan_bit_widths(sensitivities, budget_bytes=budget)
+    plan = plan_bit_widths(sensitivities, budget_bytes=budget, curve_bits=curve_bits)
     description = describe_plan(plan, sensitivities)
     uniform = {b: expected_error({s.name: b for s in sensitivities}, sensitivities) for b in widths}
     document = {
@@ -188,7 +255,7 @@ def _cmd_plan_bits(args: argparse.Namespace) -> int:
         "planner": "minimum summed output error under the budget",
         "codec": cfg.to_dict(),
         "budget_bits_per_param": budget_bits,
-        "curve_bits": CURVE_BITS,
+        "curve_bits": curve_bits,
         "measured": how,
         "description": description,
         "uniform_expected_output_error": {str(b): e for b, e in uniform.items()},
@@ -238,7 +305,7 @@ def _write_edge_plan(args: argparse.Namespace, cfg: CodecConfig) -> int:
         "planner": {"kind": "first and last decoder layers at the fine width", "base_bits": cfg.bits,
                     "fine_bits": fine, "first": args.first_layers, "last": args.last_layers},
         "codec": cfg.to_dict(),
-        "curve_bits": CURVE_BITS,
+        "curve_bits": curve_bits_for(cfg),
         "description": description,
         "bits": dict(sorted(plan.items())),
     }
@@ -251,7 +318,7 @@ def _write_edge_plan(args: argparse.Namespace, cfg: CodecConfig) -> int:
         print(f"Planned {len(plan)} matrices: the first {args.first_layers} and last {args.last_layers} decoder layers' "
               f"matrices at {fine} bits, the rest at {cfg.bits} -> {plan_path}")
         print("  tensors per width: " + ", ".join(f"{b} bits: {n}" for b, n in description["tensors_per_width"].items()))
-        print(f"  average {description['average_bits']:.3f} bits, {description['average_bits'] + CURVE_BITS:.3f} "
+        print(f"  average {description['average_bits']:.3f} bits, {description['average_bits'] + curve_bits_for(cfg):.3f} "
               f"bits/param including the curve")
     return 0
 
@@ -281,6 +348,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             "bits_per_param": round(m.bits_per_param, 4),
             "trajectory_groups": len(trajs),
             "standalone_tensors": len(tensors),
+            "curve_record": _curve_record_summary(m.entries),
             "tied_weights": m.tied_weights,
             "bundled_tokenizer_files": sorted(m.tokenizer_files.keys()),
             "sha256": m.sha256,
@@ -298,6 +366,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             print(f"  Payload:      {_fmt_bytes(m.payload_bytes)}")
             print(f"  Compression:  {m.compression_ratio:.2f}x ({m.bits_per_param:.2f} bits/param)")
             print(f"  Entries:      {len(trajs)} trajectories, {len(tensors)} standalone tensors")
+            if info["curve_record"] is not None:
+                print(_record_line(info["curve_record"]))
             print(f"  Tokenizer:    {', '.join(info['bundled_tokenizer_files']) or 'none'}")
             if ok is not None:
                 print(f"  SHA-256:      {'VALID' if ok else 'CORRUPTED'} ({m.sha256[:16]}...)")
@@ -573,6 +643,12 @@ def _add_codec_arguments(parser: argparse.ArgumentParser, *, default_sub_codec: 
                         help="spline trajectory below --trajectory-ratio 1: keep the first and last pages "
                              "themselves as the end keyframes instead of fitted compromises")
     parser.add_argument("--lloyd-iters", type=int, default=10)
+    parser.add_argument("--curve-record", type=int, choices=OFFERED, default=0,
+                        help="spline_quantile pages, and dct_block's PCHIP ones: store each page's curve as a "
+                             "67-, 73- or 35-bit record instead of float16 knots: 61, 55 or 93 bits less a page of "
+                             "512 weights, 1.7 to 3.5%% of an archive for 67 and 73 and 2.7 to 5.1%% for 35, for "
+                             "under 0.025 dB of tensor SNR at 67 and 73 and 0.02 to 0.12 dB at 35, whose encode "
+                             "takes 7 to 11 times as long (docs/curve-records.md)")
     parser.add_argument("--compensate", choices=COMPENSATION_MODES, default="none",
                         help="choose each weight's level from its layer's input statistics: "
                              "gptq (column-wise error feedback) or imatrix (importance-weighted codebooks)")

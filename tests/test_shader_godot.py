@@ -28,6 +28,21 @@ PROJECT = Path(__file__).resolve().parents[1] / "examples" / "godot"
 GODOT = shutil.which("godot")
 requires_godot = pytest.mark.skipif(GODOT is None, reason="godot is not installed")
 
+
+@pytest.fixture(scope="session", autouse=True)
+def godot_class_cache() -> None:
+    """A fresh checkout has no `.godot/`, and without the class cache Godot builds there it does
+    not know the scripts' `class_name`s: every script that names WaeqModel or WaeqTokenizer
+    fails to parse. One headless import builds it before anything here launches Godot; no window
+    is opened, and where Godot is not installed or the cache stands nothing is done."""
+    if GODOT is None or (PROJECT / ".godot" / "global_script_class_cache.cfg").exists():
+        return
+    done = subprocess.run(
+        [GODOT, "--headless", "--path", str(PROJECT), "--import"], capture_output=True, text=True, timeout=600
+    )
+    assert (PROJECT / ".godot" / "global_script_class_cache.cfg").exists(), done.stdout + done.stderr
+
+
 # the splits a byte-level BPE comes in: Qwen's, Llama 3's, and the pattern GPT-2's byte level carries
 QWEN = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 LLAMA = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -323,7 +338,14 @@ def test_what_is_not_understood_is_left_unread_and_said(tmp_path: Path, nfc_writ
     if how == "metaspace":
         tokenizer.decoder = decoders.Metaspace(replacement="_")
     elif how == "bert_processing":
-        tokenizer.post_processor = processors.BertProcessing(sep=("<|endoftext|>", tokenizer.token_to_id("<|endoftext|>")), cls=("<|im_start|>", tokenizer.token_to_id("<|im_start|>")))
+        # tokenizers 0.23 renamed BertProcessing's second parameter from cls to cls_token: the
+        # file is built with whichever of the two this tokenizers reads its signature with
+        signature = processors.BertProcessing.__text_signature__ or ""
+        second = "cls_token" if "cls_token" in signature else "cls"
+        tokenizer.post_processor = processors.BertProcessing(
+            sep=("<|endoftext|>", tokenizer.token_to_id("<|endoftext|>")),
+            **{second: ("<|im_start|>", tokenizer.token_to_id("<|im_start|>"))},
+        )
     elif how == "text_twice":
         tokenizer.post_processor = processors.TemplateProcessing(
             single="$A $A", pair="$A $B", special_tokens=[(token, tokenizer.token_to_id(token)) for token in SPECIAL]
@@ -412,3 +434,40 @@ def test_the_project_runs_a_model_as_python_does(tmp_path: Path, codec: str, bit
     for (args, _), tokens in zip(asks, made):
         theirs, printed = _godot_model(archive, "--ids", IDS, *args)
         assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed
+
+
+@requires_godot
+def test_the_project_runs_a_model_whose_pages_keep_curve_records(tmp_path: Path) -> None:
+    """The example's own script on the wide Llama encoded with a curve record configured, where
+    every matrix of the hybrid trajectory is a spline_quantile blob past the size where the
+    record pays, against this runtime on the same archive: the logits of a prompt, and the tokens
+    that follow it. Both decoders read the same records through the same kernel, and are held to
+    give the same weights, to the bit."""
+    from test_shader import build_wide_hf_llama_checkpoint
+    from waeq.container import WaeqReader
+    from waeq.encoder import encode_safetensors_model
+    from waeq.shader.model import ShaderCausalLM
+    from waeq.types import CodecConfig
+
+    export_godot(PROJECT / "waeq" / "generated")
+    source = build_wide_hf_llama_checkpoint(tmp_path / "source", tied=True)
+    out = tmp_path / "records.waeq"
+    encode_safetensors_model(
+        source, out, CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=4, page_size=512, curve_record=67), device="cpu"
+    )
+    with WaeqReader(out) as reader:
+        kept = [
+            name
+            for name in reader.tensor_names
+            if reader.lookup_member(name)[0].codec == "hybrid"
+            and any("curve_record" in meta for meta in reader.lookup_member(name)[0].meta.get("sub_metas", ()))
+        ]
+    assert kept  # the archive does keep records
+    with ShaderCausalLM.from_waeq(out) as lm:
+        logits = lm.logits(PROMPT)
+        tokens = lm.generate(PROMPT, 8)
+    theirs, printed = _godot_model(out, "--ids", IDS, "--logits")
+    assert theirs["vocab"] == logits.shape[1], printed
+    np.testing.assert_allclose(theirs["logits"], logits.ravel(), rtol=0, atol=1e-6, err_msg=printed)
+    theirs, printed = _godot_model(out, "--ids", IDS, "--tokens", "8")
+    assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed

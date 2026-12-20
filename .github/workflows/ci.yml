@@ -32,10 +32,6 @@ jobs:
   shaders:
     name: Compute shaders on lavapipe
     runs-on: ubuntu-latest
-    env:
-      # Mesa's software Vulkan: the shader tests run on every device there is, and skip
-      # themselves where there is none, which is what the job above does without this
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
 
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +44,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers glslc
+
+      - name: Point the loader at Mesa's software Vulkan, lavapipe
+        # The shader tests run on every device there is, and skip themselves where there is
+        # none, which is what the job above does without this. The manifest's name differs
+        # with the packaging: lvp_icd.x86_64.json from Mesa's own build, lvp_icd.json in
+        # Debian's and Ubuntu's packages.
+        run: |
+          icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.x86_64.json' -o -name 'lvp_icd.json' \) | sort | head -n 1)
+          if [ -z "$icd" ]; then
+            echo "no lavapipe manifest under /usr/share/vulkan/icd.d:" >&2
+            ls -l /usr/share/vulkan/icd.d >&2
+            exit 1
+          fi
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
 
       - name: Install CPU PyTorch and package
         run: |

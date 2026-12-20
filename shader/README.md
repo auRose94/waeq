@@ -98,6 +98,11 @@ model whose every layer is a linear attention, or one whose linear attention's c
 a bias. A single tensor is
 `waeq.shader.decode.decode(device, blob)`.
 
+An archive encoded with `--curve-record` ([`docs/curve-records.md`](../docs/curve-records.md))
+runs as it is: a `spline_quantile` page's curve is a 35-, 67- or 73-bit record in place of its
+float16 knots, and `decode_spline_quantile` computes the knots from it first, to the bit the
+Python decoders give, so nothing else in a step changes.
+
 A linear-attention layer keeps two states a layer, and they are what a prompt starts from empty:
 the convolution's last inputs, a channel's four, and the rule's, a head's matrix. `reset` empties
 them and the cache needs no emptying, its positions saying what was never written. So a prompt is
@@ -250,7 +255,18 @@ passed until something larger ran.
   asks for four rows of x the same way, and for the same reason guards nothing it reads in its
   loop: asked at every read, whether the row was one the chunk held, each read became a branch,
   every load recorded before a branch is waited on, and the kernel read the matrix at 60 GB/s. A
-  row past those the chunk holds reads the last one's x, and is never written.
+  row past those the chunk holds reads the last one's x, and is never written; a column past
+  those the row holds reads its last eight.
+- **A buffer's fresh memory is neither zero nor always a number.** The two matrix kernels ask
+  for four steps of a row's weights before they use the first, and a row of fewer steps is asked
+  for the rest against zeros, from where its inputs would go on: the next row's, and past the
+  last one. Zero times those is nothing while they are numbers, and the rows of a chunk past its
+  tokens are never written. At home a driver's fresh memory came as zeros; GitHub's runner hands
+  a buffer what an earlier free left, and there a prompt of one chunk came back as nothing but
+  NaN. A column asked for past a row's end is the row's last eight now, for the weights as for
+  the inputs. The parameters and tokens a model's first batches are recorded on are zeroed first,
+  for the same reason: a token read from unzeroed memory takes the embedding past the end of its
+  table. The tests open both models where every buffer starts as `0xFF`.
 
 </details>
 

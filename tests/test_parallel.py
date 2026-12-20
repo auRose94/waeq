@@ -57,13 +57,17 @@ _CASES = [
      CodecConfig(codec="quantile_curve", degree=7, page_size=512)),
     ("spline_quantile", encode_spline_quantile, decode_spline_quantile,
      CodecConfig(codec="spline_quantile", num_knots=8, page_size=512)),
+    ("spline_quantile_rec", encode_spline_quantile, decode_spline_quantile,
+     CodecConfig(codec="spline_quantile", num_knots=8, page_size=512, curve_record=67)),
     ("dct_block_cheb", encode_dct_block, decode_dct_block,
      CodecConfig(codec="dct_block", degree=7, dct_curve="chebyshev", page_size=512)),
     ("dct_block_pchip", encode_dct_block, decode_dct_block,
      CodecConfig(codec="dct_block", num_knots=8, dct_curve="pchip", page_size=512)),
-    ("dct_block_role", encode_dct_block, decode_dct_block,
-     CodecConfig(codec="dct_block", degree=7, dct_curve="chebyshev",
-                 dct_page_layout="role_major", page_size=512)),
+    ("dct_block_pchip_rec", encode_dct_block, decode_dct_block,
+     CodecConfig(codec="dct_block", num_knots=8, dct_curve="pchip", page_size=512, curve_record=73)),
+    ("dct_block_role_rec", encode_dct_block, decode_dct_block,
+     CodecConfig(codec="dct_block", num_knots=8, dct_curve="pchip",
+                 dct_page_layout="role_major", page_size=512, curve_record=67)),
 ]
 
 
@@ -205,6 +209,40 @@ def test_encode_model_archive_sha256_identical_across_workers(
         shas[workers] = report.manifest.sha256
         with WaeqReader(path) as reader:
             assert reader.verify_checksum()
+    assert shas[1] == shas[2] == shas[4]
+
+
+def test_record_archive_sha256_identical_across_workers(
+    tmp_path: Path,
+    tiny_hf_llama_factory,
+) -> None:
+    # the record needs every page's knots before its tables exist, so the two-pass chunked
+    # path must give the blob the whole-tensor path writes, at any worker count. page_size 64:
+    # the model's wide matrices hold the 128 pages that clear the 103 where a 67-bit record
+    # starts to pay, so the archive really is a record archive.
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    cfg = CodecConfig(
+        codec="hybrid",
+        hybrid_sub_codec="spline_quantile",
+        bits=4,
+        num_knots=8,
+        page_size=64,
+        curve_record=67,
+    )
+    shas: dict[int, str] = {}
+    for workers in (1, 2, 4):
+        path = tmp_path / f"record{workers}.waeq"
+        report = encode_safetensors_model(src_dir, path, cfg, device="cpu", workers=workers)
+        shas[workers] = report.manifest.sha256
+        with WaeqReader(path) as reader:
+            assert reader.verify_checksum()
+            carried = [
+                entry
+                for entry in reader.manifest.entries
+                if "curve_record" in entry.meta
+                or any("curve_record" in meta for meta in entry.meta.get("sub_metas") or [])
+            ]
+            assert carried, "the archive this test is about stores no curve records"
     assert shas[1] == shas[2] == shas[4]
 
 

@@ -11,7 +11,15 @@ from typing import TypeVar
 import numpy as np
 import torch
 
-from waeq.types import EncodedBlob
+from waeq.codecs.curve_record import (
+    CurveTables,
+    RecordLayout,
+    fit_curve_record,
+    pack_curve_records,
+    recordable,
+    unpack_curve_records,
+)
+from waeq.types import CodecConfig, EncodedBlob
 
 _T = TypeVar("_T")
 
@@ -385,4 +393,170 @@ def fit_page_blocks_parallel(
             q_idx = next(fixed)
         out.append((pack_bits(q_idx.cpu().numpy(), bits), arrays))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Page curve records (waeq.codecs.curve_record) in the curve codecs
+# ---------------------------------------------------------------------------
+
+def config_curve_record_layout(config: CodecConfig) -> RecordLayout | None:
+    """The record layout `config.curve_record` asks for, or None for the float16 knots of 0.
+
+    Any width but the layouts' own raises, as `layout_of` does: a configuration that
+    names a record must name one that exists.
+    """
+    if not config.curve_record:
+        return None
+    from waeq.codecs.curve_record import layout_of
+
+    return layout_of({"curve_record": int(config.curve_record)})
+
+
+def curve_record_bundle(
+    y_knots: torch.Tensor,
+    layout: RecordLayout,
+) -> tuple[CurveTables, torch.Tensor, torch.Tensor] | None:
+    """Fit, pack and unpack a tensor's curve record from its fitted page knots.
+
+    Returns (tables, packed records, the knots the records unpack to), or None when
+    `recordable` refuses the knots -- the blob then keeps its float16 knots and its
+    meta carries no curve_record. The encoder unpacks what it packed: the third tensor
+    is exactly what every decoder gets, and the weights are assigned against its levels.
+    """
+    if not recordable(y_knots, layout):
+        return None
+    tables = fit_curve_record(y_knots, layout)
+    records = pack_curve_records(y_knots, tables, layout)
+    unpacked = unpack_curve_records(records, int(y_knots.shape[0]), tables, layout)
+    return tables, records, unpacked
+
+
+def record_curve_levels(x_knots: torch.Tensor, unpacked_knots: torch.Tensor, bits: int) -> torch.Tensor:
+    """The level values a record blob decodes to, before any index picks one.
+
+    The PCHIP of the unpacked knots at the 2^bits grid, the same evaluation
+    `eval_spline_quantile_pages` makes from the knots a decoder holds.
+    """
+    from waeq.math_ops import normalize_coords, pchip_eval
+
+    u_grid = normalize_coords(1 << int(bits), device=unpacked_knots.device, dtype=torch.float32)
+    return pchip_eval(x_knots.to(unpacked_knots.device).float(), unpacked_knots.float(), u_grid)
+
+
+def blob_y_knots(blob: EncodedBlob, num_pages: int, device: torch.device | str) -> torch.Tensor:
+    """The float32 knots a page-coded blob decodes from: its own, or the record's.
+
+    A meta with `curve_record` stores the page curves as records instead of float16
+    knots: the tables and the packed stream rebuild the knots every decoder gets, as
+    `unpack_curve_records` gives them. The records are unpacked on the CPU and moved
+    after, so an archive on disk never needs its bytes on the device to decode them.
+    """
+    from waeq.codecs.curve_record import layout_of, tables_of
+
+    layout = layout_of(blob.meta)
+    if layout is None:
+        return bytes_to_tensor(
+            blob.arrays["y_knots"],
+            blob.array_shapes["y_knots"],
+            blob.array_dtypes["y_knots"],
+            device=device,
+        ).float()
+    tables = tables_of(
+        {
+            "curve_templates": bytes_to_tensor(
+                blob.arrays["curve_templates"],
+                blob.array_shapes["curve_templates"],
+                blob.array_dtypes["curve_templates"],
+            ),
+            "curve_steps": bytes_to_tensor(
+                blob.arrays["curve_steps"],
+                blob.array_shapes["curve_steps"],
+                blob.array_dtypes["curve_steps"],
+            ),
+        },
+        blob.meta,
+    )
+    records = bytes_to_tensor(
+        blob.arrays["knot_records"],
+        blob.array_shapes["knot_records"],
+        blob.array_dtypes["knot_records"],
+    )
+    return unpack_curve_records(records, num_pages, tables, layout).to(device=device).float()
+
+
+def assign_levels_to_pages(
+    get_pages: Callable[[int], torch.Tensor],
+    levels: torch.Tensor,
+    spans: Sequence[tuple[int, int]],
+    *,
+    bits: int,
+    executor: ThreadPoolExecutor | None,
+) -> list[bytes]:
+    """Assign pages to their nearest level and pack the indices, one byte string a span.
+
+    The decision between the searchsorted shortcut and the brute-force search is made
+    once over the whole tensor's levels, and each span's arithmetic is `_assign_to_curve`'s,
+    so the concatenated bytes are the whole-tensor assignment whatever the spans are cut to.
+    """
+    from waeq.math_ops import assign_nearest_levels, pack_bits
+
+    mono = bool(torch.all(levels[:, 1:] >= levels[:, :-1]).item())
+
+    def _job(i: int) -> bytes:
+        p0, p1 = spans[i]
+        pages = get_pages(i)
+        span_levels = levels[p0:p1]
+        if mono:
+            mids = (0.5 * (span_levels[:, :-1] + span_levels[:, 1:])).contiguous()
+            q_idx = torch.searchsorted(mids, pages).to(torch.uint8)
+        else:
+            q_idx = assign_nearest_levels(pages, span_levels)
+        return pack_bits(q_idx.cpu().numpy(), bits)
+
+    return run_chunk_jobs([(lambda i=i: _job(i)) for i in range(len(spans))], executor)
+
+
+def fit_pchip_blocks_with_record(
+    blocks: Callable[[int], torch.Tensor],
+    count: int,
+    executor: ThreadPoolExecutor | None,
+    *,
+    bits: int,
+    num_knots: int,
+    lloyd_iters: int,
+    layout: RecordLayout,
+) -> tuple[list[tuple[bytes, dict[str, torch.Tensor]]], CurveTables, torch.Tensor] | None:
+    """Fit page chunks with the PCHIP fit of today, then give the whole tensor its curve record.
+
+    Two passes, because the tables need every page's knots: the chunks are fitted first
+    (the knots are identical to the whole-tensor fit's); the record is then fitted and
+    packed over the whole tensor's knots, and the weights are assigned per chunk against
+    the knots the records unpack to, which is what the decoder holds. Returns one
+    (packed bytes, fitted arrays) pair per chunk plus the record's tables and packed
+    stream, or None when `recordable` refuses the knots: the caller then encodes as
+    without a record (and fits again, on the ordinary path).
+    """
+    from waeq.math_ops import fit_spline_quantile_pages
+
+    def _job(i: int) -> dict[str, torch.Tensor]:
+        x_knots, y_knots, _ = fit_spline_quantile_pages(
+            blocks(i), bits=bits, num_knots=num_knots, lloyd_iters=lloyd_iters,
+        )
+        # The fit's own indices are dropped: the assignment is redone against the record.
+        return {"x_knots": x_knots, "y_knots": y_knots}
+
+    pieces = run_chunk_jobs([(lambda i=i: _job(i)) for i in range(count)], executor)
+    y_knots = torch.cat([piece["y_knots"] for piece in pieces], dim=0).contiguous()
+    bundle = curve_record_bundle(y_knots, layout)
+    if bundle is None:
+        return None
+    tables, records, unpacked = bundle
+    levels = record_curve_levels(pieces[0]["x_knots"], unpacked, bits)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for piece in pieces:
+        spans.append((start, start + int(piece["y_knots"].shape[0])))
+        start = spans[-1][1]
+    packed = assign_levels_to_pages(blocks, levels, spans, bits=bits, executor=executor)
+    return [(packed[i], pieces[i]) for i in range(count)], tables, records
 
