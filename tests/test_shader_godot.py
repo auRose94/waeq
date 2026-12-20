@@ -28,6 +28,21 @@ PROJECT = Path(__file__).resolve().parents[1] / "examples" / "godot"
 GODOT = shutil.which("godot")
 requires_godot = pytest.mark.skipif(GODOT is None, reason="godot is not installed")
 
+
+@pytest.fixture(scope="session", autouse=True)
+def godot_class_cache() -> None:
+    """A fresh checkout has no `.godot/`, and without the class cache Godot builds there it does
+    not know the scripts' `class_name`s: every script that names WaeqModel or WaeqTokenizer
+    fails to parse. One headless import builds it before anything here launches Godot; no window
+    is opened, and where Godot is not installed or the cache stands nothing is done."""
+    if GODOT is None or (PROJECT / ".godot" / "global_script_class_cache.cfg").exists():
+        return
+    done = subprocess.run(
+        [GODOT, "--headless", "--path", str(PROJECT), "--import"], capture_output=True, text=True, timeout=600
+    )
+    assert (PROJECT / ".godot" / "global_script_class_cache.cfg").exists(), done.stdout + done.stderr
+
+
 # the splits a byte-level BPE comes in: Qwen's, Llama 3's, and the pattern GPT-2's byte level carries
 QWEN = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 LLAMA = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
