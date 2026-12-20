@@ -78,6 +78,11 @@ class CodecConfig:
         calibration_seed: Seed for the calibration sequence offsets.
         calibration_layers_per_pass: Decoder layers whose statistics are collected per forward
             pass when the Hessian cache is on disk (0: all at once).
+        curve_record: Page curve storage for the `spline_quantile` pages (and the PCHIP pages
+            of `dct_block`): 0 (the default) stores each page's curve as float16 knots; a width
+            from `waeq.codecs.curve_record.LAYOUTS` (67, 73 or 35) stores it as a page curve
+            record instead. Recorded in the manifest only when set; a tensor whose pages cannot
+            take the record keeps its float16 knots.
     """
 
     codec: str = "hybrid"
@@ -109,6 +114,7 @@ class CodecConfig:
     calibration_length: int = 1024
     calibration_seed: int = 0
     calibration_layers_per_pass: int = 0
+    curve_record: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         config = {
@@ -149,6 +155,9 @@ class CodecConfig:
                 config["ghost_knots"] = self.ghost_knots
             if self.pin_ends:
                 config["pin_ends"] = self.pin_ends
+        if self.curve_record:
+            # Left out at 0, so an archive that does not use it keeps the manifest it had.
+            config["curve_record"] = self.curve_record
         return config
 
     @classmethod

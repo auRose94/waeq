@@ -188,3 +188,34 @@ def test_container_round_trips_the_entropy_levels_codec(tmp_path: Path) -> None:
         read = reader.read_blob(reader.manifest.entries[0])
         assert read.arrays == blob.arrays and read.meta == blob.meta and read.array_dtypes == blob.array_dtypes
         assert torch.equal(decode_tensor(read, dtype=torch.float32), decode_tensor(blob, dtype=torch.float32))
+
+
+def test_container_round_trips_the_curve_record_config_both_ways(tmp_path: Path) -> None:
+    # the record's meta travels in the blob and the width in the manifest; an archive that does
+    # not ask for a record keeps the manifest text it always had
+    torch.manual_seed(5)
+    cfg = CodecConfig(codec="spline_quantile", bits=4, num_knots=8, page_size=128, curve_record=67)
+    w = (torch.randn(80 * 128, dtype=torch.float16) * 0.05)
+    blob = encode_tensor("model.layers.0.mlp.down_proj.weight", w, cfg)
+    writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama", "hidden_size": 128})
+    writer.add_blob(blob, kind="tensor")
+    out_path = tmp_path / "record.waeq"
+    writer.finalize(out_path)
+
+    with WaeqReader(out_path) as reader:
+        assert reader.verify_checksum() is True
+        assert reader.manifest.codec_config == cfg
+        assert reader.manifest.codec_config.to_dict()["curve_record"] == 67
+        read = reader.read_blob(reader.manifest.entries[0])
+        assert read.meta["curve_record"] == 67 and read.arrays == blob.arrays
+        assert torch.equal(decode_tensor(read, dtype=torch.float32), decode_tensor(blob, dtype=torch.float32))
+
+    plain_cfg = CodecConfig(codec="spline_quantile", bits=4, num_knots=8, page_size=128)
+    plain_blob = encode_tensor("model.layers.0.mlp.down_proj.weight", w, plain_cfg)
+    plain_writer = WaeqWriter(codec_config=plain_cfg, model_config={"model_type": "llama", "hidden_size": 128})
+    plain_writer.add_blob(plain_blob, kind="tensor")
+    plain_path = tmp_path / "plain.waeq"
+    plain_writer.finalize(plain_path)
+    with WaeqReader(plain_path) as reader:
+        assert reader.manifest.codec_config == plain_cfg
+        assert "curve_record" not in reader.manifest.codec_config.to_dict()

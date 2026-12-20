@@ -159,3 +159,41 @@ def test_cli_encode_without_metrics_prints_the_summary_it_has(tmp_path: Path, ca
     assert ("Compensation: gptq on 28 tensors" in out) == (compensate == "gptq")
     with WaeqReader(tmp_path / "no_metrics.waeq") as reader:
         assert reader.verify_checksum()
+
+
+def test_cli_takes_the_curve_record_and_inspect_counts_it(tmp_path: Path, capsys, tiny_hf_llama_factory) -> None:
+    args = build_parser().parse_args(["encode", "a", "b", "--curve-record", "67"])
+    assert (args.curve_record, _codec_config(args).curve_record) == (67, 67)
+    assert build_parser().parse_args(["encode", "a", "b"]).curve_record == 0
+    # 35 is built but not offered on the command line
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["encode", "a", "b", "--curve-record", "35"])
+
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    # page_size 64: the tiny model's matrices then hold the 64 pages the record's table needs
+    common = ["--codec", "hybrid", "--hybrid-sub-codec", "spline_quantile", "--num-knots", "8",
+              "--bits", "4", "--page-size", "64", "--device", "cpu", "--quiet"]
+    waeq_path = tmp_path / "record.waeq"
+    assert cli_main(["encode", str(src_dir), str(waeq_path), "--curve-record", "67", *common]) == 0
+    out = capsys.readouterr().out
+    assert "Curve record: 67 bits a page on" in out and "saved against float16 knots" in out
+
+    assert cli_main(["inspect", str(waeq_path), "--json"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    record = info.pop("curve_record")
+    assert record["widths"] == [67] and record["curves"] == [64]
+    assert record["blobs"] > 0 and record["saved_bytes"] > 0
+    assert info["codec_config"]["curve_record"] == 67
+
+    # the record archive still decodes against its source
+    assert cli_main(["verify", str(src_dir), str(waeq_path), "--json", "--device", "cpu"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert rows and all(row["misplaced"] == [] for row in rows)
+
+    # without the flag: no record anywhere in the summary or the manifest
+    plain_path = tmp_path / "plain.waeq"
+    assert cli_main(["encode", str(src_dir), str(plain_path), *common]) == 0
+    assert "Curve record" not in capsys.readouterr().out
+    assert cli_main(["inspect", str(plain_path), "--json"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["curve_record"] is None and "curve_record" not in info["codec_config"]

@@ -13,6 +13,7 @@ from waeq.bitplan import (
     TensorSensitivity,
     budget_for_average,
     bytes_for,
+    curve_bits_for,
     describe_plan,
     edge_layer_plan,
     equivalent_uniform_width,
@@ -314,3 +315,27 @@ def test_cli_edge_plan_needs_no_profile_and_encodes(tmp_path: Path, capsys, tiny
     # the fine width has to be a width above the base
     with pytest.raises(SystemExit, match="must be above"):
         cli_main(["plan-bits", str(src_dir), str(tmp_path / "x.json"), "--first-layers", "1", "--fine-bits", "4", *common])
+
+
+def test_the_budget_counts_the_curve_at_the_records_width() -> None:
+    from waeq.types import CodecConfig
+
+    assert curve_bits_for(CodecConfig()) == 0.25  # float16 knots, 128 bits a page of 512
+    assert curve_bits_for(CodecConfig(curve_record=67)) == 67 / 512.0
+    assert curve_bits_for(CodecConfig(curve_record=35)) == 35 / 512.0
+
+    # the planner's arithmetic takes the record's rate where the budget and the exchanges use it
+    sens = _sensitivities(3, count=3)
+    for curve in (0.25, 67 / 512.0):
+        lo = sum(bytes_for(s.params, WIDTHS[0], curve) for s in sens)
+        hi = sum(bytes_for(s.params, WIDTHS[-1], curve) for s in sens)
+        budget = lo + 0.5 * (hi - lo)
+        plan = plan_bit_widths(sens, budget_bytes=budget, curve_bits=curve)
+        spent = sum(bytes_for(s.params, plan[s.name], curve) for s in sens)
+        assert spent <= budget + 1e-6
+    # the same nominal budget holds more coordinate bits at the record's rate, so its plan
+    # reaches at least as far towards the widest width everywhere
+    plain_plan = plan_bit_widths(sens, budget_bytes=budget, curve_bits=0.25)
+    record_plan = plan_bit_widths(sens, budget_bytes=budget, curve_bits=67 / 512.0)
+    at_widest = lambda plan: sum(1 for s in sens if plan[s.name] == WIDTHS[-1])
+    assert at_widest(record_plan) >= at_widest(plain_plan)

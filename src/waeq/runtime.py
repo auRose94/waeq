@@ -79,6 +79,18 @@ def _decode_page_blob(
     return decode_tensor(blob, device=device, dtype=dtype)
 
 
+def _carries_curve_record(entry: BlobIndexEntry) -> bool:
+    """Whether an entry stores page curve records: its own meta, or any basis's sub-meta.
+
+    WoEQ's Rust module goes by a codec's name and would look for `y_knots` in a record
+    blob, so an entry that carries one is decoded here until the module learns the
+    record; a hybrid whose bases mix records and float16 knots keeps whole.
+    """
+    if entry.kind == "trajectory":
+        return any("curve_record" in meta for meta in entry.meta.get("sub_metas") or [])
+    return "curve_record" in entry.meta
+
+
 def _hybrid_sub_blob(blob: EncodedBlob, k: int) -> tuple[str, EncodedBlob]:
     """Build the k-th basis tensor's page-codec blob exactly as decode_trajectory_basis does."""
     sub_codec = str(blob.meta.get("sub_codec", "quantile_curve"))
@@ -347,9 +359,12 @@ class EquationWeightStore:
         The module computes what the Python decoder computes, so the weights are the same
         bits wherever both can run: on the CPU, in one of the four float dtypes, for a
         codec it reads, and for a trajectory at one of its own knots, where a basis tensor
-        is taken as stored. Another depth, an extrapolation, or a chebyshev trajectory is
-        left to Python, whose solve its weights come from.
+        is taken as stored. Another depth, an extrapolation, a chebyshev trajectory, or a
+        page curve record the module cannot read yet is left to Python, whose solve its
+        weights come from.
         """
+        if _carries_curve_record(entry):
+            return None
         if extrapolate is not None or torch.device(device).type != "cpu" or dtype not in NATIVE_DTYPES:
             return None
         name = entry.name
@@ -751,6 +766,10 @@ def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore,
     native = _native_archive(store) if device.type == "cpu" and dtype in NATIVE_DTYPES else None
     if native is not None and not all(plan.join_dim in CONTIGUOUS_JOINS for plan in plans):
         native = None  # a join the Rust module cannot write in place; the Python assembly can
+    if native is not None and any(
+        _carries_curve_record(store.lookup(source)[0]) for plan in plans for source in plan.sources
+    ):
+        native = None  # a record blob the module cannot read yet; this package decodes the pieces
     if native is not None:
         # asked before anything is decoded, so that a fall-back never wastes a parameter's work
         lacking = native.unsupported([source for plan in plans for source in plan.sources])

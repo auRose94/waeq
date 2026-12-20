@@ -37,7 +37,12 @@ import numpy as np
 import torch
 from torch import nn
 
-from waeq.codecs.base import pad_to_pages
+from waeq.codecs.base import (
+    curve_record_bundle,
+    config_curve_record_layout,
+    pad_to_pages,
+    record_curve_levels,
+)
 from waeq.codecs.entropy_levels import page_scales, target_code_bits, unit_values
 from waeq.entropy import LevelGrid, fit_levels
 from waeq.math_ops import (
@@ -150,6 +155,16 @@ class PageQuantizer(Quantizer):
                 pages, bits=self.bits, num_knots=config.num_knots, lloyd_iters=config.lloyd_iters
             )
             levels = pchip_eval(x_knots, y_knots.float(), u_grid)
+            layout = config_curve_record_layout(config)
+            if layout is not None and self.bits >= 3:
+                # With a curve record configured, the encoder stores these knots as records
+                # where recordable allows and assigns the weights against the knots the
+                # records unpack to: the indices chosen here must point at those levels,
+                # which are the ones the archive decodes to.
+                bundle = curve_record_bundle(y_knots, layout)
+                if bundle is not None:
+                    _, _, unpacked = bundle
+                    levels = record_curve_levels(x_knots, unpacked, self.bits)
         else:
             coeffs, _ = fit_quantile_curve_pages(
                 pages, bits=self.bits, degree=config.degree, lloyd_iters=config.lloyd_iters
