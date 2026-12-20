@@ -11,7 +11,8 @@
 // which tail end it is at, the other tail as a share of the maximum, a curve index, and the six
 // inner knots' residuals over that curve. Every knot the record gives is a product exact in
 // single precision rounded once to float16, and a running maximum is laid over the eight; a knot
-// that is zero is +0, whatever the maximum made of the two zeros.
+// that is zero is +0, the pattern 0x0000, whichever way it got there: it was zero, or too small
+// for float16.
 //
 // The arithmetic is in the order of waeq.math_ops.pchip_slopes and pchip_eval, in single
 // precision with nothing contracted or reassociated (`precise`), every quotient is taken by
@@ -90,13 +91,6 @@ uint step_of(uint k) {
     return (payload.words[word] >> (8u * (k & 3u))) & 0xFFu;
 }
 
-// A knot's exact product as the float16 it is kept as: rounded once, ties to even. A knot that
-// is zero is +0, the pattern 0x0000, whatever the maximum made of the two zeros; a product that
-// is small but not zero keeps its sign in the rounding.
-float as_float16(precise float product) {
-    return f16_bits_to_f32(f32_to_f16_bits(product == 0.0 ? 0.0 : product));
-}
-
 // One page's knot values out of its record, a thread a knot into s_y: a page's record begins at
 // `page * rec_bits` bits of the records. `m` is the float16 maximum, `end` says the last knot is
 // the tail it is, `curve` names the page's curve, and `t` the other tail's share of `m`.
@@ -110,14 +104,15 @@ void record_knot(uint at, uint end, uint t, uint curve, precise float m, uint k)
             precise float share = float(t) * (1.0 / 256.0) * m;
             other = end == 1u ? -share : share;
         }
-        s_y[k] = as_float16(k == 7u ? (end == 1u ? m : other) : (end == 1u ? other : -m));
+        precise float value = k == 7u ? (end == 1u ? m : other) : (end == 1u ? other : -m);
+        s_y[k] = f16_bits_to_f32(f32_to_f16_bits(value));
     } else {
         uint field = record_field(at + 25u + curve_bits + (k - 1u) * inner_bits, inner_bits);
         int residual = int(field);
         if (inner_bits != 0u && field >= (1u << (inner_bits - 1u))) residual -= 1 << int(inner_bits);
         int whole = template_of(curve, k - 1u) + residual;
         precise float scale = uintBitsToFloat((127u - step_of(k - 1u)) << 23u);  // 2^-step
-        s_y[k] = as_float16(m * float(whole) * scale);
+        s_y[k] = f16_bits_to_f32(f32_to_f16_bits(m * float(whole) * scale));
     }
 }
 
@@ -174,9 +169,13 @@ void main() {
     }
     barrier();
 
-    // the knots of a record are laid over with a running maximum, the first knot's on first
-    if (rec_bits != 0u && tid == 0u)
+    // the knots of a record are laid over with a running maximum, the first knot's on first, and
+    // a knot that is zero is +0 after it, the pattern 0x0000, whichever way it got there: it was
+    // zero, or too small for float16
+    if (rec_bits != 0u && tid == 0u) {
         for (uint k = 1u; k < knots; k++) s_y[k] = max(s_y[k - 1u], s_y[k]);
+        for (uint k = 0u; k < knots; k++) s_y[k] = s_y[k] == 0.0 ? 0.0 : s_y[k];
+    }
     barrier();
 
     // The tangent at each knot: a weighted harmonic mean of the secants either side where they

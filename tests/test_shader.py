@@ -248,9 +248,8 @@ def _record_of(knots: np.ndarray, curve: int, templates: np.ndarray, steps: np.n
 def _knots_of_records(records: bytes, templates: np.ndarray, steps: np.ndarray, num_pages: int, rec_bits: int, curves: int) -> np.ndarray:
     """The float16 knots a record stream decodes to, as docs/curve-records.md gives them: the
     knots in order, each a product exact in float32, then a running maximum over the eight, each
-    rounded once to float16, ties to even. A knot that is zero is +0, the pattern 0x0000,
-    whatever the maximum made of the two zeros; a product that is small but not zero keeps its
-    sign in the rounding."""
+    rounded once to float16, ties to even. A knot that is zero is +0 after the maximum, the
+    pattern 0x0000, whichever way it got there: it was zero, or too small for float16."""
     curve_bits = (curves - 1).bit_length()
     inner_bits = (rec_bits - 25 - curve_bits) // 6
     bits = np.unpackbits(np.frombuffer(records, np.uint8), bitorder="little")
@@ -279,8 +278,11 @@ def _knots_of_records(records: bytes, templates: np.ndarray, steps: np.ndarray, 
                 residual -= 1 << inner_bits
             row[k] = m * np.float32(int(templates[curve][k - 1]) + residual) * np.float32(2.0**-int(steps[k - 1]))
         exact[page] = row
-    exact[exact == 0.0] = 0.0  # a knot that is zero is +0, whatever the maximum made of the two zeros
-    return np.maximum.accumulate(exact, axis=1).astype(np.float16)
+    # a knot that is zero is +0 after the maximum, the pattern 0x0000, whichever way it got
+    # there: it was zero, or too small for float16
+    knots = np.maximum.accumulate(exact, axis=1).astype(np.float16)
+    knots[knots == 0.0] = 0.0
+    return knots
 
 
 def test_the_reference_decoding_of_the_golden_records_is_the_oracles() -> None:
