@@ -185,10 +185,12 @@ def unpack_curve_records(
     tables: CurveTables,
     layout: RecordLayout,
 ) -> torch.Tensor:
-    """The knots every decoder gets: float16, (pages, 8), monotone unless a residual was clipped.
+    """The knots every decoder gets: float16, (pages, 8), monotone.
 
     Each field's product is exact in float32 and rounds once, to float16, ties to even;
-    the eight knots then take a running maximum.
+    the eight knots then take a running maximum, which is what makes a page monotone:
+    before it, a residual that was clipped, or two fitted knots within a step of each
+    other, can put one above the next.
     """
     knots32, knots16 = _decoded_knots(records, num_pages, tables, layout)
     return torch.cummax(knots16, dim=1).values

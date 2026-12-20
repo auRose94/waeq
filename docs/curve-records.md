@@ -102,7 +102,10 @@ the other of the two), takes a running maximum over them, and rounds each once, 
 to even. A knot the maximum clamped is the knot that clamped it. M has eleven significant bits,
 t eight, and the integer of an inner knot at most thirteen (a curve is kept within 4095 and a
 difference within 64), so each product is exact in float32 and every decoder gets the same knots.
-They are monotone unless a residual was clipped.
+Before the running maximum they need not be monotone: a residual that was clipped puts a knot
+past its neighbour, and so does a knot that rounds up across a step while the next rounds down,
+when two fitted knots sit within a step of each other. The running maximum is what makes every
+page monotone, and no decoder may skip it.
 
 Three things a decoder in another language needs to know:
 
@@ -116,7 +119,9 @@ Three things a decoder in another language needs to know:
 
 A decoder checks nothing. The encoder never writes a negative `maximum`, a step above 12, a curve
 beyond 4095 or a residual outside its code; a record it did not write decodes to whatever the
-formulas give.
+formulas give. The one place decoders may then differ is a `maximum` that is an infinity or not a
+number at all: each language's running maximum treats it its own way, and nothing guards it,
+because no encoder writes one.
 
 A record is used for a blob only when the fit gives eight knots and at least eight levels (3 to 8
 bits), the blob has at least as many pages as there are curves, the record with its tables takes
