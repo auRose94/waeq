@@ -80,17 +80,29 @@ def layout_of(meta: Mapping[str, Any]) -> RecordLayout | None:
         raise ValueError(f"meta holds curve_record {width!r}, which is not one of {sorted(LAYOUTS)}") from None
 
 
+def record_bytes(pages: int, layout: RecordLayout) -> int:
+    """The bytes a tensor's curves take as records: the stream, the templates and the steps,
+    each array padded to eight bytes as the container stores it. Against pages * 16, the
+    float16 knots they replace, it says whether a record saves anything."""
+    stream = (pages * layout.width + 7) // 8
+    return _padded8(stream) + _padded8(layout.curves * _INNER_KNOTS * 2) + _padded8(_INNER_KNOTS)
+
+
 def recordable(knots: torch.Tensor, layout: RecordLayout) -> bool:
     """Whether a tensor's fitted knots may take the record, as docs/curve-records.md decides.
 
-    The knots must be eight a page, finite, there must be at least as many pages as the
-    layout has curves (a smaller blob would carry a curve table dearer than its float16
-    knots), and every page's tails must straddle zero: the first knot at most 0, the last
+    The knots must be eight a page and finite, there must be at least as many pages as the
+    layout has curves, the record with its tables must take fewer bytes than the float16
+    knots it replaces (a small blob would carry a curve table dearer than what the records
+    save), and every page's tails must straddle zero: the first knot at most 0, the last
     at least 0. The record also asks at least eight levels (bits 3 to 8), which the
     codec's configuration decides and the caller checks; a fit below eight levels gives
     fewer than eight knots and fails the shape check here already.
     """
-    if knots.ndim != 2 or knots.shape[1] != 8 or knots.shape[0] < layout.curves:
+    if knots.ndim != 2 or knots.shape[1] != 8:
+        return False
+    pages = int(knots.shape[0])
+    if pages < layout.curves or record_bytes(pages, layout) >= pages * 16:
         return False
     if not bool(torch.isfinite(knots).all().item()):
         return False  # a knot that is not a number is not one of the eight; the record would store it as garbage
@@ -246,11 +258,16 @@ def _checked_tables(tables: CurveTables, layout: RecordLayout) -> tuple[torch.Te
 def _byte_step(width: int) -> int:
     """Pages a packing chunk needs for its bits to end on a byte.
 
-    A chunk whose bits do not end on a byte would leave its padding in the middle of
-    the stream, so chunks come in multiples of the page count that makes width a
-    multiple of 8; the last chunk is padded once, at the stream's end.
+    A chunk whose bits do not end on a byte would leave its padding in the middle of the
+    stream, so chunks come in multiples of the page count that makes width a multiple of
+    8; the last chunk is padded once, at the stream's end.
     """
     return max(1, 8 // math.gcd(width, 8))
+
+
+def _padded8(count: int) -> int:
+    """A byte count as the container stores its array: to the next multiple of eight."""
+    return (count + 7) // 8 * 8
 
 
 # ---------------------------------------------------------------------------

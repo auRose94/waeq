@@ -25,6 +25,7 @@ from waeq.codecs.curve_record import (
     fit_curve_record,
     layout_of,
     pack_curve_records,
+    record_bytes,
     recordable,
     tables_of,
     unpack_curve_records,
@@ -443,20 +444,39 @@ def _straddling_knots(pages: int) -> torch.Tensor:
 
 
 def test_the_fallback_conditions() -> None:
-    for width in WIDTHS:
+    # The record is taken from the first page count at which it and its tables are smaller than
+    # the float16 knots they replace, as the container stores the three arrays. The counts are
+    # worked out from the format: 67 bits a page against 16 bytes, 768 bytes of templates and 8
+    # of steps; so for 73; and for 35, with 12,288 bytes of templates.
+    for width, first in ((67, 103), (73, 115), (35, 1059)):
         layout = _layout(width)
-        assert recordable(_straddling_knots(layout.curves), layout)  # as many pages as curves: the boundary
-        assert not recordable(_straddling_knots(layout.curves - 1), layout)  # too few pages
-        assert not recordable(_straddling_knots(layout.curves + 10)[:, :7], layout)  # the fit gave 7 knots
-        strays = _straddling_knots(layout.curves)
+        assert record_bytes(first, layout) < 16 * first
+        assert record_bytes(first - 1, layout) >= 16 * (first - 1)
+        assert recordable(_straddling_knots(first), layout)
+        assert not recordable(_straddling_knots(first - 1), layout)  # the tables outweigh the saving
+        assert not recordable(_straddling_knots(layout.curves - 1), layout)  # fewer pages than curves
+        assert not recordable(_straddling_knots(first)[:, :7], layout)  # the fit gave 7 knots
+        strays = _straddling_knots(first)
         strays[3, 0] = 0.02  # a first knot above zero
         assert not recordable(strays, layout)
-        strays = _straddling_knots(layout.curves)
+        strays = _straddling_knots(first)
         strays[3, 7] = -0.02  # a last knot below zero
         assert not recordable(strays, layout)
-        strays = _straddling_knots(layout.curves)
+        strays = _straddling_knots(first)
         strays[3, 4] = float("nan")  # the tails cannot be compared, so the page is not recordable
         assert not recordable(strays, layout)
+
+
+def test_what_a_record_takes_is_what_the_arrays_hold() -> None:
+    for width in WIDTHS:
+        layout = _layout(width)
+        pages = 517  # a stream that does not end on a byte at any of the widths
+        _x, y16, _ = fit_spline_quantile_pages(_heavy_pages(19, pages), bits=4, num_knots=8)
+        tables = fit_curve_record(y16, layout)
+        records = pack_curve_records(y16, tables, layout)
+        arrays = curve_record_arrays(tables, records)
+        held = sum(-(-len(raw) // 8) * 8 for raw, _shape, _dtype in arrays.values())
+        assert record_bytes(pages, layout) == held
 
 
 def test_packing_refuses_tails_that_do_not_straddle() -> None:
@@ -472,14 +492,14 @@ def test_packing_refuses_tails_that_do_not_straddle() -> None:
 
 @pytest.mark.parametrize("width", (67, 73))
 def test_fitted_knots_round_trip_through_the_record(width: int) -> None:
-    pages = _heavy_pages(13, 100)  # 100 records of 67 or 73 bits do not fill their last byte
+    pages = _heavy_pages(13, 200)  # 200 records of 67 or 73 bits do not fill their last byte
     x_knots, y16, _ = fit_spline_quantile_pages(pages, bits=4, num_knots=8)
     layout = _layout(width)
     assert recordable(y16, layout)
     tables = fit_curve_record(y16, layout)
     records = pack_curve_records(y16, tables, layout)
-    assert records.numel() == (100 * width + 7) // 8
-    back = unpack_curve_records(records, 100, tables, layout)
+    assert records.numel() == (200 * width + 7) // 8
+    back = unpack_curve_records(records, 200, tables, layout)
     assert torch.isfinite(back).all()
     assert bool((back[:, 1:] >= back[:, :-1]).all())  # monotone, always
     # the held tail is the fitted knot, bit for bit

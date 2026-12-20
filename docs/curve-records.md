@@ -119,9 +119,11 @@ beyond 4095 or a residual outside its code; a record it did not write decodes to
 formulas give.
 
 A record is used for a blob only when the fit gives eight knots and at least eight levels (3 to 8
-bits), the blob has at least as many pages as there are curves, and every knot is finite with
-every page's first at most 0 and its last at least 0. Anywhere else the blob keeps `y_knots` and
-has no `curve_record`.
+bits), the blob has at least as many pages as there are curves, the record with its tables takes
+fewer bytes than the float16 knots it replaces (the stream, the templates and the steps, each
+array padded to eight bytes as the container stores it, against 16 bytes a page: from 103 pages
+at 67 bits, 115 at 73 and 1,059 at 35), and every knot is finite with every page's first at most
+0 and its last at least 0. Anywhere else the blob keeps `y_knots` and has no `curve_record`.
 
 ## Encoding a tensor
 
