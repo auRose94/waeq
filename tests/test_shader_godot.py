@@ -323,7 +323,14 @@ def test_what_is_not_understood_is_left_unread_and_said(tmp_path: Path, nfc_writ
     if how == "metaspace":
         tokenizer.decoder = decoders.Metaspace(replacement="_")
     elif how == "bert_processing":
-        tokenizer.post_processor = processors.BertProcessing(sep=("<|endoftext|>", tokenizer.token_to_id("<|endoftext|>")), cls=("<|im_start|>", tokenizer.token_to_id("<|im_start|>")))
+        # tokenizers 0.23 renamed BertProcessing's second parameter from cls to cls_token: the
+        # file is built with whichever of the two this tokenizers reads its signature with
+        signature = processors.BertProcessing.__text_signature__ or ""
+        second = "cls_token" if "cls_token" in signature else "cls"
+        tokenizer.post_processor = processors.BertProcessing(
+            sep=("<|endoftext|>", tokenizer.token_to_id("<|endoftext|>")),
+            **{second: ("<|im_start|>", tokenizer.token_to_id("<|im_start|>"))},
+        )
     elif how == "text_twice":
         tokenizer.post_processor = processors.TemplateProcessing(
             single="$A $A", pair="$A $B", special_tokens=[(token, tokenizer.token_to_id(token)) for token in SPECIAL]
