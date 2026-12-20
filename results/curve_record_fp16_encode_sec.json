@@ -1,0 +1,10 @@
+{
+  "v2_hybrid_pchip_3b": 65.0,
+  "v2_hybrid_pchip_4b": 67.0,
+  "v2_hybrid_pchip_5b": 89.3,
+  "v2_hybrid_pchip_6b": 102.9,
+  "gptq_hybrid_pchip_4b": 443.4,
+  "gptq_hybrid_pchip_5b": 496.1,
+  "threads": 8,
+  "method": "encode-only through bench_full_model.encode_one into scratch; the compensated baselines took their calibration statistics from the warm hessian cache, so no calibration pass is in these numbers; dtype fp32"
+}
