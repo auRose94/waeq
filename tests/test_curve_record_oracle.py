@@ -84,6 +84,19 @@ def test_a_knot_exactly_on_a_float16_tie_rounds_to_even() -> None:
     assert exact == (Fraction(-1, 1 << 24), Fraction(1, 1 << 25)) + (Fraction(3, 1 << 25),) * 6
 
 
+def test_a_negative_product_too_small_for_float16_is_plus_zero() -> None:
+    # M = 2^-24 with a tail of 1: the first knot is -2^-32 and the first inner knot -2^-36,
+    # both under half of one unit, so IEEE rounds either to a minus zero; the record says a
+    # knot that is zero is plus zero, 0x0000, whichever way it got there
+    tables = oracle.CurveTables(((1, 0, 0, 0, 0, 0),), (12,) * 6)
+    bits, exact = oracle.page_knots(_fields(1, 1, 1, 0, (-2, 0, 0, 0, 0, 0)), tables)
+    assert bits == (0, 0, 0, 0, 0, 0, 0, 1)
+    assert exact == (Fraction(-1, 1 << 32), Fraction(-1, 1 << 36)) + (0,) * 5 + (Fraction(1, 1 << 24),)
+    # the positive product of the same size needs no help: IEEE already gives it 0x0000
+    bits, _ = oracle.page_knots(_fields(1, 1, 1, 0, (2, 0, 0, 0, 0, 0)), tables)
+    assert bits == (0, 0, 0, 0, 0, 0, 0, 1)
+
+
 def test_a_maximum_in_the_subnormal_range() -> None:
     # M = 2^-24: the tail of 200 is 200*2^-32, which rounds to one unit, and the six inner
     # knots are their templates' counts of one unit, down to the smallest normal at 1024
