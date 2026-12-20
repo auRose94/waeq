@@ -966,11 +966,6 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var codec: String = pages["codec"]
 	var meta: Dictionary = pages["meta"]
 	var numel := _numel(pages)
-	if meta.has("curve_record"):
-		# a page's knots as a record instead of the float16 array: the kernels read no record yet,
-		# and the dispatch is built by the arrays a blob has, so this is said before one is looked for
-		_refuse("%s: the shaders do not read a page curve record yet" % pages["name"])
-		return null
 	if codec == "passthrough":
 		@warning_ignore("integer_division")
 		var words := (numel + 1) / 2
@@ -993,13 +988,25 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var bits := int(meta["bits"])
 	var axis: RID = _axis[bits]
 	if codec == "spline_quantile":
-		return _step(
-			"decode_spline_quantile",
-			[_payload, out, axis],
-			[num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
-			_at(pages, "x_knots"), _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at],
-			num_pages
-		)
+		# A page's knot values are float16 as they lie, or, where the blob keeps a page curve
+		# record in y_knots' place, decoded from it by the kernel: the record's width and the
+		# count of curves say how its fields lie, so the rest of the kernel reads knots as ever.
+		var recorded: bool = meta.has("curve_record")
+		var curve_bits := 0
+		if recorded:
+			var curves := int(pages["arrays"]["curve_templates"]["shape"][0])
+			while (1 << curve_bits) < curves:
+				curve_bits += 1
+		var rec_bits := int(meta["curve_record"]) if recorded else 0
+		var words: Array = [num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
+				_at(pages, "x_knots"), 0 if recorded else _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at]
+		@warning_ignore("integer_division")
+		words.append_array([
+			_at(pages, "knot_records") if recorded else 0, rec_bits,
+			_at(pages, "curve_templates") if recorded else 0, _at(pages, "curve_steps") if recorded else 0,
+			curve_bits, (rec_bits - 25 - curve_bits) / 6,
+		])
+		return _step("decode_spline_quantile", [_payload, out, axis], words, num_pages)
 	if codec == "quantile_curve":
 		var slots := num_pages * page_len
 		return _step(

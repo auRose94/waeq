@@ -26,16 +26,17 @@ from waeq.codecs import decode_tensor, encode_tensor
 from waeq.codecs.base import pad_to_pages
 from waeq.codecs.entropy_levels import encode_entropy_levels, page_scales, unit_values
 from waeq.codecs.layer_trajectory import decode_trajectory_basis
-from waeq.container import WaeqReader
+from waeq.container import WaeqReader, WaeqWriter
 from waeq.encoder import encode_safetensors_model
 from waeq.entropy import cell_indices, fit_levels
+from waeq.math_ops import eval_spline_quantile_pages, pack_bits
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, PageData, decode, of_basis, of_blob, of_entry, weight_bytes, weights
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
 from waeq.shader.model import FULL, Layer, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Device, HostError, devices
-from waeq.types import CodecConfig
+from waeq.types import CodecConfig, EncodedBlob
 
 
 def _buildable() -> bool:
@@ -206,30 +207,234 @@ def test_curve_pages_are_the_python_decoders_to_the_bit(device, equations, codec
     assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
 
 
-@requires_vulkan
-def test_a_page_curve_record_is_refused_by_the_tensors_name(device, equations) -> None:
-    """A blob whose meta carries curve_record, the page's knots a record instead of the float16
-    array: refused with the tensor's name, since the hosts go by the arrays a blob has and would
-    look for y_knots in vain."""
-    blob = encode_tensor("w", _tensors()["gaussian"][:2], CodecConfig(codec="spline_quantile", bits=4, page_size=512))
-    recorded = replace(blob, meta={**blob.meta, "curve_record": 67})
-    raw, data = of_blob(recorded)
-    assert data.name == "w"
-    with pytest.raises(ValueError, match="'w': the shaders do not read a page curve record yet"):
-        equations.decode(device.buffer(len(raw)), data)
+# The page curve record (docs/curve-records.md), built by hand: a page's eight knots as a record
+# of 67, 73 or 35 bits in y_knots' place. The device's knots are held to the Python evaluation's
+# of the knots the records decode to, through pchip_eval and the level lookup.
+
+
+def _pack_records(records: list[list[tuple[int, int]]]) -> bytes:
+    """Every page's record, a list of (value, width) fields, into the one little-endian
+    bitstream: fields least significant bit first, the first page's at the first bit."""
+    bits: list[int] = []
+    for fields in records:
+        for value, width in fields:
+            bits.extend((int(value) >> i) & 1 for i in range(width))
+    return pack_bits(np.array(bits, np.uint8), 1)
+
+
+def _record_of(knots: np.ndarray, curve: int, templates: np.ndarray, steps: np.ndarray, inner_bits: int, curve_bits: int) -> list[tuple[int, int]]:
+    """One page's record fields from its float16 knots, as an encoder lays them out: the tails a
+    float16 maximum, an end and the other tail as a share, the six inner knots' residuals over
+    the curve's step, rounded and clipped to the code. A page of all zeros has a record of
+    zeros."""
+    row = knots.astype(np.float32)
+    m = np.float16(max(abs(row[0]), abs(row[7])))
+    if float(m) == 0.0:
+        return [(0, 16), (0, 1), (0, 8), (0, curve_bits)] + [(0, inner_bits)] * 6
+    end = 1 if abs(row[7]) >= abs(row[0]) else 0
+    other = row[0] if end else row[7]
+    tail = int(np.clip(np.round(np.float32(256) * abs(other) / np.float32(m)), 0, 255))
+    fields = [(int(np.uint16(m.view(np.uint16))), 16), (end, 1), (tail, 8), (curve, curve_bits)]
+    for k in range(1, 7):
+        if inner_bits == 0:
+            fields.append((0, 0))
+            continue
+        exact = np.float32(templates[curve][k - 1]) * np.float32(2.0 ** -int(steps[k - 1]))
+        residual = np.round((row[k] / np.float32(m) - exact) * np.float32(2.0 ** int(steps[k - 1])))
+        fields.append((int(np.clip(residual, -(1 << (inner_bits - 1)), (1 << (inner_bits - 1)) - 1)), inner_bits))
+    return fields
+
+
+def _knots_of_records(records: bytes, templates: np.ndarray, steps: np.ndarray, num_pages: int, rec_bits: int, curves: int) -> np.ndarray:
+    """The float16 knots a record stream decodes to, as docs/curve-records.md gives them: the
+    knots in order, each a product exact in float32 rounded once to float16, ties to even, then a
+    running maximum over the eight."""
+    curve_bits = (curves - 1).bit_length()
+    inner_bits = (rec_bits - 25 - curve_bits) // 6
+    bits = np.unpackbits(np.frombuffer(records, np.uint8), bitorder="little")
+    knots = np.empty((num_pages, 8), np.float16)
+    for page in range(num_pages):
+        at = page * rec_bits
+
+        def field(offset: int, width: int) -> int:
+            return sum(int(bits[at + offset + i]) << i for i in range(width))
+
+        maximum = field(0, 16)
+        end = field(16, 1)
+        tail = field(17, 8)
+        curve = field(25, curve_bits)
+        m = np.array([maximum], np.uint16).view(np.float16)[0].astype(np.float32)
+        other = np.float32(0.0)
+        if tail != 0:
+            share = np.float32(tail) * np.float32(2.0**-8) * m
+            other = -share if end == 1 else share
+        knots[page, 0] = np.float16(other if end == 1 else -m)
+        knots[page, 7] = np.float16(m if end == 1 else other)
+        for k in range(1, 7):
+            residual = field(25 + curve_bits + (k - 1) * inner_bits, inner_bits)
+            if inner_bits and residual >= (1 << (inner_bits - 1)):
+                residual -= 1 << inner_bits
+            whole = int(templates[curve][k - 1]) + residual
+            knots[page, k] = np.float16(m * np.float32(whole) * np.float32(2.0**-int(steps[k - 1])))
+    return np.maximum.accumulate(knots, axis=1)
+
+
+def _record_pages(rec_bits: int, curves: int, inner_bits: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """Five pages and the tables they were fitted to: a page whose end is 1 and one whose end is
+    0, a page of all zeros, one whose inner knots the running maximum has to lay over, and one
+    whose maximum is a float16 subnormal."""
+    steps = np.full(6, 4, np.uint8)
+    knots = np.empty((5, 8), np.float16)
+    knots[0] = np.float16([-0.4, -0.3, -0.1, 0.0, 0.2, 0.5, 0.9, 1.25])
+    knots[1] = np.float16([-1.5, -1.2, -0.9, -0.4, -0.1, 0.05, 0.15, 0.2])
+    knots[2] = np.float16(np.zeros(8))
+    knots[3] = np.float16([-1.0, 1.8, -2.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    knots[4] = np.float16([6.1e-5, 4e-5, 3e-5, 2e-5, 1e-5, 5e-6, 2e-6, 1e-5])
+    templates = np.zeros((curves, 6), np.int16)
+    curve_of = []
+    for page in range(knots.shape[0]):
+        curve_of.append(page % curves)
+        m = max(abs(float(knots[page][0])), abs(float(knots[page][7])))
+        for k in range(1, 7):
+            if m:
+                templates[curve_of[page]][k - 1] = np.round(np.float32(knots[page][k]) / np.float32(m) * np.float32(2.0 ** int(steps[k - 1])))
+    assert (rec_bits - 25 - (curves - 1).bit_length()) // 6 == inner_bits
+    return knots, templates, steps, curve_of
+
+
+def _record_blob(name: str, knots: np.ndarray, x_knots: np.ndarray, indices: np.ndarray, bits: int, templates: np.ndarray, steps: np.ndarray, rec_bits: int, curve_of: list[int]) -> EncodedBlob:
+    """A spline_quantile blob whose pages keep their knots as records, laid out as `of_blob` and
+    the container lay the arrays out."""
+    curves = int(templates.shape[0])
+    pages = knots.shape[0]
+    page_len = int(indices.shape[1])
+    records = _pack_records([_record_of(knots[p], curve_of[p], templates, steps, (rec_bits - 25 - (curves - 1).bit_length()) // 6, (curves - 1).bit_length()) for p in range(pages)])
+    return EncodedBlob(
+        name=name,
+        codec="spline_quantile",
+        shape=(pages * page_len,),
+        orig_dtype="float32",
+        meta={"bits": bits, "num_knots": 8, "page_size": page_len, "num_pages": pages, "pad": 0, "curve_record": rec_bits},
+        arrays={
+            "x_knots": x_knots.astype(np.float32).tobytes(),
+            "knot_records": records,
+            "curve_templates": templates.astype(np.int16).tobytes(),
+            "curve_steps": steps.astype(np.uint8).tobytes(),
+            "packed_idx": pack_bits(indices.reshape(-1), bits),
+        },
+        array_shapes={"x_knots": (8,), "knot_records": (len(records),), "curve_templates": (curves, 6), "curve_steps": (6,), "packed_idx": (int(indices.size),)},
+        array_dtypes={"x_knots": "float32", "knot_records": "uint8", "curve_templates": "int16", "curve_steps": "uint8", "packed_idx": "uint8"},
+    )
+
+
+def _record_weights(records: bytes, templates: np.ndarray, steps: np.ndarray, num_pages: int, rec_bits: int, curves: int, x_knots: np.ndarray, indices: np.ndarray, bits: int) -> np.ndarray:
+    """The weights the Python evaluation gives the knots the records decode to: pchip_eval at the
+    levels the coordinates name, as float16."""
+    knots = _knots_of_records(records, templates, steps, num_pages, rec_bits, curves)
+    pages = eval_spline_quantile_pages(torch.from_numpy(x_knots), torch.from_numpy(knots.astype(np.float32)), torch.from_numpy(indices.astype(np.int64)), bits)
+    return pages.reshape(-1).to(torch.float16).numpy().view(np.uint16)
+
+
+RECORD_CASES = [(67, 64, 6), (73, 64, 7), (35, 1024, 0)]
 
 
 @requires_vulkan
-def test_a_trajectories_basis_curve_record_is_refused_by_the_members_name(device, equations, tiny_archives) -> None:
-    """The same refusal for the basis tensor of a hybrid trajectory, which of_basis names by the
-    member it stands for."""
-    with WaeqReader(tiny_archives[TINY[0]].archive) as reader:
-        member = next(name for name in reader.tensor_names if name.endswith("mlp.gate_proj.weight"))
-        entry, k = reader.lookup_member(member)
-        data = replace(of_basis(reader, entry, k), meta={**of_basis(reader, entry, k).meta, "curve_record": 73})
-        assert data.name == member
-        with pytest.raises(ValueError, match=f"'{re.escape(member)}': the shaders do not read a page curve record yet"):
-            equations.decode(device.buffer(256), data)
+@pytest.mark.parametrize("rec_bits, curves, inner_bits", RECORD_CASES, ids=[str(width) for width, _, _ in RECORD_CASES])
+def test_a_page_curve_record_is_the_python_decoders_to_the_bit(device, equations, rec_bits: int, curves: int, inner_bits: int) -> None:
+    """A spline_quantile blob whose meta carries curve_record: five pages of 512 weights whose
+    knots come out of records of 67, 73 and 35 bits — an end of 0 and of 1, a page of all zeros,
+    a page that needs the running maximum, and a float16 subnormal maximum; five pages of 67 bits
+    also run the records across the bytes of the stream. The device's weights are the Python
+    evaluation's, to the bit."""
+    rng = np.random.default_rng(5)
+    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
+    indices = rng.integers(0, 1 << 4, (5, 512))
+    knots, templates, steps, curve_of = _record_pages(rec_bits, curves, inner_bits)
+    blob = _record_blob("w", knots, x_knots, indices, 4, templates, steps, rec_bits, curve_of)
+    records = blob.arrays["knot_records"]
+    want = _record_weights(records, templates, steps, 5, rec_bits, curves, x_knots, indices, 4)
+    assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("rec_bits", [67, 73], ids=[str(width) for width in (67, 73)])
+def test_records_of_seven_pages_cross_the_bytes_of_the_stream(device, equations, rec_bits: int) -> None:
+    """Seven pages a record of 67 or 73 bits: each record begins that many bits after the one
+    before it, so most fields of most pages straddle two words of the payload."""
+    rng = np.random.default_rng(7)
+    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
+    curves = 64
+    steps = np.full(6, 4, np.uint8)
+    knots = np.sort(rng.standard_normal((7, 8)), axis=1).astype(np.float16)
+    templates = np.zeros((curves, 6), np.int16)
+    curve_of = []
+    for page in range(knots.shape[0]):
+        curve_of.append(page)
+        m = max(abs(float(knots[page][0])), abs(float(knots[page][7])))
+        for k in range(1, 7):
+            templates[page][k - 1] = np.round(np.float32(knots[page][k]) / np.float32(m) * np.float32(2.0**4))
+    indices = rng.integers(0, 1 << 6, (7, 512))
+    blob = _record_blob("w", knots, x_knots, indices, 6, templates, steps, rec_bits, curve_of)
+    want = _record_weights(blob.arrays["knot_records"], templates, steps, 7, rec_bits, curves, x_knots, indices, 6)
+    assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
+
+
+@requires_vulkan
+def test_a_hybrid_trajectories_basis_records_are_the_python_decoders_to_the_bit(device, equations, tmp_path: Path) -> None:
+    """The basis tensors of a hybrid trajectory written with records into an archive of its own,
+    decoded where they lie in the payload, through of_basis: the Python evaluation's weights, to
+    the bit, for bases of different page counts."""
+    rng = np.random.default_rng(8)
+    curves = 64
+    steps = np.full(6, 4, np.uint8)
+    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
+    metas, wants = [], []
+    arrays: dict[str, bytes] = {}
+    array_shapes: dict[str, tuple[int, ...]] = {}
+    array_dtypes: dict[str, str] = {}
+    for basis in range(2):  # a basis a layer: the same shape, the trajectory's layer_shape
+        pages = (16 * 160) // 512
+        knots = np.sort(rng.standard_normal((pages, 8)), axis=1).astype(np.float16)
+        knots[pages // 2] = np.float16(np.zeros(8))  # a page of all zeros among them
+        templates = np.zeros((curves, 6), np.int16)
+        curve_of = []
+        for page in range(pages):
+            curve_of.append(page)
+            m = max(abs(float(knots[page][0])), abs(float(knots[page][7])))
+            for k in range(1, 7):
+                if m:
+                    templates[page][k - 1] = np.round(np.float32(knots[page][k]) / np.float32(m) * np.float32(2.0**4))
+        indices = rng.integers(0, 1 << 4, (pages, 512))
+        blob = _record_blob(f"basis_{basis}", knots, x_knots, indices, 4, templates, steps, 67, curve_of)
+        for name, raw in blob.arrays.items():
+            arrays[f"basis_{basis}.{name}"] = raw
+            array_shapes[f"basis_{basis}.{name}"] = blob.array_shapes[name]
+            array_dtypes[f"basis_{basis}.{name}"] = blob.array_dtypes[name]
+        metas.append(blob.meta)
+        wants.append(_record_weights(blob.arrays["knot_records"], templates, steps, pages, 67, curves, x_knots, indices, 4))
+    trajectory = EncodedBlob(
+        name="trajectory", codec="hybrid", shape=(16, 160), orig_dtype="float32",
+        meta={"sub_codec": "spline_quantile", "num_basis": 2, "layer_shape": [16, 160],
+              "sub_array_keys": [["x_knots", "knot_records", "curve_templates", "curve_steps", "packed_idx"]] * 2,
+              "sub_metas": metas},
+        arrays=arrays, array_shapes=array_shapes, array_dtypes=array_dtypes,
+    )
+    archive = tmp_path / "trajectory.waeq"
+    writer = WaeqWriter(codec_config=CodecConfig(codec="hybrid", bits=4), model_config={"model_type": "llama"})
+    writer.add_blob(trajectory, kind="trajectory", member_names=("layers.0.mlp.gate_proj.weight", "layers.1.mlp.gate_proj.weight"))
+    writer.finalize(archive)
+    with WaeqReader(archive) as reader:
+        entry, k = reader.lookup_member("layers.1.mlp.gate_proj.weight")
+        assert k == 1
+        raw = reader.read_payload()
+        payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+        payload.write(raw)
+        device.begin()
+        decoded = [(of_basis(reader, entry, basis), equations.decode(payload, of_basis(reader, entry, basis), out=device.buffer(weight_bytes(of_basis(reader, entry, basis))))) for basis in range(2)]
+        device.submit()
+        for (data, out), want, member in zip(decoded, wants, entry.member_names):
+            assert data.name == member
+            assert np.array_equal(weights(out, data).reshape(-1).view(np.uint16), want), member
 
 
 @requires_vulkan
@@ -406,7 +611,8 @@ def test_a_member_a_shader_never_reads_is_not_there_to_pass() -> None:
     """glslc drops the push members a shader never reads, which is why none is listed by hand."""
     assert "out_words" not in push_constant_layout(spirv_path("decode_spline_quantile").read_bytes())
     assert set(push_constant_layout(spirv_path("decode_spline_quantile").read_bytes())) == {
-        "slots", "page_len", "num_pages", "bits", "knots", "levels", "x_at", "y_at", "idx_at", "out_at"
+        "slots", "page_len", "num_pages", "bits", "knots", "levels", "x_at", "y_at", "idx_at", "out_at",
+        "rec_at", "rec_bits", "tpl_at", "steps_at", "curve_bits", "inner_bits",
     }
 
 
