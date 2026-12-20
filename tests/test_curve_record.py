@@ -559,17 +559,9 @@ def test_the_arrays_round_trip_through_bytes_and_the_meta_says_the_layout() -> N
     assert torch.equal(back_tables.steps, tables.steps)
     with pytest.raises(ValueError, match="no record"):
         tables_of({}, {})
-    # a trimmed table below the layout's index space loads as it comes; a count that is not
-    # a power of two, or past the index space, does not
-    trimmed = tables_of(
-        {
-            "curve_templates": torch.zeros((32, 6), dtype=torch.int16),
-            "curve_steps": torch.zeros(6, dtype=torch.uint8),
-        },
-        {"curve_record": 67},
-    )
-    assert trimmed.templates.shape == (32, 6)
-    for bad_rows in ((33, 6), (128, 6)):
+    # a table of another count of curves is not this layout's: the shaders read the count
+    # from the shape and the width from the meta, and the two must agree
+    for bad_rows in ((32, 6), (33, 6), (128, 6)):
         with pytest.raises(ValueError, match="templates must be"):
             tables_of(
                 {

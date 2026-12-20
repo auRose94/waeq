@@ -224,24 +224,16 @@ def _curve_bits(layout: RecordLayout) -> int:
 
 
 def _checked_tables(tables: CurveTables, layout: RecordLayout) -> tuple[torch.Tensor, torch.Tensor]:
-    """The tables as contiguous CPU tensors, checked against the layout they serve.
+    """The tables as contiguous CPU tensors, or what a layout's tables must look like.
 
-    An archive stores exactly the layout's curves; a trimmed table (a power of two of
-    rows under the layout's index space, as the golden vectors hold) is taken as it
-    comes, since a decoder checks nothing.
+    Exactly the layout's curves: the shaders read the count of curves from the shape of
+    `curve_templates` and the width of the record from the meta, and the two must say
+    the same layout.
     """
     templates, steps = tables.templates, tables.steps
-    rows = int(templates.shape[0]) if templates.ndim == 2 else -1
-    if (
-        templates.ndim != 2
-        or tuple(templates.shape) != (rows, _INNER_KNOTS)
-        or templates.dtype != torch.int16
-        or rows < 1
-        or rows > layout.curves
-        or rows & (rows - 1) != 0
-    ):
+    if templates.ndim != 2 or tuple(templates.shape) != (layout.curves, _INNER_KNOTS) or templates.dtype != torch.int16:
         raise ValueError(
-            f"templates must be int16 (curves, {_INNER_KNOTS}) for at most {layout.curves} curves, "
+            f"templates must be int16 ({layout.curves}, {_INNER_KNOTS}), "
             f"got {tuple(templates.shape)} {templates.dtype}"
         )
     if steps.ndim != 1 or tuple(steps.shape) != (_INNER_KNOTS,) or steps.dtype != torch.uint8:
@@ -359,7 +351,9 @@ def _rounded_tables(
     The step of knot k covers its residual's 99.9th percentile (`numpy.quantile`,
     linear) with the two's-complement reach of the code, rounded down to a power of
     two and kept between 2^0 and 2^-12; with no residual field, the step is 2^-12.
-    The curves are then rounded to their knots' steps and kept within the template.
+    The exponent is read with `math.frexp`, so it does not depend on a logarithm's
+    last bit. The curves are then rounded to their knots' steps and kept within the
+    template.
     """
     steps = np.full(_INNER_KNOTS, _STEPS_LIMIT, dtype=np.uint8)
     if inner_bits > 0:
@@ -368,7 +362,7 @@ def _rounded_tables(
         for k in range(_INNER_KNOTS):
             r = float(np.quantile(residual[:, k], 0.999))
             if r > 0.0:
-                steps[k] = min(_STEPS_LIMIT, max(0, math.floor(math.log2(reach / r))))
+                steps[k] = min(_STEPS_LIMIT, max(0, math.frexp(reach / r)[1] - 1))
     scaled = np.rint(curves * (2.0 ** steps.astype(np.float64))[None, :])
     templates = np.clip(scaled, -_TEMPLATES_LIMIT, _TEMPLATES_LIMIT).astype(np.int16)
     return templates, steps
