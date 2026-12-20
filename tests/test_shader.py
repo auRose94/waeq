@@ -207,6 +207,32 @@ def test_curve_pages_are_the_python_decoders_to_the_bit(device, equations, codec
 
 
 @requires_vulkan
+def test_a_page_curve_record_is_refused_by_the_tensors_name(device, equations) -> None:
+    """A blob whose meta carries curve_record, the page's knots a record instead of the float16
+    array: refused with the tensor's name, since the hosts go by the arrays a blob has and would
+    look for y_knots in vain."""
+    blob = encode_tensor("w", _tensors()["gaussian"][:2], CodecConfig(codec="spline_quantile", bits=4, page_size=512))
+    recorded = replace(blob, meta={**blob.meta, "curve_record": 67})
+    raw, data = of_blob(recorded)
+    assert data.name == "w"
+    with pytest.raises(ValueError, match="'w': the shaders do not read a page curve record yet"):
+        equations.decode(device.buffer(len(raw)), data)
+
+
+@requires_vulkan
+def test_a_trajectories_basis_curve_record_is_refused_by_the_members_name(device, equations, tiny_archives) -> None:
+    """The same refusal for the basis tensor of a hybrid trajectory, which of_basis names by the
+    member it stands for."""
+    with WaeqReader(tiny_archives[TINY[0]].archive) as reader:
+        member = next(name for name in reader.tensor_names if name.endswith("mlp.gate_proj.weight"))
+        entry, k = reader.lookup_member(member)
+        data = replace(of_basis(reader, entry, k), meta={**of_basis(reader, entry, k).meta, "curve_record": 73})
+        assert data.name == member
+        with pytest.raises(ValueError, match=f"'{re.escape(member)}': the shaders do not read a page curve record yet"):
+            equations.decode(device.buffer(256), data)
+
+
+@requires_vulkan
 @pytest.mark.parametrize("kind, code_bits", LEVEL_CASES)
 def test_entropy_levels_are_the_python_decoders_to_the_bit(device, equations, kind: str, code_bits: float) -> None:
     tensor = _tensors()[kind]

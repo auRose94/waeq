@@ -164,6 +164,9 @@ static func open(path: String, device: RenderingDevice, residency := "weights", 
 		else mini(int(model.shape.get("max_position_embeddings", DEFAULT_POSITIONS)), DEFAULT_POSITIONS)
 	)
 	model._build()
+	if model.shape.is_empty():
+		model.close()  # refused while the tensors were read: the log says why
+		return null
 	return model
 
 
@@ -633,7 +636,7 @@ func _pages(name: String) -> Dictionary:
 	var entry: Dictionary = found[0]
 	var k: int = found[1]
 	if k < 0:
-		return {"codec": entry["codec"], "shape": entry["shape"], "meta": entry.get("meta", {}), "arrays": entry["arrays"]}
+		return {"codec": entry["codec"], "shape": entry["shape"], "meta": entry.get("meta", {}), "arrays": entry["arrays"], "name": name}
 	var meta: Dictionary = entry["meta"]
 	var offsets := {}
 	for key in meta.get("sub_array_keys", [["coeffs", "packed_idx"]])[k]:
@@ -643,6 +646,7 @@ func _pages(name: String) -> Dictionary:
 		"shape": meta["layer_shape"],
 		"meta": meta["sub_metas"][k],
 		"arrays": offsets,
+		"name": name,
 	}
 
 
@@ -685,6 +689,8 @@ func _build() -> void:
 	for bits in range(1, 9):
 		_axis[bits] = _buffer(axis_bytes.slice(4 * ((1 << bits) - 2), 4 * ((1 << bits) - 2) + 4 * (1 << bits)))
 	_load_tensors()
+	if shape.is_empty():
+		return  # refused while the tensors were read: the log says why
 
 	var rows := ROWS
 	var hidden := int(shape["hidden"])
@@ -843,14 +849,20 @@ func _load_tensors() -> void:
 			if not evaluate:
 				held_bytes += bytes
 				_weights[name] = _buffer(_zeros(bytes))
-				to_decode.append(_decode_step(pages, _weights[name], 0))
+				var step := _decode_step(pages, _weights[name], 0)
+				if step == null:
+					return  # refused, and the log says why
+				to_decode.append(step)
 			else:
 				# a place a step evaluates the tensor into: one a kind of tensor, shared by the layers
 				var role := name.replace("layers.%d." % int(name.split(".")[1]), "layers.")
 				if not _scratch_steps.has(role):
 					_scratch_steps[role] = {"buffer": _buffer(_zeros(bytes)), "layers": {}}
 				_weights[name] = _scratch_steps[role]["buffer"]
-				_scratch_steps[role]["layers"][name.split(".")[1]] = _decode_step(pages, _weights[name], 0)
+				var scratch_step := _decode_step(pages, _weights[name], 0)
+				if scratch_step == null:
+					return  # refused, and the log says why
+				_scratch_steps[role]["layers"][name.split(".")[1]] = scratch_step
 		by_entry[key] = _weights[name]
 	_hold_experts(to_decode)
 	for step in to_decode:
@@ -895,7 +907,10 @@ func _hold_experts(to_decode: Array[Step]) -> void:
 				if part != "down":
 					# a gate over its up, in the order of the experts
 					at_byte = (index * 2 * width + (width if part == "up" else 0)) * hidden * 2
-				to_decode.append(_decode_step(pages, target, at_byte))
+				var step := _decode_step(pages, target, at_byte)
+				if step == null:
+					return  # refused, and the log says why
+				to_decode.append(step)
 
 
 ## The tensors a layer is made of, by the ends of their names: its weights, and the biases and the
@@ -951,6 +966,11 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var codec: String = pages["codec"]
 	var meta: Dictionary = pages["meta"]
 	var numel := _numel(pages)
+	if meta.has("curve_record"):
+		# a page's knots as a record instead of the float16 array: the kernels read no record yet,
+		# and the dispatch is built by the arrays a blob has, so this is said before one is looked for
+		_refuse("%s: the shaders do not read a page curve record yet" % pages["name"])
+		return null
 	if codec == "passthrough":
 		@warning_ignore("integer_division")
 		var words := (numel + 1) / 2

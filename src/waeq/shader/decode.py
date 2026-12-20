@@ -37,7 +37,8 @@ class PageData:
 
     `arrays` gives the byte of each array and `sizes` the bytes it takes, so a tensor's whole
     span in the archive is known. `fetch` reads an array's bytes back for the host, which the
-    entropy code needs for its tables and nothing else needs.
+    entropy code needs for its tables and nothing else needs. `name` is the tensor's name in
+    the archive, for the errors.
     """
 
     codec: str
@@ -46,6 +47,7 @@ class PageData:
     arrays: dict[str, int]
     fetch: Callable[[str], bytes] | None = None
     sizes: dict[str, int] = field(default_factory=dict)
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -78,7 +80,7 @@ def of_blob(blob: EncodedBlob) -> tuple[bytes, PageData]:
         sizes[name] = len(raw)
         chunks.append(raw)
         at += len(raw)
-    data = PageData(blob.codec, tuple(blob.shape), dict(blob.meta), offsets, dict(blob.arrays).__getitem__, sizes)
+    data = PageData(blob.codec, tuple(blob.shape), dict(blob.meta), offsets, dict(blob.arrays).__getitem__, sizes, blob.name)
     return b"".join(chunks), data
 
 
@@ -101,6 +103,7 @@ def of_entry(reader: WaeqReader, entry: BlobIndexEntry) -> PageData:
         {name: int(info["offset"]) for name, info in entry.arrays.items()},
         _fetcher(reader, entry, {name: name for name in entry.arrays}),
         {name: int(info["length"]) for name, info in entry.arrays.items()},
+        entry.name,
     )
 
 
@@ -115,6 +118,7 @@ def of_basis(reader: WaeqReader, entry: BlobIndexEntry, k: int) -> PageData:
     sub_codec = str(entry.meta.get("sub_codec", "quantile_curve"))
     keys = entry.meta.get("sub_array_keys", [["coeffs", "packed_idx"]] * int(entry.meta["num_basis"]))[k]
     names = {name: f"basis_{k}.{name}" for name in keys}
+    members = tuple(entry.member_names)
     return PageData(
         sub_codec,
         tuple(int(d) for d in entry.meta["layer_shape"]),
@@ -122,6 +126,7 @@ def of_basis(reader: WaeqReader, entry: BlobIndexEntry, k: int) -> PageData:
         {name: int(entry.arrays[stored]["offset"]) for name, stored in names.items()},
         _fetcher(reader, entry, names),
         {name: int(entry.arrays[stored]["length"]) for name, stored in names.items()},
+        members[k] if k < len(members) else entry.name,
     )
 
 
@@ -185,6 +190,10 @@ class Equations:
                 raise ValueError(f"a decode writes its weights from byte {at}, not on a word")
         else:
             at = 0
+        if "curve_record" in data.meta:
+            # a page's knots as a record instead of the float16 array: the kernels read no record yet,
+            # and the hosts go by the arrays a blob has, so this is said before one is looked for
+            raise ValueError(f"{data.name!r}: the shaders do not read a page curve record yet")
         payload, data = self._within_reach(payload, data)
         if data.codec == "passthrough":
             self._passthrough(payload, data, out, at, independent)
