@@ -404,6 +404,53 @@ def test_records_of_seven_pages_cross_the_bytes_of_the_stream(device, equations,
     assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
 
 
+GOLDEN_CASE_BITS = {67: 4, 73: 5, 35: 3}
+
+
+@requires_vulkan
+@pytest.mark.parametrize("width", [67, 73, 35])
+def test_the_golden_records_are_the_oracles_to_the_bit(device, equations, width: int) -> None:
+    """The oracle's golden vectors (tests/data/curve_record_golden.json, written from
+    docs/curve-records.md alone, with no decoder of this package in it): a case's record bytes,
+    curve templates and steps go into a blob as they stand, the reference knots are the float16
+    bit patterns the file says the records decode to, and the kernel's weights are their pchip
+    evaluation's at the levels, to the bit. Nothing here runs the package's own record decoding.
+    The pages carry the ties, the subnormal and largest-finite maximums, residuals at both limits
+    of the code and the page of all zeros, so a reference nobody's decoder wrote holds the zeros
+    rule and the ties too."""
+    from curve_record_oracle import GOLDEN_PATH
+
+    case = next(case for case in json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))["cases"] if case["layout"]["width"] == width)
+    pages = len(case["pages"])
+    bits = GOLDEN_CASE_BITS[width]
+    templates = np.array(case["tables"]["templates"], dtype=np.int16)
+    steps = np.array(case["tables"]["steps"], dtype=np.uint8)
+    records = bytes.fromhex(case["records"])
+    rng = np.random.default_rng(width)
+    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
+    indices = rng.integers(0, 1 << bits, (pages, 512))
+    blob = EncodedBlob(
+        name=f"golden_{width}",
+        codec="spline_quantile",
+        shape=(pages * 512,),
+        orig_dtype="float32",
+        meta={"bits": bits, "num_knots": 8, "page_size": 512, "num_pages": pages, "pad": 0, "curve_record": width},
+        arrays={
+            "x_knots": x_knots.tobytes(),
+            "knot_records": records,
+            "curve_templates": templates.tobytes(),
+            "curve_steps": steps.tobytes(),
+            "packed_idx": pack_bits(indices.reshape(-1), bits),
+        },
+        array_shapes={"x_knots": (8,), "knot_records": (len(records),), "curve_templates": (int(templates.shape[0]), 6), "curve_steps": (6,), "packed_idx": (int(indices.size),)},
+        array_dtypes={"x_knots": "float32", "knot_records": "uint8", "curve_templates": "int16", "curve_steps": "uint8", "packed_idx": "uint8"},
+    )
+    knots = np.array(case["knots_float16_bits"], dtype=np.uint16).view(np.float16).reshape(pages, 8)
+    levels = eval_spline_quantile_pages(torch.from_numpy(x_knots), torch.from_numpy(knots.astype(np.float32)), torch.from_numpy(indices.astype(np.int64)), bits)
+    want = levels.reshape(-1).to(torch.float16).numpy().view(np.uint16)
+    assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
+
+
 @requires_vulkan
 def test_a_hybrid_trajectories_basis_records_are_the_python_decoders_to_the_bit(device, equations, tmp_path: Path) -> None:
     """The basis tensors of a hybrid trajectory written with records into an archive of its own,
