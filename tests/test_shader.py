@@ -39,7 +39,7 @@ from waeq.shader.decode import Equations, PageData, decode, of_basis, of_blob, o
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
 from waeq.shader.model import FULL, Layer, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
-from waeq.shader.vk import Device, HostError, devices
+from waeq.shader.vk import Buffer, Device, HostError, devices
 from waeq.types import CodecConfig, EncodedBlob
 
 
@@ -805,6 +805,51 @@ def test_a_model_whose_matrices_take_records_is_torch_with_its_decoded_weights(d
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
 
 
+@pytest.fixture
+def recycled_memory(monkeypatch) -> None:
+    """Every buffer made from here starts as 0xFF. Vulkan does not promise that the memory a buffer
+    is given is zero, and a driver hands back what an earlier free left: on a runner that had run
+    a session's tests it was never a number as a float, and no token's id as a word, where at
+    home the same buffers came as zeros."""
+    original = Buffer.__init__
+
+    def dirty(self: Buffer, device: Device, size: int, device_local: bool) -> None:
+        original(self, device, size, device_local)
+        self.write(np.full(self.size, 0xFF, np.uint8))
+
+    monkeypatch.setattr(Buffer, "__init__", dirty)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("residency", ["weights", "equations"])
+def test_a_model_opened_where_fresh_memory_is_not_zero_is_torch_s(device, tiny_archives, reference, recycled_memory, residency: str):
+    """Every buffer of the model starts as 0xFF: what a kernel reads before anything wrote it
+    is a number that is not one, and a token that is no token. The batches a model records as it
+    opens are run once as they are recorded, on the parameters and the tokens as they then stand,
+    and a kernel that asks for inputs past a row multiplies them by nothing: neither may be left
+    to what the driver's memory held. The logits of every prompt to within float32 noise of
+    torch's, and the same greedy tokens after it."""
+    model = tiny_archives[("spline_quantile", 6, 0)]
+    logits, greedy = reference[("spline_quantile", 6, 0)]
+    with ShaderCausalLM.from_waeq(model.archive, device=device, residency=residency) as lm:
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
+
+
+@requires_vulkan
+@pytest.mark.parametrize("residency", ["weights", "equations"])
+def test_the_wide_model_opened_where_fresh_memory_is_not_zero_is_torch_s(device, record_model, record_reference, recycled_memory, residency: str):
+    """The wide Llama on the same memory, where a layer's projections are rows of two steps of
+    weights where the kernel asks for four, so each reads past the rows of its inputs: against
+    torch running the Python decoders' weights in float32."""
+    logits, greedy = record_reference
+    with ShaderCausalLM.from_waeq(record_model.archive, device=device, residency=residency) as lm:
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
+
+
 # (inputs, outputs): sizes that end inside a wave's four outputs and across many; widths whose
 # last weights are read a word at a time (four past a multiple of eight, two past it, and under
 # eight), and rows of one, three and five steps where four are asked for at a time; and fewer
@@ -833,6 +878,52 @@ def test_a_layer_s_matrix_multiplies_as_numpy_does(device, kernel: str):
         for buffer, array in zip((x_b, w_b, y_b, bias_b), (x, w, residual, bias)):
             buffer.write(array)
         for rows in (16, 9, 4, 1) if kernel == "linear16" else (1,):
+            params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+            y_b.write(residual)
+            device.begin()
+            device.dispatch(
+                kernel,
+                (params, x_b, w_b, y_b, bias_b, none),
+                {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 0, "per_row": 0},
+                x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
+            )
+            device.submit()
+            want = residual.copy()
+            want[:rows] = x[:rows] @ w.astype(np.float32).T + bias.astype(np.float32) + residual[:rows]
+            np.testing.assert_allclose(y_b.read(np.empty((16, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+
+
+# (inputs, outputs): rows of one step where four are asked for at a time, of one and a half, of
+# three, and of five with six weights more
+UNREAD_CASES = [(128, 64), (192, 70), (384, 64), (646, 64)]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("kernel", ["linear", "linear16"])
+def test_a_layer_s_matrix_reads_no_input_past_the_rows_the_block_holds(device, kernel: str):
+    """The inputs of the rows past those the block names are never read. A lane asks for four steps
+    of a row's weights before it uses the first, and a row of fewer steps than that is asked for
+    the rest of against zeros, from where the row's inputs would go on: the next row's, and past
+    the last row whatever the buffer holds. Zero times those is nothing while they are numbers,
+    and the rows of a chunk past its tokens are never written: a driver is not promised that what
+    they hold is a number. So they hold what is not, here, and the rows the block names come out
+    as numpy says."""
+    rng = np.random.default_rng(0)
+    params = device.buffer(32)
+    none = device.buffer(16)
+    for inputs, outputs in UNREAD_CASES:
+        x = rng.standard_normal((16, inputs)).astype(np.float32)
+        w = (rng.standard_normal((outputs, inputs)) * 0.1).astype(np.float16)
+        bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+        residual = rng.standard_normal((16, outputs)).astype(np.float32)
+        x_b, w_b, y_b = [device.buffer(array.nbytes) for array in (x, w, residual)]
+        bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
+        for buffer, array in zip((x_b, w_b, y_b, bias_b), (x, w, residual, bias)):
+            buffer.write(array)
+        for rows in (16, 9, 4, 1) if kernel == "linear16" else (1,):
+            # every row past the block's holds what is not a number, as far as the buffer goes
+            if rows < 16:
+                x_b.write(np.full((16 - rows, inputs), np.nan, np.float32), offset=rows * inputs * 4)
             params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
             y_b.write(residual)
             device.begin()

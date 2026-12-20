@@ -23,6 +23,12 @@
 // is never written, since a guard on every read is a branch, and a branch ends the reads in
 // flight. Each row's sum is taken in the order a token's is.
 //
+// A column past those a row holds reads the last eight of the row, the same way. The steps a row
+// does not have are asked for as the ones it has, against weights that are zeros, and zero times
+// what stands next in the buffer is not promised to be nothing: the rows of a chunk that are
+// past its tokens are never written, and a driver's fresh memory is neither zero nor always a
+// number.
+//
 // The weights are read a word at a time: the archive aligns a tensor to eight bytes and no
 // wider, so a pair of words could straddle what a buffer holds, and a device may then read
 // nothing of it.
@@ -67,10 +73,11 @@ float pair_row(uint word, uint x0, uint k) {
     return dot(unpackHalf2x16(word), vec2(x.values[x0 + k], x.values[x0 + k + 1u]));
 }
 
-// Eight inputs of each of four rows of x, the first of them `first`, from `k` on.
+// Eight inputs of each of four rows of x, the first of them `first`, from `k` on, and from the
+// row's last eight where `k` is past its end.
 #define ASK(xs, first, k) \
     for (uint rr = 0u; rr < 4u; rr++) { \
-        uint x0 = min((first) + rr, last) * x_stride + (k); \
+        uint x0 = min((first) + rr, last) * x_stride + min((k), inputs - V); \
         for (uint j = 0u; j < V; j++) xs[rr][j] = x.values[x0 + j]; \
     }
 
@@ -101,7 +108,7 @@ void main() {
         for (uint s = 0u; s < steps; s += AHEAD) {
             uint held[AHEAD][V / 2u];
             for (uint i = 0u; i < AHEAD; i++) {
-                uint j = at + ((s + i) * STEP + l * V) / 2u;
+                uint j = at + min((s + i) * STEP + l * V, inputs - V) / 2u;
                 for (uint p = 0u; p < V / 2u; p++) held[i][p] = s + i < steps ? w.words[j + p] : 0u;
             }
             ASK(xa, 0u, s * STEP + l * V)
@@ -175,16 +182,16 @@ void main() {
     if (n < outputs) {
         // the steps the row fills whole: a lane's eight weights are four words in a row. A row
         // shorter than AHEAD steps is asked for no further than it goes, and what is not read
-        // counts for nothing
+        // counts for nothing: its weights are zeros, and its inputs are the last eight the row has
         uint steps = inputs / STEP;
         for (uint s = 0u; s < steps; s += AHEAD) {
             uint held[AHEAD][V / 2u];
             for (uint i = 0u; i < AHEAD; i++) {
-                uint j = at + ((s + i) * STEP + l * V) / 2u;
+                uint j = at + min((s + i) * STEP + l * V, inputs - V) / 2u;
                 for (uint p = 0u; p < V / 2u; p++) held[i][p] = s + i < steps ? w.words[j + p] : 0u;
             }
             for (uint i = 0u; i < AHEAD; i++) {
-                uint k = (s + i) * STEP + l * V;
+                uint k = min((s + i) * STEP + l * V, inputs - V);
                 acc += pair(held[i][0u], x0, k);
                 acc += pair(held[i][1u], x0, k + 2u);
                 acc += pair(held[i][2u], x0, k + 4u);
