@@ -19,17 +19,21 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from transformers import LlamaConfig, LlamaForCausalLM
+from safetensors.torch import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
 from conftest import build_tiny_hf_llama_checkpoint
 from waeq.codecs import decode_tensor, encode_tensor
 from waeq.codecs.base import pad_to_pages
 from waeq.codecs.entropy_levels import encode_entropy_levels, page_scales, unit_values
 from waeq.codecs.layer_trajectory import decode_trajectory_basis
-from waeq.container import WaeqReader, WaeqWriter
+from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.entropy import cell_indices, fit_levels
-from waeq.math_ops import eval_spline_quantile_pages, pack_bits
+from waeq.math_ops import eval_spline_quantile_pages, normalize_coords, pack_bits
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, PageData, decode, of_basis, of_blob, of_entry, weight_bytes, weights
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
@@ -183,13 +187,18 @@ def _tensors() -> dict[str, torch.Tensor]:
     }
 
 
+# (codec, kind, bits, curve_record): the curve_record is the width of the page curve record the
+# codec is asked to store the knots as, 0 for the float16 knots. A tensor of a kind takes a
+# record only where the record and its tables are smaller than the knots they replace, from 103
+# pages at 67 bits, so the kinds a record case names have to be more pages than that.
 CURVE_CASES = [
-    ("spline_quantile", "gaussian", 2), ("spline_quantile", "gaussian", 6), ("spline_quantile", "gaussian", 8),
-    ("spline_quantile", "heavy tail", 4), ("spline_quantile", "tiny", 6), ("spline_quantile", "coarse", 3),
-    ("spline_quantile", "odd shape", 5), ("spline_quantile", "zero pages", 4), ("spline_quantile", "subnormal pages", 4),
-    ("quantile_curve", "gaussian", 3), ("quantile_curve", "gaussian", 4), ("quantile_curve", "gaussian", 6),
-    ("quantile_curve", "heavy tail", 4), ("quantile_curve", "tiny", 6), ("quantile_curve", "coarse", 5),
-    ("quantile_curve", "odd shape", 4), ("quantile_curve", "subnormal pages", 4),
+    ("spline_quantile", "gaussian", 2, 0), ("spline_quantile", "gaussian", 6, 0), ("spline_quantile", "gaussian", 8, 0),
+    ("spline_quantile", "gaussian", 4, 67), ("spline_quantile", "gaussian", 6, 67), ("spline_quantile", "gaussian", 4, 73),
+    ("spline_quantile", "heavy tail", 4, 67), ("spline_quantile", "tiny", 6, 67), ("spline_quantile", "coarse", 3, 67),
+    ("spline_quantile", "odd shape", 5, 67), ("spline_quantile", "zero pages", 4, 67), ("spline_quantile", "subnormal pages", 4, 67),
+    ("quantile_curve", "gaussian", 3, 0), ("quantile_curve", "gaussian", 4, 0), ("quantile_curve", "gaussian", 6, 0),
+    ("quantile_curve", "heavy tail", 4, 0), ("quantile_curve", "tiny", 6, 0), ("quantile_curve", "coarse", 5, 0),
+    ("quantile_curve", "odd shape", 4, 0), ("quantile_curve", "subnormal pages", 4, 0),
 ]
 LEVEL_CASES = [
     ("gaussian", 2.0), ("gaussian", 4.0), ("gaussian", 4.219), ("gaussian", 6.0),
@@ -199,50 +208,55 @@ LEVEL_CASES = [
 
 
 @requires_vulkan
-@pytest.mark.parametrize("codec, kind, bits", CURVE_CASES)
-def test_curve_pages_are_the_python_decoders_to_the_bit(device, equations, codec: str, kind: str, bits: int) -> None:
+@pytest.mark.parametrize("codec, kind, bits, curve_record", CURVE_CASES, ids=[f"{codec}-{kind}-{bits}-{record or 'f16'}" for codec, kind, bits, record in CURVE_CASES])
+def test_curve_pages_are_the_python_decoders_to_the_bit(device, equations, codec: str, kind: str, bits: int, curve_record: int) -> None:
     tensor = _tensors()[kind]
-    blob = encode_tensor("w", tensor, CodecConfig(codec=codec, bits=bits, page_size=512))
+    blob = encode_tensor("w", tensor, CodecConfig(codec=codec, bits=bits, page_size=512, curve_record=curve_record))
     expected = decode_tensor(blob, dtype=torch.float16).numpy().view(np.uint16)
     assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
 
 
-# The page curve record (docs/curve-records.md), built by hand: a page's eight knots as a record
-# of 67, 73 or 35 bits in y_knots' place. The device's knots are held to the Python evaluation's
-# of the knots the records decode to, through pchip_eval and the level lookup.
+# (width, bits): a real tensor encoded by the codec with a curve record, of more pages than the
+# record pays at for its width, at a narrow width and a wide one.
+RECORD_END_TO_END = [(67, 4), (67, 6), (73, 4), (73, 6), (35, 4), (35, 6)]
 
 
-def _pack_records(records: list[list[tuple[int, int]]]) -> bytes:
-    """Every page's record, a list of (value, width) fields, into the one little-endian
-    bitstream: fields least significant bit first, the first page's at the first bit."""
-    bits: list[int] = []
-    for fields in records:
-        for value, width in fields:
-            bits.extend((int(value) >> i) & 1 for i in range(width))
-    return pack_bits(np.array(bits, np.uint8), 1)
+def _record_tensor(width: int) -> torch.Tensor:
+    """A real tensor of more pages than a record of this width pays at: 103 pages at 67 bits, 115
+    at 73 and 1,059 at 35, and a few more, so the codec stores one."""
+    pages = {67: 103, 73: 115, 35: 1059}[width]
+    torch.manual_seed(width)
+    return torch.randn(pages + 4, 512)
 
 
-def _record_of(knots: np.ndarray, curve: int, templates: np.ndarray, steps: np.ndarray, inner_bits: int, curve_bits: int) -> list[tuple[int, int]]:
-    """One page's record fields from its float16 knots, as an encoder lays them out: the tails a
-    float16 maximum, an end and the other tail as a share, the six inner knots' residuals over
-    the curve's step, rounded and clipped to the code. A page of all zeros has a record of
-    zeros."""
-    row = knots.astype(np.float32)
-    m = np.float16(max(abs(row[0]), abs(row[7])))
-    if float(m) == 0.0:
-        return [(0, 16), (0, 1), (0, 8), (0, curve_bits)] + [(0, inner_bits)] * 6
-    end = 1 if abs(row[7]) >= abs(row[0]) else 0
-    other = row[0] if end else row[7]
-    tail = int(np.clip(np.round(np.float32(256) * abs(other) / np.float32(m)), 0, 255))
-    fields = [(int(np.uint16(m.view(np.uint16))), 16), (end, 1), (tail, 8), (curve, curve_bits)]
-    for k in range(1, 7):
-        if inner_bits == 0:
-            fields.append((0, 0))
-            continue
-        exact = np.float32(templates[curve][k - 1]) * np.float32(2.0 ** -int(steps[k - 1]))
-        residual = np.round((row[k] / np.float32(m) - exact) * np.float32(2.0 ** int(steps[k - 1])))
-        fields.append((int(np.clip(residual, -(1 << (inner_bits - 1)), (1 << (inner_bits - 1)) - 1)), inner_bits))
-    return fields
+@requires_vulkan
+@pytest.mark.parametrize("width, bits", RECORD_END_TO_END, ids=[f"{width}-{bits}" for width, bits in RECORD_END_TO_END])
+def test_a_record_encoded_by_the_codec_is_the_python_decoders_to_the_bit(device, equations, width: int, bits: int) -> None:
+    """A spline_quantile blob the codec encoded with curve_record, on a real tensor of more pages
+    than the record pays at: the kernel's weights are decode_tensor's, the Python decoder's, to
+    the bit."""
+    blob = encode_tensor("w", _record_tensor(width), CodecConfig(codec="spline_quantile", bits=bits, page_size=512, curve_record=width))
+    assert blob.meta["curve_record"] == width  # the tensor is past where the record pays
+    expected = decode_tensor(blob, dtype=torch.float16).numpy().view(np.uint16)
+    assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
+
+
+def test_a_record_is_taken_only_where_it_pays() -> None:
+    """The codec's rule on the size: a blob takes a record only when the record and its tables
+    are smaller than the float16 knots they replace. From 103 pages at 67 bits, 115 at 73 and
+    1,059 at 35; a smaller tensor keeps its float16 knots and has no curve_record in its meta.
+    No device."""
+    config = CodecConfig(codec="spline_quantile", bits=4, page_size=512)
+    for width, without, with_record in ((67, 100, 120), (73, 110, 130), (35, 1000, 1100)):
+        torch.manual_seed(width)
+        for pages, wants_record in ((without, False), (with_record, True)):
+            blob = encode_tensor("w", torch.randn(pages, 512), replace(config, curve_record=width))
+            assert ("curve_record" in blob.meta) == wants_record, (width, pages)
+
+
+# The reference decoding of a record stream, kept for the golden vectors, where the
+# reference must not be the codec: an independent reading of docs/curve-records.md, held to the
+# oracle's own.
 
 
 def _knots_of_records(records: bytes, templates: np.ndarray, steps: np.ndarray, num_pages: int, rec_bits: int, curves: int) -> np.ndarray:
@@ -306,106 +320,6 @@ def test_the_reference_decoding_of_the_golden_records_is_the_oracles() -> None:
         assert np.array_equal(mine, theirs), width
 
 
-def _record_pages(rec_bits: int, curves: int, inner_bits: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
-    """Five pages and the tables they were fitted to: a page whose end is 1 and one whose end is
-    0, a page of all zeros, one whose inner knots the running maximum has to lay over, and one
-    whose maximum is a float16 subnormal."""
-    steps = np.full(6, 4, np.uint8)
-    knots = np.empty((5, 8), np.float16)
-    knots[0] = np.float16([-0.4, -0.3, -0.1, 0.0, 0.2, 0.5, 0.9, 1.25])
-    knots[1] = np.float16([-1.5, -1.2, -0.9, -0.4, -0.1, 0.05, 0.15, 0.2])
-    knots[2] = np.float16(np.zeros(8))
-    knots[3] = np.float16([-1.0, 1.8, -2.0, 0.0, 0.0, 0.0, 0.0, 0.5])
-    knots[4] = np.float16([6.1e-5, 4e-5, 3e-5, 2e-5, 1e-5, 5e-6, 2e-6, 1e-5])
-    templates = np.zeros((curves, 6), np.int16)
-    curve_of = []
-    for page in range(knots.shape[0]):
-        curve_of.append(page % curves)
-        m = max(abs(float(knots[page][0])), abs(float(knots[page][7])))
-        for k in range(1, 7):
-            if m:
-                templates[curve_of[page]][k - 1] = np.round(np.float32(knots[page][k]) / np.float32(m) * np.float32(2.0 ** int(steps[k - 1])))
-    assert (rec_bits - 25 - (curves - 1).bit_length()) // 6 == inner_bits
-    return knots, templates, steps, curve_of
-
-
-def _record_blob(name: str, knots: np.ndarray, x_knots: np.ndarray, indices: np.ndarray, bits: int, templates: np.ndarray, steps: np.ndarray, rec_bits: int, curve_of: list[int]) -> EncodedBlob:
-    """A spline_quantile blob whose pages keep their knots as records, laid out as `of_blob` and
-    the container lay the arrays out."""
-    curves = int(templates.shape[0])
-    pages = knots.shape[0]
-    page_len = int(indices.shape[1])
-    records = _pack_records([_record_of(knots[p], curve_of[p], templates, steps, (rec_bits - 25 - (curves - 1).bit_length()) // 6, (curves - 1).bit_length()) for p in range(pages)])
-    return EncodedBlob(
-        name=name,
-        codec="spline_quantile",
-        shape=(pages * page_len,),
-        orig_dtype="float32",
-        meta={"bits": bits, "num_knots": 8, "page_size": page_len, "num_pages": pages, "pad": 0, "curve_record": rec_bits},
-        arrays={
-            "x_knots": x_knots.astype(np.float32).tobytes(),
-            "knot_records": records,
-            "curve_templates": templates.astype(np.int16).tobytes(),
-            "curve_steps": steps.astype(np.uint8).tobytes(),
-            "packed_idx": pack_bits(indices.reshape(-1), bits),
-        },
-        array_shapes={"x_knots": (8,), "knot_records": (len(records),), "curve_templates": (curves, 6), "curve_steps": (6,), "packed_idx": (int(indices.size),)},
-        array_dtypes={"x_knots": "float32", "knot_records": "uint8", "curve_templates": "int16", "curve_steps": "uint8", "packed_idx": "uint8"},
-    )
-
-
-def _record_weights(records: bytes, templates: np.ndarray, steps: np.ndarray, num_pages: int, rec_bits: int, curves: int, x_knots: np.ndarray, indices: np.ndarray, bits: int) -> np.ndarray:
-    """The weights the Python evaluation gives the knots the records decode to: pchip_eval at the
-    levels the coordinates name, as float16."""
-    knots = _knots_of_records(records, templates, steps, num_pages, rec_bits, curves)
-    pages = eval_spline_quantile_pages(torch.from_numpy(x_knots), torch.from_numpy(knots.astype(np.float32)), torch.from_numpy(indices.astype(np.int64)), bits)
-    return pages.reshape(-1).to(torch.float16).numpy().view(np.uint16)
-
-
-RECORD_CASES = [(67, 64, 6), (73, 64, 7), (35, 1024, 0)]
-
-
-@requires_vulkan
-@pytest.mark.parametrize("rec_bits, curves, inner_bits", RECORD_CASES, ids=[str(width) for width, _, _ in RECORD_CASES])
-def test_a_page_curve_record_is_the_python_decoders_to_the_bit(device, equations, rec_bits: int, curves: int, inner_bits: int) -> None:
-    """A spline_quantile blob whose meta carries curve_record: five pages of 512 weights whose
-    knots come out of records of 67, 73 and 35 bits — an end of 0 and of 1, a page of all zeros,
-    a page that needs the running maximum, and a float16 subnormal maximum; five pages of 67 bits
-    also run the records across the bytes of the stream. The device's weights are the Python
-    evaluation's, to the bit."""
-    rng = np.random.default_rng(5)
-    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
-    indices = rng.integers(0, 1 << 4, (5, 512))
-    knots, templates, steps, curve_of = _record_pages(rec_bits, curves, inner_bits)
-    blob = _record_blob("w", knots, x_knots, indices, 4, templates, steps, rec_bits, curve_of)
-    records = blob.arrays["knot_records"]
-    want = _record_weights(records, templates, steps, 5, rec_bits, curves, x_knots, indices, 4)
-    assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
-
-
-@requires_vulkan
-@pytest.mark.parametrize("rec_bits", [67, 73], ids=[str(width) for width in (67, 73)])
-def test_records_of_seven_pages_cross_the_bytes_of_the_stream(device, equations, rec_bits: int) -> None:
-    """Seven pages a record of 67 or 73 bits: each record begins that many bits after the one
-    before it, so most fields of most pages straddle two words of the payload."""
-    rng = np.random.default_rng(7)
-    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
-    curves = 64
-    steps = np.full(6, 4, np.uint8)
-    knots = np.sort(rng.standard_normal((7, 8)), axis=1).astype(np.float16)
-    templates = np.zeros((curves, 6), np.int16)
-    curve_of = []
-    for page in range(knots.shape[0]):
-        curve_of.append(page)
-        m = max(abs(float(knots[page][0])), abs(float(knots[page][7])))
-        for k in range(1, 7):
-            templates[page][k - 1] = np.round(np.float32(knots[page][k]) / np.float32(m) * np.float32(2.0**4))
-    indices = rng.integers(0, 1 << 6, (7, 512))
-    blob = _record_blob("w", knots, x_knots, indices, 6, templates, steps, rec_bits, curve_of)
-    want = _record_weights(blob.arrays["knot_records"], templates, steps, 7, rec_bits, curves, x_knots, indices, 6)
-    assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
-
-
 GOLDEN_CASE_BITS = {67: 4, 73: 5, 35: 3}
 
 
@@ -451,64 +365,6 @@ def test_the_golden_records_are_the_oracles_to_the_bit(device, equations, width:
     levels = eval_spline_quantile_pages(torch.from_numpy(x_knots), torch.from_numpy(knots.astype(np.float32)), torch.from_numpy(indices.astype(np.int64)), bits)
     want = levels.reshape(-1).to(torch.float16).numpy().view(np.uint16)
     assert np.array_equal(decode(device, blob, equations=equations).reshape(-1).view(np.uint16), want)
-
-
-@requires_vulkan
-def test_a_hybrid_trajectories_basis_records_are_the_python_decoders_to_the_bit(device, equations, tmp_path: Path) -> None:
-    """The basis tensors of a hybrid trajectory written with records into an archive of its own,
-    decoded where they lie in the payload, through of_basis: the Python evaluation's weights, to
-    the bit, for bases of different page counts."""
-    rng = np.random.default_rng(8)
-    curves = 64
-    steps = np.full(6, 4, np.uint8)
-    x_knots = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
-    metas, wants = [], []
-    arrays: dict[str, bytes] = {}
-    array_shapes: dict[str, tuple[int, ...]] = {}
-    array_dtypes: dict[str, str] = {}
-    for basis in range(2):  # a basis a layer: the same shape, the trajectory's layer_shape
-        pages = (16 * 160) // 512
-        knots = np.sort(rng.standard_normal((pages, 8)), axis=1).astype(np.float16)
-        knots[pages // 2] = np.float16(np.zeros(8))  # a page of all zeros among them
-        templates = np.zeros((curves, 6), np.int16)
-        curve_of = []
-        for page in range(pages):
-            curve_of.append(page)
-            m = max(abs(float(knots[page][0])), abs(float(knots[page][7])))
-            for k in range(1, 7):
-                if m:
-                    templates[page][k - 1] = np.round(np.float32(knots[page][k]) / np.float32(m) * np.float32(2.0**4))
-        indices = rng.integers(0, 1 << 4, (pages, 512))
-        blob = _record_blob(f"basis_{basis}", knots, x_knots, indices, 4, templates, steps, 67, curve_of)
-        for name, raw in blob.arrays.items():
-            arrays[f"basis_{basis}.{name}"] = raw
-            array_shapes[f"basis_{basis}.{name}"] = blob.array_shapes[name]
-            array_dtypes[f"basis_{basis}.{name}"] = blob.array_dtypes[name]
-        metas.append(blob.meta)
-        wants.append(_record_weights(blob.arrays["knot_records"], templates, steps, pages, 67, curves, x_knots, indices, 4))
-    trajectory = EncodedBlob(
-        name="trajectory", codec="hybrid", shape=(16, 160), orig_dtype="float32",
-        meta={"sub_codec": "spline_quantile", "num_basis": 2, "layer_shape": [16, 160],
-              "sub_array_keys": [["x_knots", "knot_records", "curve_templates", "curve_steps", "packed_idx"]] * 2,
-              "sub_metas": metas},
-        arrays=arrays, array_shapes=array_shapes, array_dtypes=array_dtypes,
-    )
-    archive = tmp_path / "trajectory.waeq"
-    writer = WaeqWriter(codec_config=CodecConfig(codec="hybrid", bits=4), model_config={"model_type": "llama"})
-    writer.add_blob(trajectory, kind="trajectory", member_names=("layers.0.mlp.gate_proj.weight", "layers.1.mlp.gate_proj.weight"))
-    writer.finalize(archive)
-    with WaeqReader(archive) as reader:
-        entry, k = reader.lookup_member("layers.1.mlp.gate_proj.weight")
-        assert k == 1
-        raw = reader.read_payload()
-        payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
-        payload.write(raw)
-        device.begin()
-        decoded = [(of_basis(reader, entry, basis), equations.decode(payload, of_basis(reader, entry, basis), out=device.buffer(weight_bytes(of_basis(reader, entry, basis))))) for basis in range(2)]
-        device.submit()
-        for (data, out), want, member in zip(decoded, wants, entry.member_names):
-            assert data.name == member
-            assert np.array_equal(weights(out, data).reshape(-1).view(np.uint16), want), member
 
 
 @requires_vulkan
@@ -761,11 +617,11 @@ class TinyModel:
     state: dict[str, torch.Tensor]
 
 
-def _encode_tiny(directory: Path, sub_codec: str, bits: int) -> TinyModel:
+def _encode_tiny(directory: Path, sub_codec: str, bits: int, curve_record: int = 0) -> TinyModel:
     source = build_tiny_hf_llama_checkpoint(directory / "source", tied=True)
     archive = directory / "tiny.waeq"
     encode_safetensors_model(
-        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec=sub_codec, bits=bits, page_size=512), device="cpu"
+        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec=sub_codec, bits=bits, page_size=512, curve_record=curve_record), device="cpu"
     )
     state: dict[str, torch.Tensor] = {}
     with WaeqReader(archive) as reader:
@@ -778,12 +634,16 @@ def _encode_tiny(directory: Path, sub_codec: str, bits: int) -> TinyModel:
     return TinyModel(archive, LlamaConfig.from_pretrained(source), state)
 
 
-TINY = [("spline_quantile", 6), ("quantile_curve", 4), ("entropy_levels", 4)]
+# (sub_codec, bits, curve_record): the tiny checkpoint's tensors are 8 to 16 pages, and no record
+# is smaller than its knots below about a hundred pages, so this entry is the plumbing of a
+# configured record through an archive whose every blob keeps its float16 knots; the wide model
+# below is where the records are taken.
+TINY = [("spline_quantile", 6, 0), ("spline_quantile", 6, 67), ("quantile_curve", 4, 0), ("entropy_levels", 4, 0)]
 
 
 @pytest.fixture(scope="session")
-def tiny_archives(tmp_path_factory) -> dict[tuple[str, int], TinyModel]:
-    return {(codec, bits): _encode_tiny(tmp_path_factory.mktemp(f"tiny_{codec}"), codec, bits) for codec, bits in TINY}
+def tiny_archives(tmp_path_factory) -> dict[tuple[str, int, int], TinyModel]:
+    return {(codec, bits, record): _encode_tiny(tmp_path_factory.mktemp(f"tiny_{codec}_{bits}_{record}"), codec, bits, record) for codec, bits, record in TINY}
 
 
 def _evaluated_bytes(model: TinyModel) -> int:
@@ -817,19 +677,129 @@ def reference(tiny_archives) -> dict[tuple[str, int], tuple[list[np.ndarray], li
     return out
 
 
-RESIDENCY_CASES = [(residency, codec, bits) for residency in ("weights", "equations") for codec, bits in TINY]
+RESIDENCY_CASES = [(residency, *entry) for residency in ("weights", "equations") for entry in TINY]
 
 
 @requires_vulkan
-@pytest.mark.parametrize("residency, codec, bits", RESIDENCY_CASES)
-def test_the_model_is_torch_with_its_decoded_weights(device, tiny_archives, reference, residency: str, codec: str, bits: int):
+@pytest.mark.parametrize("residency, codec, bits, curve_record", RESIDENCY_CASES)
+def test_the_model_is_torch_with_its_decoded_weights(device, tiny_archives, reference, residency: str, codec: str, bits: int, curve_record: int):
     """The logits of every prompt to within float32 noise of torch's, and the same greedy tokens
     after it, with the weights evaluated at load and evaluated anew by every step."""
-    model = tiny_archives[(codec, bits)]
-    logits, greedy = reference[(codec, bits)]
+    model = tiny_archives[(codec, bits, curve_record)]
+    logits, greedy = reference[(codec, bits, curve_record)]
     with ShaderCausalLM.from_waeq(model.archive, device=device, residency=residency) as lm:
         # under `equations` the embedding alone is evaluated at load: each layer's pages wait in the archive
         assert lm.weights_bytes == _evaluated_bytes(model) if residency == "weights" else lm.weights_bytes == 128 * 64 * 2
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
+
+
+def build_wide_hf_llama_checkpoint(model_dir: Path, *, tied: bool = True) -> Path:
+    """A Llama checkpoint whose every page-coded tensor is more pages than a curve record pays
+    at: hidden 256 over a vocabulary of 1,024, two layers, an MLP of 512 and as many key heads as
+    query ones, 128 to 512 pages a matrix, where the tiny checkpoint's 8 to 16 would keep their
+    float16 knots whatever the configuration asked. The tokenizer is a word level one, which the
+    Godot script does not read; the tests that run a model give it prompts as ids."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(42)
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "once": 3, "upon": 4, "a": 5, "time": 6, "the": 7, "fox": 8, "ran": 9}
+    for i in range(len(vocab), 1024):
+        vocab[f"tok{i}"] = i
+    tok_backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok_backend.pre_tokenizer = Whitespace()
+    fast_tok = PreTrainedTokenizerFast(tokenizer_object=tok_backend, unk_token="<unk>", bos_token="<s>", eos_token="</s>")
+    fast_tok.save_pretrained(str(model_dir))
+
+    cfg = LlamaConfig(
+        vocab_size=1024,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=128,
+        tie_word_embeddings=tied,
+    )
+    model = LlamaForCausalLM(cfg).half()
+    cfg.save_pretrained(str(model_dir))
+
+    sd = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+    if tied and "lm_head.weight" in sd:
+        del sd["lm_head.weight"]
+    save_file(sd, str(model_dir / "model.safetensors"))
+    return model_dir
+
+
+@dataclass(frozen=True)
+class RecordModel:
+    """The wide Llama in an archive whose matrices keep curve records, its config, and the
+    weights the Python decoders give it."""
+
+    archive: Path
+    config: LlamaConfig
+    state: dict[str, torch.Tensor]
+    records: tuple[str, ...]  # the tensors whose blobs took one
+
+
+def _encode_record_model(directory: Path) -> RecordModel:
+    """The wide checkpoint as a hybrid trajectory of spline_quantile pages with the record
+    configured: every matrix takes one, and the Python decoders' weights are read back for the
+    reference the model is held to."""
+    source = build_wide_hf_llama_checkpoint(directory / "source", tied=True)
+    archive = directory / "records.waeq"
+    encode_safetensors_model(
+        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=4, page_size=512, curve_record=67), device="cpu"
+    )
+    state: dict[str, torch.Tensor] = {}
+    page_coded: list[str] = []
+    records: list[str] = []
+    with WaeqReader(archive) as reader:
+        for name in reader.tensor_names:
+            entry, k = reader.lookup_member(name)
+            blob = reader.read_blob(entry)
+            state[name] = (
+                decode_tensor(blob, dtype=torch.float16) if k is None else decode_trajectory_basis(blob, k).to(torch.float16)
+            )
+            if entry.codec == "passthrough":
+                continue  # the norms are plain float16
+            page_coded.append(name)
+            if "curve_record" in blob.meta or any("curve_record" in meta for meta in blob.meta.get("sub_metas", ())):
+                records.append(name)
+    assert len(records) == len(page_coded)  # every page-coded tensor of the wide model is past where the record pays
+    return RecordModel(archive, LlamaConfig.from_pretrained(source), state, tuple(sorted(records)))
+
+
+@pytest.fixture(scope="session")
+def record_model(tmp_path_factory) -> RecordModel:
+    return _encode_record_model(tmp_path_factory.mktemp("record_model"))
+
+
+@pytest.fixture(scope="session")
+def record_reference(record_model) -> tuple[list[np.ndarray], list[list[int]]]:
+    """torch with the archive's weights in float32: the logits of every prompt, and what follows
+    it greedily."""
+    net = LlamaForCausalLM(record_model.config).float()
+    net.load_state_dict(record_model.state, strict=False)
+    net.eval()
+    with torch.no_grad():
+        logits = [net(torch.tensor([prompt])).logits[0].numpy() for prompt in PROMPTS]
+        greedy = [
+            net.generate(torch.tensor([prompt]), max_new_tokens=NEW_TOKENS, do_sample=False)[0].tolist()[len(prompt) :]
+            for prompt in PROMPTS
+        ]
+    return logits, greedy
+
+
+@requires_vulkan
+@pytest.mark.parametrize("residency", ["weights", "equations"])
+def test_a_model_whose_matrices_take_records_is_torch_with_its_decoded_weights(device, record_model, record_reference, residency: str):
+    """The wide Llama, a hybrid trajectory whose every matrix is a spline_quantile blob with its
+    own curve records, against torch running the Python decoders' weights in float32: the logits
+    of every prompt to within float32 noise, and the same greedy tokens after it, with the
+    weights evaluated at load and evaluated anew by every step."""
+    logits, greedy = record_reference
+    with ShaderCausalLM.from_waeq(record_model.archive, device=device, residency=residency) as lm:
         for prompt, want, tokens in zip(PROMPTS, logits, greedy):
             np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt

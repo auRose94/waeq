@@ -438,86 +438,31 @@ def test_the_project_runs_a_model_as_python_does(tmp_path: Path, codec: str, bit
 
 @requires_godot
 def test_the_project_runs_a_model_whose_pages_keep_curve_records(tmp_path: Path) -> None:
-    """The example's own script on the tiny Llama whose every page-coded tensor keeps its knots
-    as page curve records, against this runtime on the same archive: the logits of a prompt, and
-    the tokens that follow it. The records are built from the knots the codec fit, a curve a
-    page, so the knots the records give are not quite the fit's own; what is asked is that both
-    decoders give the same weights, since the kernel and the host read the same record the same
-    way, to the bit."""
-    from test_shader import _pack_records, _record_of
-    from waeq.container import WaeqReader, WaeqWriter
+    """The example's own script on the wide Llama encoded with a curve record configured, where
+    every matrix of the hybrid trajectory is a spline_quantile blob past the size where the
+    record pays, against this runtime on the same archive: the logits of a prompt, and the tokens
+    that follow it. Both decoders read the same records through the same kernel, and are held to
+    give the same weights, to the bit."""
+    from test_shader import build_wide_hf_llama_checkpoint
+    from waeq.container import WaeqReader
+    from waeq.encoder import encode_safetensors_model
     from waeq.shader.model import ShaderCausalLM
-    from waeq.types import EncodedBlob
-
-    def with_records(blob, prefix: str, meta: dict) -> tuple[dict, dict]:
-        """The record arrays a blob's y_knots are kept as, a curve a page, its templates the
-        page's own inner knots in steps of 2^-4 of the page's maximum, so a residual stays in the
-        six bits of a record of 67."""
-        steps = np.full(6, 4, np.uint8)
-        knots = np.frombuffer(blob.arrays[f"{prefix}y_knots"], np.float16).reshape(-1, 8)
-        assert knots.shape[0] <= 64
-        templates = np.zeros((64, 6), np.int16)
-        records = []
-        for page, row in enumerate(knots):
-            m = max(abs(float(row[0])), abs(float(row[7])))
-            for k in range(1, 7):
-                if m:
-                    templates[page][k - 1] = np.round(np.float32(row[k]) / np.float32(m) * np.float32(2.0**4))
-            records.append(_record_of(row, page, templates, steps, 6, 6))
-        packed = _pack_records(records)
-        named = {}
-        for name, raw, shape, dtype in (
-            ("x_knots", blob.arrays[f"{prefix}x_knots"], blob.array_shapes[f"{prefix}x_knots"], blob.array_dtypes[f"{prefix}x_knots"]),
-            ("knot_records", packed, (len(packed),), "uint8"),
-            ("curve_templates", templates.astype(np.int16).tobytes(), (64, 6), "int16"),
-            ("curve_steps", steps.tobytes(), (6,), "uint8"),
-            ("packed_idx", blob.arrays[f"{prefix}packed_idx"], blob.array_shapes[f"{prefix}packed_idx"], blob.array_dtypes[f"{prefix}packed_idx"]),
-        ):
-            named[f"{prefix}{name}"] = (raw, shape, dtype)
-        return {**meta, "curve_record": 67}, named
-
-    def rebuilt(entry) -> tuple[str, EncodedBlob]:
-        blob = reader.read_blob(entry)
-        if entry.codec != "hybrid":
-            meta, named = with_records(blob, "", dict(entry.meta))
-            return "tensor", EncodedBlob(
-                name=entry.name, codec=entry.codec, shape=entry.shape, orig_dtype=entry.orig_dtype,
-                meta=meta,
-                arrays={name: raw for name, (raw, _, _) in named.items()},
-                array_shapes={name: shape for name, (_, shape, _) in named.items()},
-                array_dtypes={name: dtype for name, (_, _, dtype) in named.items()},
-            )
-        arrays, shapes, dtypes, sub_metas = {}, {}, {}, []
-        for k in range(int(entry.meta["num_basis"])):
-            prefix = f"basis_{k}."
-            basis = reader.read_blob(entry, array_filter={f"{prefix}{name}" for name in ("x_knots", "y_knots", "packed_idx")})
-            meta, named = with_records(basis, prefix, dict(entry.meta["sub_metas"][k]))
-            sub_metas.append(meta)
-            for name, (raw, shape, dtype) in named.items():
-                arrays[name], shapes[name], dtypes[name] = raw, shape, dtype
-        keys = ["x_knots", "knot_records", "curve_templates", "curve_steps", "packed_idx"]
-        return "trajectory", EncodedBlob(
-            name=entry.name, codec=entry.codec, shape=entry.shape, orig_dtype=entry.orig_dtype,
-            meta={**entry.meta, "sub_metas": sub_metas, "sub_array_keys": [keys] * int(entry.meta["num_basis"])},
-            arrays=arrays, array_shapes=shapes, array_dtypes=dtypes,
-        )
+    from waeq.types import CodecConfig
 
     export_godot(PROJECT / "waeq" / "generated")
-    archive = _encoded(tmp_path, "spline_quantile", 4)
+    source = build_wide_hf_llama_checkpoint(tmp_path / "source", tied=True)
     out = tmp_path / "records.waeq"
-    with WaeqReader(archive) as reader:
-        manifest = reader.manifest
-        writer = WaeqWriter(
-            codec_config=manifest.codec_config, model_config=manifest.model_config,
-            tokenizer_files=manifest.tokenizer_files, tied_weights=manifest.tied_weights,
-        )
-        for entry in manifest.entries:
-            if entry.codec in ("hybrid", "spline_quantile"):
-                kind, blob = rebuilt(entry)
-            else:
-                kind, blob = entry.kind, reader.read_blob(entry)  # plain float16, as it is
-            writer.add_blob(blob, kind=kind, member_names=tuple(entry.member_names))
-        writer.finalize(out)
+    encode_safetensors_model(
+        source, out, CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=4, page_size=512, curve_record=67), device="cpu"
+    )
+    with WaeqReader(out) as reader:
+        kept = [
+            name
+            for name in reader.tensor_names
+            if reader.lookup_member(name)[0].codec == "hybrid"
+            and any("curve_record" in meta for meta in reader.lookup_member(name)[0].meta.get("sub_metas", ()))
+        ]
+    assert kept  # the archive does keep records
     with ShaderCausalLM.from_waeq(out) as lm:
         logits = lm.logits(PROMPT)
         tokens = lm.generate(PROMPT, 8)
