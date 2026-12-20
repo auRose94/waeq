@@ -247,12 +247,14 @@ def _record_of(knots: np.ndarray, curve: int, templates: np.ndarray, steps: np.n
 
 def _knots_of_records(records: bytes, templates: np.ndarray, steps: np.ndarray, num_pages: int, rec_bits: int, curves: int) -> np.ndarray:
     """The float16 knots a record stream decodes to, as docs/curve-records.md gives them: the
-    knots in order, each a product exact in float32 rounded once to float16, ties to even, then a
-    running maximum over the eight."""
+    knots in order, each a product exact in float32, then a running maximum over the eight, each
+    rounded once to float16, ties to even. A knot that is zero is +0, the pattern 0x0000,
+    whatever the maximum made of the two zeros; a product that is small but not zero keeps its
+    sign in the rounding."""
     curve_bits = (curves - 1).bit_length()
     inner_bits = (rec_bits - 25 - curve_bits) // 6
     bits = np.unpackbits(np.frombuffer(records, np.uint8), bitorder="little")
-    knots = np.empty((num_pages, 8), np.float16)
+    exact = np.empty((num_pages, 8), np.float32)
     for page in range(num_pages):
         at = page * rec_bits
 
@@ -268,15 +270,38 @@ def _knots_of_records(records: bytes, templates: np.ndarray, steps: np.ndarray, 
         if tail != 0:
             share = np.float32(tail) * np.float32(2.0**-8) * m
             other = -share if end == 1 else share
-        knots[page, 0] = np.float16(other if end == 1 else -m)
-        knots[page, 7] = np.float16(m if end == 1 else other)
+        row = np.empty(8, np.float32)
+        row[0] = other if end == 1 else -m
+        row[7] = m if end == 1 else other
         for k in range(1, 7):
             residual = field(25 + curve_bits + (k - 1) * inner_bits, inner_bits)
             if inner_bits and residual >= (1 << (inner_bits - 1)):
                 residual -= 1 << inner_bits
-            whole = int(templates[curve][k - 1]) + residual
-            knots[page, k] = np.float16(m * np.float32(whole) * np.float32(2.0**-int(steps[k - 1])))
-    return np.maximum.accumulate(knots, axis=1)
+            row[k] = m * np.float32(int(templates[curve][k - 1]) + residual) * np.float32(2.0**-int(steps[k - 1]))
+        exact[page] = row
+    exact[exact == 0.0] = 0.0  # a knot that is zero is +0, whatever the maximum made of the two zeros
+    return np.maximum.accumulate(exact, axis=1).astype(np.float16)
+
+
+def test_the_reference_decoding_of_the_golden_records_is_the_oracles() -> None:
+    """The package's own reference decoding of the records, which the device tests here are held
+    to, against the oracle's golden vectors: the same float16 bit patterns for every knot of all
+    211 pages, the zeros and the ties included. No device, and nothing of the oracle's decoding
+    but its own."""
+    from curve_record_oracle import GOLDEN_PATH, LAYOUTS, CurveTables, decode_page_knots
+
+    document = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
+    for case in document["cases"]:
+        width = case["layout"]["width"]
+        tables = CurveTables(
+            tuple(tuple(int(value) for value in row) for row in case["tables"]["templates"]),
+            tuple(int(step) for step in case["tables"]["steps"]),
+        )
+        records = bytes.fromhex(case["records"])
+        pages = len(case["pages"])
+        mine = _knots_of_records(records, np.array(case["tables"]["templates"], np.int16), np.array(case["tables"]["steps"], np.uint8), pages, width, case["layout"]["curves"]).view(np.uint16)
+        theirs = np.array([bits for bits, _ in decode_page_knots(records, pages, tables, LAYOUTS[width])], dtype=np.uint16)
+        assert np.array_equal(mine, theirs), width
 
 
 def _record_pages(rec_bits: int, curves: int, inner_bits: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
