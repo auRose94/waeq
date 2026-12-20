@@ -45,19 +45,26 @@ import torch
 
 from waeq.codecs.base import (
     array_to_bytes,
+    assign_levels_to_pages,
+    blob_y_knots,
     bytes_to_tensor,
     chunk_page_ranges,
+    config_curve_record_layout,
+    curve_record_bundle,
     fit_page_blocks_parallel,
+    fit_pchip_blocks_with_record,
     float_page_block,
     make_blob,
     pad_to_pages,
     padded_row_block,
     page_geometry,
     plan_page_chunks,
+    record_curve_levels,
     torch_dtype_name,
     unpad_from_pages,
     DEFAULT_CHUNK_PAGES,
 )
+from waeq.codecs.curve_record import curve_record_arrays
 from waeq.codecs.dct import _reshape_2d
 from waeq.math_ops import (
     block_dct2,
@@ -197,6 +204,13 @@ def encode_dct_block(
     With `executor=None` the whole tensor is transformed and fitted exactly as in the
     original sequential path; with an executor, block-row strips are transformed and
     fitted on the pool and the blob is byte-identical either way.
+
+    With `config.curve_record` set (and 3 to 8 bits), a PCHIP curve's knots are stored
+    as page curve records where `recordable` allows it, exactly as `spline_quantile`
+    stores them; the tables need every page's knots, so the chunked paths fit all their
+    chunks before the record is packed and the assignment redone against it
+    (`fit_pchip_blocks_with_record`). The Chebyshev curve has no knots and the option
+    does nothing there; a tensor the record refuses keeps its float16 knots.
     """
     rows, cols = _reshape_2d(tuple(tensor.shape))
     block_size = max(2, int(config.dct_block_size))
@@ -206,6 +220,9 @@ def encode_dct_block(
     layout = config.dct_page_layout
     bits = max(1, min(8, int(config.bits)))
     curve = resolve_dct_curve(config.dct_curve, bits)
+    record_layout = config_curve_record_layout(config)
+    use_record = record_layout is not None and curve == "pchip" and bits >= 3
+    record_fit: tuple | None = None  # (tables, packed records) when the blob carries a record
 
     if executor is None:
         w2d = tensor.detach().float().reshape(rows, cols)
@@ -225,9 +242,41 @@ def encode_dct_block(
                 pages, curve=curve, bits=bits, degree=config.degree,
                 num_knots=config.num_knots, lloyd_iters=config.lloyd_iters,
             )
+            bundle = curve_record_bundle(knot_arrays["y_knots"], record_layout) if use_record else None
+            if bundle is not None:
+                tables, records, unpacked = bundle
+                record_fit = (tables, records)
+                packed = assign_levels_to_pages(
+                    lambda _: pages, record_curve_levels(knot_arrays["x_knots"], unpacked, bits),
+                    [(0, num_pages)], bits=bits, executor=None,
+                )[0]
     else:
         knot_arrays = {}
         packed = b""
+
+        def _fit_blocks(builder, count: int) -> tuple[list, tuple | None]:
+            """Fit `count` chunks of `builder` on the pool; (results, record fit) with a record.
+
+            The record needs every chunk's knots, so `fit_pchip_blocks_with_record` fits
+            all the chunks, packs the record for the whole tensor and assigns each chunk
+            against the knots it unpacks to -- the same blob the whole-tensor path writes.
+            """
+            fitted = (
+                fit_pchip_blocks_with_record(
+                    builder, count, executor, bits=bits, num_knots=config.num_knots,
+                    lloyd_iters=config.lloyd_iters, layout=record_layout,
+                )
+                if use_record
+                else None
+            )
+            if fitted is None:
+                return fit_page_blocks_parallel(
+                    builder, count, executor, curve=curve, bits=bits, degree=config.degree,
+                    num_knots=config.num_knots, lloyd_iters=config.lloyd_iters,
+                ), None
+            results, tables, records = fitted
+            return results, (tables, records)
+
         if layout == "role_major":
             # role_major pages group one frequency role across all block-rows, so a page's
             # data spans every block-row and cannot be fitted from a single strip. Run the
@@ -242,15 +291,9 @@ def encode_dct_block(
             page_len, num_pages, pad_1d = page_geometry(spec_numel, config.page_size)
             if num_pages > 0:
                 ranges = plan_page_chunks(num_pages, page_len, bits, chunk_pages)
-                results = fit_page_blocks_parallel(
+                results, record_fit = _fit_blocks(
                     lambda i: float_page_block(flat, ranges[i][0], ranges[i][1], page_len, num_pages, pad_1d),
                     len(ranges),
-                    executor,
-                    curve=curve,
-                    bits=bits,
-                    degree=config.degree,
-                    num_knots=config.num_knots,
-                    lloyd_iters=config.lloyd_iters,
                 )
                 packed = b"".join(p for p, _ in results)
                 first = results[0][1]
@@ -281,16 +324,7 @@ def encode_dct_block(
 
             w2d = tensor.detach().reshape(rows, cols)
             if num_pages > 0:
-                results = fit_page_blocks_parallel(
-                    _strip_pages,
-                    len(strips),
-                    executor,
-                    curve=curve,
-                    bits=bits,
-                    degree=config.degree,
-                    num_knots=config.num_knots,
-                    lloyd_iters=config.lloyd_iters,
-                )
+                results, record_fit = _fit_blocks(_strip_pages, len(strips))
                 packed = b"".join(p for p, _ in results)
                 # Every strip yields the identical shared x_knots grid; only per-page arrays
                 # (y_knots, coeffs) are concatenated in strip order.
@@ -328,12 +362,14 @@ def encode_dct_block(
             meta["degree"] = 0
     elif curve == "pchip":
         x_knots = knot_arrays["x_knots"]
-        y_knots = knot_arrays["y_knots"]
-        arrays = {
-            "x_knots": array_to_bytes(x_knots, "float32"),
-            "y_knots": array_to_bytes(y_knots, "float16"),
-        }
+        arrays = {"x_knots": array_to_bytes(x_knots, "float32")}
         meta["num_knots"] = int(x_knots.shape[0])
+        if record_fit is not None:
+            tables, records = record_fit
+            arrays.update(curve_record_arrays(tables, records))
+            meta["curve_record"] = int(record_layout.width)
+        else:
+            arrays["y_knots"] = array_to_bytes(knot_arrays["y_knots"], "float16")
     else:
         coeffs = knot_arrays["coeffs"]
         arrays = {"coeffs": array_to_bytes(coeffs, "float16")}
@@ -388,9 +424,7 @@ def decode_dct_block(
             x_knots = bytes_to_tensor(
                 blob.arrays["x_knots"], blob.array_shapes["x_knots"], blob.array_dtypes["x_knots"], device=device
             ).float()
-            y_knots = bytes_to_tensor(
-                blob.arrays["y_knots"], blob.array_shapes["y_knots"], blob.array_dtypes["y_knots"], device=device
-            )
+            y_knots = blob_y_knots(blob, num_pages, device)
             pages = eval_spline_quantile_pages(x_knots, y_knots, indices, bits=bits)
         elif curve == "chebyshev":
             coeffs = bytes_to_tensor(
@@ -404,9 +438,7 @@ def decode_dct_block(
             x_knots = bytes_to_tensor(
                 blob.arrays["x_knots"], blob.array_shapes["x_knots"], blob.array_dtypes["x_knots"], device=device
             ).float()
-            y_knots = bytes_to_tensor(
-                blob.arrays["y_knots"], blob.array_shapes["y_knots"], blob.array_dtypes["y_knots"], device=device
-            )
+            y_knots = blob_y_knots(blob, num_pages, device)
             coeffs = None
         elif curve == "chebyshev":
             coeffs = bytes_to_tensor(
