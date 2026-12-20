@@ -164,6 +164,9 @@ static func open(path: String, device: RenderingDevice, residency := "weights", 
 		else mini(int(model.shape.get("max_position_embeddings", DEFAULT_POSITIONS)), DEFAULT_POSITIONS)
 	)
 	model._build()
+	if model.shape.is_empty():
+		model.close()  # refused while the tensors were read: the log says why
+		return null
 	return model
 
 
@@ -633,7 +636,7 @@ func _pages(name: String) -> Dictionary:
 	var entry: Dictionary = found[0]
 	var k: int = found[1]
 	if k < 0:
-		return {"codec": entry["codec"], "shape": entry["shape"], "meta": entry.get("meta", {}), "arrays": entry["arrays"]}
+		return {"codec": entry["codec"], "shape": entry["shape"], "meta": entry.get("meta", {}), "arrays": entry["arrays"], "name": name}
 	var meta: Dictionary = entry["meta"]
 	var offsets := {}
 	for key in meta.get("sub_array_keys", [["coeffs", "packed_idx"]])[k]:
@@ -643,6 +646,7 @@ func _pages(name: String) -> Dictionary:
 		"shape": meta["layer_shape"],
 		"meta": meta["sub_metas"][k],
 		"arrays": offsets,
+		"name": name,
 	}
 
 
@@ -685,6 +689,8 @@ func _build() -> void:
 	for bits in range(1, 9):
 		_axis[bits] = _buffer(axis_bytes.slice(4 * ((1 << bits) - 2), 4 * ((1 << bits) - 2) + 4 * (1 << bits)))
 	_load_tensors()
+	if shape.is_empty():
+		return  # refused while the tensors were read: the log says why
 
 	var rows := ROWS
 	var hidden := int(shape["hidden"])
@@ -843,14 +849,20 @@ func _load_tensors() -> void:
 			if not evaluate:
 				held_bytes += bytes
 				_weights[name] = _buffer(_zeros(bytes))
-				to_decode.append(_decode_step(pages, _weights[name], 0))
+				var step := _decode_step(pages, _weights[name], 0)
+				if step == null:
+					return  # refused, and the log says why
+				to_decode.append(step)
 			else:
 				# a place a step evaluates the tensor into: one a kind of tensor, shared by the layers
 				var role := name.replace("layers.%d." % int(name.split(".")[1]), "layers.")
 				if not _scratch_steps.has(role):
 					_scratch_steps[role] = {"buffer": _buffer(_zeros(bytes)), "layers": {}}
 				_weights[name] = _scratch_steps[role]["buffer"]
-				_scratch_steps[role]["layers"][name.split(".")[1]] = _decode_step(pages, _weights[name], 0)
+				var scratch_step := _decode_step(pages, _weights[name], 0)
+				if scratch_step == null:
+					return  # refused, and the log says why
+				_scratch_steps[role]["layers"][name.split(".")[1]] = scratch_step
 		by_entry[key] = _weights[name]
 	_hold_experts(to_decode)
 	for step in to_decode:
@@ -895,7 +907,10 @@ func _hold_experts(to_decode: Array[Step]) -> void:
 				if part != "down":
 					# a gate over its up, in the order of the experts
 					at_byte = (index * 2 * width + (width if part == "up" else 0)) * hidden * 2
-				to_decode.append(_decode_step(pages, target, at_byte))
+				var step := _decode_step(pages, target, at_byte)
+				if step == null:
+					return  # refused, and the log says why
+				to_decode.append(step)
 
 
 ## The tensors a layer is made of, by the ends of their names: its weights, and the biases and the
@@ -973,13 +988,25 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var bits := int(meta["bits"])
 	var axis: RID = _axis[bits]
 	if codec == "spline_quantile":
-		return _step(
-			"decode_spline_quantile",
-			[_payload, out, axis],
-			[num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
-			_at(pages, "x_knots"), _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at],
-			num_pages
-		)
+		# A page's knot values are float16 as they lie, or, where the blob keeps a page curve
+		# record in y_knots' place, decoded from it by the kernel: the record's width and the
+		# count of curves say how its fields lie, so the rest of the kernel reads knots as ever.
+		var recorded: bool = meta.has("curve_record")
+		var curve_bits := 0
+		if recorded:
+			var curves := int(pages["arrays"]["curve_templates"]["shape"][0])
+			while (1 << curve_bits) < curves:
+				curve_bits += 1
+		var rec_bits := int(meta["curve_record"]) if recorded else 0
+		var words: Array = [num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
+				_at(pages, "x_knots"), 0 if recorded else _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at]
+		@warning_ignore("integer_division")
+		words.append_array([
+			_at(pages, "knot_records") if recorded else 0, rec_bits,
+			_at(pages, "curve_templates") if recorded else 0, _at(pages, "curve_steps") if recorded else 0,
+			curve_bits, (rec_bits - 25 - curve_bits) / 6,
+		])
+		return _step("decode_spline_quantile", [_payload, out, axis], words, num_pages)
 	if codec == "quantile_curve":
 		var slots := num_pages * page_len
 		return _step(

@@ -3,9 +3,16 @@
 // The page equation of `spline_quantile`: a monotone PCHIP curve through a page's knots,
 // evaluated at the level its coordinate names.
 //
-// One workgroup of 64 threads takes a page: the slopes of its curve go to shared memory, then
-// its levels, and each thread writes the weights of the slots it takes, as float16 two to a
-// word. The knot positions are every page's; the knot values are a page's own.
+// One workgroup of 64 threads takes a page: its knot values go to shared memory once, then the
+// slopes of its curve, then its levels, and each thread writes the weights of the slots it
+// takes, as float16 two to a word. The knot positions are every page's; the knot values are a
+// page's own, as float16 in the archive or decoded from the page curve record the blob keeps in
+// y_knots' place (docs/curve-records.md): a record a page in a bitstream, of a float16 maximum,
+// which tail end it is at, the other tail as a share of the maximum, a curve index, and the six
+// inner knots' residuals over that curve. Every knot the record gives is a product exact in
+// single precision rounded once to float16, and a running maximum is laid over the eight; a knot
+// that is zero is +0, the pattern 0x0000, whichever way it got there: it was zero, or too small
+// for float16.
 //
 // The arithmetic is in the order of waeq.math_ops.pchip_slopes and pchip_eval, in single
 // precision with nothing contracted or reassociated (`precise`), every quotient is taken by
@@ -35,6 +42,12 @@ layout(push_constant) uniform Push {
     uint y_at;        // byte of the first page's knot values, float16 `knots` a page
     uint idx_at;      // byte of the first packed coordinate
     uint out_at;      // byte of the first weight's word in the output
+    uint rec_at;      // byte of the first page's record, when the knots come as records
+    uint rec_bits;    // bits a record takes, 0 when the knot values are float16 as they lie
+    uint tpl_at;      // byte of the first curve template, int16, six a curve
+    uint steps_at;    // byte of the first step exponent, uint8, six of them
+    uint curve_bits;  // bits of a record's curve index
+    uint inner_bits;  // bits of a record's inner residual
 };
 
 const uint MAX_KNOTS = 16u;
@@ -42,13 +55,65 @@ const uint MAX_LEVELS = 256u;
 const uint PAGE_MAX = 1024u;
 
 shared float s_x[MAX_KNOTS];
+shared float s_y[MAX_KNOTS];
 shared float s_slope[MAX_KNOTS];
 shared float s_level[MAX_LEVELS];
 shared uint s_half[PAGE_MAX];
 
-float knot(uint page, uint k) {
-    uint half_index = (y_at >> 1) + page * knots + k;
-    return half_of(payload.words[half_index >> 1], half_index & 1u);
+// A page's knot value, from the shared array filled once a page below.
+float knot(uint k) {
+    return s_y[k];
+}
+
+// The field of `width` bits at `at` bits into the records, least significant bit first, counted
+// in bits from the word that the byte offset `rec_at` begins in, as `coordinate` counts from the
+// one `idx_at` begins in.
+uint record_field(uint at, uint width) {
+    uint bit = 8u * (rec_at & 3u) + at;
+    uint word = (rec_at >> 2) + (bit >> 5);
+    uint shift = bit & 31u;
+    uint value = payload.words[word] >> shift;
+    // a field that crosses a word continues in the next one
+    if (shift + width > 32u) value |= payload.words[word + 1u] << (32u - shift);
+    return value & ((1u << width) - 1u);
+}
+
+// A curve's k-th inner knot, int16 two to a word, as the knot values were.
+int template_of(uint curve, uint k) {
+    uint half_index = (tpl_at >> 1) + curve * 6u + k;
+    uint halves = (payload.words[half_index >> 1] >> (16u * (half_index & 1u))) & 0xFFFFu;
+    return halves < 0x8000u ? int(halves) : int(halves) - 0x10000;
+}
+
+// and the step exponent of the same knot, uint8 four to a word.
+uint step_of(uint k) {
+    uint word = (steps_at >> 2) + (k >> 2);
+    return (payload.words[word] >> (8u * (k & 3u))) & 0xFFu;
+}
+
+// One page's knot values out of its record, a thread a knot into s_y: a page's record begins at
+// `page * rec_bits` bits of the records. `m` is the float16 maximum, `end` says the last knot is
+// the tail it is, `curve` names the page's curve, and `t` the other tail's share of `m`.
+void record_knot(uint at, uint end, uint t, uint curve, precise float m, uint k) {
+    if (k == 0u || k == 7u) {
+        // the last knot is +m where end says the last is the tail, and -m where it says the
+        // first is; the remaining tail is its share of m signed the other way, and +0 when the
+        // share is 0, whichever end
+        precise float other = 0.0;
+        if (t != 0u) {
+            precise float share = float(t) * (1.0 / 256.0) * m;
+            other = end == 1u ? -share : share;
+        }
+        precise float value = k == 7u ? (end == 1u ? m : other) : (end == 1u ? other : -m);
+        s_y[k] = f16_bits_to_f32(f32_to_f16_bits(value));
+    } else {
+        uint field = record_field(at + 25u + curve_bits + (k - 1u) * inner_bits, inner_bits);
+        int residual = int(field);
+        if (inner_bits != 0u && field >= (1u << (inner_bits - 1u))) residual -= 1 << int(inner_bits);
+        int whole = template_of(curve, k - 1u) + residual;
+        precise float scale = uintBitsToFloat((127u - step_of(k - 1u)) << 23u);  // 2^-step
+        s_y[k] = f16_bits_to_f32(f32_to_f16_bits(m * float(whole) * scale));
+    }
 }
 
 // The coordinate of a slot: `bits` bits of a little-endian stream, the first weight's first.
@@ -69,9 +134,9 @@ precise float gap(uint j) {
     return a - b;
 }
 
-precise float secant(uint page, uint j) {
-    precise float a = knot(page, j + 1u);
-    precise float b = knot(page, j);
+precise float secant(uint j) {
+    precise float a = knot(j + 1u);
+    precise float b = knot(j);
     return exact_div(a - b, gap(j));
 }
 
@@ -90,6 +155,27 @@ void main() {
     uint page = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationIndex;
     for (uint i = tid; i < knots; i += 64u) s_x[i] = uintBitsToFloat(payload.words[(x_at >> 2) + i]);
+    if (rec_bits == 0u) {
+        // the knot values are float16 in the archive, two to a word
+        for (uint k = tid; k < knots; k += 64u) {
+            uint half_index = (y_at >> 1) + page * knots + k;
+            s_y[k] = half_of(payload.words[half_index >> 1], half_index & 1u);
+        }
+    } else {
+        if (tid < knots) {
+            uint at = page * rec_bits;
+            record_knot(at, record_field(at + 16u, 1u), record_field(at + 17u, 8u), record_field(at + 25u, curve_bits), f16_bits_to_f32(record_field(at, 16u)), tid);
+        }
+    }
+    barrier();
+
+    // the knots of a record are laid over with a running maximum, the first knot's on first, and
+    // a knot that is zero is +0 after it, the pattern 0x0000, whichever way it got there: it was
+    // zero, or too small for float16
+    if (rec_bits != 0u && tid == 0u) {
+        for (uint k = 1u; k < knots; k++) s_y[k] = max(s_y[k - 1u], s_y[k]);
+        for (uint k = 0u; k < knots; k++) s_y[k] = s_y[k] == 0.0 ? 0.0 : s_y[k];
+    }
     barrier();
 
     // The tangent at each knot: a weighted harmonic mean of the secants either side where they
@@ -97,14 +183,14 @@ void main() {
     for (uint k = tid; k < knots; k += 64u) {
         precise float m = 0.0;
         if (knots == 2u) {
-            m = secant(page, 0u);
+            m = secant(0u);
         } else if (k == 0u) {
-            m = end_slope(gap(0u), gap(1u), secant(page, 0u), secant(page, 1u));
+            m = end_slope(gap(0u), gap(1u), secant(0u), secant(1u));
         } else if (k == knots - 1u) {
-            m = end_slope(gap(knots - 2u), gap(knots - 3u), secant(page, knots - 2u), secant(page, knots - 3u));
+            m = end_slope(gap(knots - 2u), gap(knots - 3u), secant(knots - 2u), secant(knots - 3u));
         } else {
-            precise float d0 = secant(page, k - 1u);
-            precise float d1 = secant(page, k);
+            precise float d0 = secant(k - 1u);
+            precise float d1 = secant(k);
             precise float h0 = gap(k - 1u);
             precise float h1 = gap(k);
             precise float w1 = 2.0 * h1 + h0;
@@ -132,8 +218,8 @@ void main() {
         precise float h10 = (t3 - 2.0 * t2 + t) * h;
         precise float h01 = -2.0 * t3 + 3.0 * t2;
         precise float h11 = (t3 - t2) * h;
-        precise float y0 = knot(page, uint(j));
-        precise float y1 = knot(page, uint(j) + 1u);
+        precise float y0 = knot(uint(j));
+        precise float y1 = knot(uint(j) + 1u);
         precise float m0 = s_slope[j];
         precise float m1 = s_slope[j + 1u];
         precise float value = h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1;
