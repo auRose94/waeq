@@ -529,15 +529,16 @@ def test_a_tensor_the_rust_decoder_cannot_read_is_synthesized_in_python(
 
 RECORD_LOSSLESS = CodecConfig(
     codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
-    bits=4, num_knots=8, page_size=64, curve_record=67,
+    bits=4, num_knots=8, page_size=32, curve_record=67,
 )
 
 
 def _tiny_moe_record_archive(tmp_path: Path, *, num_experts: int = 4) -> Path:
     """The MoE archive whose matrices can carry a curve record: the expert pieces are widened
-    past the `_tiny_moe_checkpoint` sizes so that pages of 64 give each one the 64 pages the
-    record's table needs (a page of a handful of weights is single-signed, and its tails then
-    straddle no zero, so the record refuses it -- as it should)."""
+    past the `_tiny_moe_checkpoint` sizes, and pages of 32 give the smallest matrix of the
+    model (64 x 64) the 128 pages it needs past the 103 where a 67-bit record starts to pay
+    (a page of a handful of weights is single-signed, and its tails then straddle no zero,
+    so the record refuses it -- as it should)."""
     pytest.importorskip("transformers.models.qwen3_moe")
     from transformers import AutoModelForCausalLM, Qwen3MoeConfig
 

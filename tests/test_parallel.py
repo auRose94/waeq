@@ -217,7 +217,9 @@ def test_record_archive_sha256_identical_across_workers(
     tiny_hf_llama_factory,
 ) -> None:
     # the record needs every page's knots before its tables exist, so the two-pass chunked
-    # path must give the blob the whole-tensor path writes, at any worker count
+    # path must give the blob the whole-tensor path writes, at any worker count. page_size 64:
+    # the model's wide matrices hold the 128 pages that clear the 103 where a 67-bit record
+    # starts to pay, so the archive really is a record archive.
     src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
     cfg = CodecConfig(
         codec="hybrid",

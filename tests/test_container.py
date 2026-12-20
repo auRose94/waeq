@@ -195,7 +195,8 @@ def test_container_round_trips_the_curve_record_config_both_ways(tmp_path: Path)
     # not ask for a record keeps the manifest text it always had
     torch.manual_seed(5)
     cfg = CodecConfig(codec="spline_quantile", bits=4, num_knots=8, page_size=128, curve_record=67)
-    w = (torch.randn(80 * 128, dtype=torch.float16) * 0.05)
+    # 200 pages, past the 103 where a 67-bit record and its tables are smaller than the knots
+    w = (torch.randn(200 * 128, dtype=torch.float16) * 0.05)
     blob = encode_tensor("model.layers.0.mlp.down_proj.weight", w, cfg)
     writer = WaeqWriter(codec_config=cfg, model_config={"model_type": "llama", "hidden_size": 128})
     writer.add_blob(blob, kind="tensor")

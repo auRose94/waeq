@@ -48,21 +48,15 @@ def _fmt_bytes(n: int | float) -> str:
     return f"{val:.2f} TB"
 
 
-def _record_blobs(entries):
-    """(meta, array info by name) of every blob, or hybrid basis, that stores a curve record."""
+def _record_metas(entries):
+    """The meta of every blob, or hybrid basis, that stores a curve record."""
     for entry in entries:
         if entry.kind == "trajectory":
-            for k, meta in enumerate(entry.meta.get("sub_metas") or []):
+            for meta in entry.meta.get("sub_metas") or []:
                 if "curve_record" in meta:
-                    prefix = f"basis_{k}."
-                    arrays = {
-                        name[len(prefix):]: info
-                        for name, info in entry.arrays.items()
-                        if name.startswith(prefix)
-                    }
-                    yield meta, arrays
+                    yield meta
         elif "curve_record" in entry.meta:
-            yield entry.meta, entry.arrays
+            yield entry.meta
 
 
 def _curve_record_summary(entries) -> dict | None:
@@ -70,22 +64,25 @@ def _curve_record_summary(entries) -> dict | None:
 
     Each page with a record would have carried eight float16 knots, 16 bytes; it carries
     its record instead, with its share of the tensor's curve table, and what that saves
-    against the float16 knots is what the summary counts.
+    against the float16 knots is what the summary counts. The saving is the format's own
+    arithmetic, `record_bytes`, which keeps the arrays as the container stores them, each
+    padded to eight bytes; only a blob the recordable rule accepted is counted, so every
+    line of it is positive.
     """
+    from waeq.codecs.curve_record import layout_of, record_bytes
+
     widths: set[int] = set()
     curves: set[int] = set()
     pages = 0
     saved = 0
     blobs = 0
-    for meta, arrays in _record_blobs(entries):
+    for meta in _record_metas(entries):
+        layout = layout_of(meta)
         blob_pages = int(meta["num_pages"])
-        record_bytes = sum(int(arrays[name]["length"]) for name in ("knot_records", "curve_templates", "curve_steps"))
-        widths.add(int(meta["curve_record"]))
-        templates = arrays.get("curve_templates")
-        if templates is not None:
-            curves.add(int(templates["shape"][0]))
+        widths.add(layout.width)
+        curves.add(layout.curves)
         pages += blob_pages
-        saved += blob_pages * 16 - record_bytes
+        saved += blob_pages * 16 - record_bytes(blob_pages, layout)
         blobs += 1
     if not blobs:
         return None

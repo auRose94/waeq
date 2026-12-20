@@ -170,7 +170,8 @@ def test_cli_takes_the_curve_record_and_inspect_counts_it(tmp_path: Path, capsys
         build_parser().parse_args(["encode", "a", "b", "--curve-record", "35"])
 
     src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
-    # page_size 64: the tiny model's matrices then hold the 64 pages the record's table needs
+    # page_size 64: the tiny model's wide matrices then hold the 128 pages that clear the 103
+    # where a 67-bit record starts to pay (the narrow k/v projections fall back to their knots)
     common = ["--codec", "hybrid", "--hybrid-sub-codec", "spline_quantile", "--num-knots", "8",
               "--bits", "4", "--page-size", "64", "--device", "cpu", "--quiet"]
     waeq_path = tmp_path / "record.waeq"
