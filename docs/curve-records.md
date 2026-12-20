@@ -1,8 +1,10 @@
-# Page curve records: the plan
+# Page curve records
 
-**Status:** 2026-12-19. The format is fixed here. Nothing is built yet: the phases at the end are
-the work, each a commit on the branch `curve-record` that leaves the suite green and leaves every
-archive that does not ask for a record byte for byte what it is today.
+**Status:** 2026-12-20. Built and measured. The record is in the codecs, the command line, the bit
+plans, the runtime's gating, the compute shaders and the Godot example. Three widths are offered on
+the command line: 67, 73, and 35 since it passed the test set for it. WoEQ's Rust decoder reads
+the record in a later phase; until then the loader keeps a record archive from the module and
+decodes it here. Every archive that does not ask for a record is byte for byte what it was.
 
 ## The idea in one paragraph
 
@@ -14,9 +16,10 @@ RMS) costs 0.04 dB with the weights assigned to the stored curve, and 1.34 dB wi
 the float16 curve kept, because a level that moves takes its cell's boundary with it. So a page's
 record keeps what a curve needs and drops the rest. Its largest knot in float16 is the page's
 scale and one of its two tails. The other tail is a share of it. The six inner knots are one of 64
-curves fitted to the tensor, each with a small difference of its own. That is 67 or 73 bits a page.
+curves fitted to the tensor, each with a small difference of its own. That is 67 or 73 bits a page;
+with a thousand curves and no difference, 35.
 
-## What was measured
+## What the probe measured, before anything was built
 
 A probe outside the repo, on 2026-12-19: five tensors of each of Qwen2.5-1.5B-Instruct,
 Qwen3-0.6B and SmolLM2-360M (L14 `down_proj`, L26 `gate_proj`, L14 `q_proj`, L7 `o_proj` and 4,096
@@ -24,7 +27,7 @@ rows of the embedding), with the encoder's own fit. The curves and the steps wer
 even pages and every page was scored on the odd ones, its weights assigned to the stored curve,
 against the float16 curve of the same pages. The probe's arithmetic was float (float16 steps, a
 tail in 255ths), where the format below rounds the steps to powers of two and the tail to 256ths;
-the benchmark of phase 4 measures the format as specified.
+[what it costs and what it saves](#what-it-costs-and-what-it-saves) measures the format as built.
 
 Tensor SNR in dB against the float16 curve, the mean over the five tensors, at 4, 6 and 8 bits:
 
@@ -164,21 +167,21 @@ chunks on a worker pool give the bytes the whole-tensor path does.
 
 ## The records
 
-| Record | Curves | Bits an inner knot | Bits a page | bits/param at 4-bit coordinates |
-|---|---:|---:|---:|---:|
-| 67 | 64 | 6 | 67 | 4.131 |
-| 73 | 64 | 7 | 73 | 4.143 |
-| 35 | 1024 | 0 | 35 | 4.068 |
+| Record | Curves | Bits an inner knot | Bits a page | bits/param at 4-bit coordinates | Saved on the 1.5B's 4-bit archive |
+|---|---:|---:|---:|---:|---:|
+| 73 | 64 | 7 | 73 | 4.143 | 19.6 MiB |
+| 67 | 64 | 6 | 67 | 4.131 | 21.7 MiB |
+| 35 | 1024 | 0 | 35 | 4.068 | 31.3 MiB |
 
-67 and 73 are offered. 35 is built with them and is not offered until it passes the test in the
-plan.
+All three are offered. 35 was built with the others and held back until it passed the test set
+for it, at the end of [what it costs and what it saves](#what-it-costs-and-what-it-saves).
 
 ## Where it plugs in
 
 - `CodecConfig.curve_record`: 0 for float16 knots (the default), or a record's width. It is in the
   archive's manifest only when it is not 0, so an archive that does not use it keeps the manifest
   it had.
-- `waeq encode --curve-record {67,73}`, and `waeq plan-bits`, whose budget counts the curve at
+- `waeq encode --curve-record {67,73,35}`, and `waeq plan-bits`, whose budget counts the curve at
   record_bits / 512 instead of `CURVE_BITS`.
 - The page codecs: `spline_quantile` on its own and as the page codec of `hybrid`, where every
   basis tensor has the curves of its own pages; and `dct_block` where its curve is the PCHIP one.
@@ -186,33 +189,110 @@ plan.
 - Error compensation: `PageQuantizer` fits the record and takes its levels from the decoded knots,
   so the coordinates GPTQ chooses are against the curve the archive will have.
 - The decoders. This package unpacks the knots and goes on as today. The compute shaders compute
-  a page's knots from its record where they read the float16 knots today. WoEQ's Rust decoder
-  reads the record in a later phase: until then the loader keeps a record archive from the module,
-  which goes by the codec's name and would look for `y_knots`, and decodes it here.
+  a page's knots from its record in `decode_spline_quantile.comp`, where they read the float16
+  knots today, and the Godot example runs the same shader. WoEQ's Rust decoder reads the record
+  in a later phase: until then the loader keeps a record archive from the module, which goes by
+  the codec's name and would look for `y_knots`, and decodes it here.
 
-## The plan
+## What it costs and what it saves
 
-1. The record as pure functions in `waeq/codecs/curve_record.py`: the fit, the packing and the
-   unpacking, the records' widths, with tests for the layout by hand, the exactness of the
-   products, the determinism under thread counts, and the conditions of the fallback.
-2. The codecs: encode and decode, the paths that fit pages in chunks, error compensation's
+`benchmarks/bench_curve_record.py` measures the record as built, through the real codec, and
+writes `results/curve_record_tensors.json` and `results/curve_record_qwen25-1.5b.json`:
+
+```
+python -m benchmarks.bench_curve_record tensors
+python -m benchmarks.bench_curve_record model SRC_DIR OUT_DIR
+```
+
+**Per tensor.** Five tensors of each of three models, at 3 to 8 bits, every page of each, the
+weights assigned to the curve the archive will hold. What a record's curve costs against the
+float16 one, in dB of tensor SNR, the mean over a model's five tensors:
+
+| Record | Qwen2.5-1.5B | Qwen3-0.6B | SmolLM2-360M |
+|---|---|---|---|
+| at 3, 4, 5, 6, 7, 8 bits | | | |
+| 67 | 0.001 / 0.001 / 0.001 / 0.002 / 0.005 / 0.011 | 0.000 / 0.000 / 0.001 / 0.001 / 0.004 / 0.009 | 0.001 / 0.001 / 0.001 / 0.002 / 0.006 / 0.011 |
+| 73 | 0.000 / 0.000 / 0.000 / 0.001 / 0.002 / 0.006 | 0.000 / 0.000 / 0.000 / 0.001 / 0.002 / 0.005 | 0.000 / 0.000 / 0.000 / 0.001 / 0.002 / 0.006 |
+| 35 | 0.033 / 0.067 / 0.091 / 0.076 / 0.072 / 0.060 | 0.025 / 0.052 / 0.074 / 0.064 / 0.065 / 0.056 | 0.023 / 0.045 / 0.059 / 0.050 / 0.053 / 0.047 |
+
+The worst of the fifteen tensors costs 0.024 dB at 67, 0.014 at 73 and 0.115 at 35. No tensor fell
+back to float16 knots. At most 0.22% of pages have a residual that its code clipped, and none at
+35, which codes no residual. The README's yardstick for a change of this kind is +0.45 dB.
+
+**On the whole model.** Qwen2.5-1.5B-Instruct at 3, 4, 5 and 6 bits with nearest rounding and at 4
+and 5 with GPTQ, on the eight passages and 1,006 tokens of the README's evaluation. Each record is
+paired, token by token, against the archive of the same width and method with float16 knots.
+Encodes are at 8 threads, the float16-knot baselines timed apart from the grid with their
+calibration statistics warm; two rows measured at 4 threads say so rather than a ratio.
+
+| Width | Record | Archive | bits/param | Saved against float16 knots | Paired NLL against float16 knots | Encode |
+|---|---:|---:|---:|---:|---|---:|
+| 3 bits | float16 knots | 613.0 MiB | 3.251 | | | 65 s |
+| 3 bits | 73 | 593.5 MiB | 3.145 | 19.6 MiB (3.2%) | +0.000 +/- 0.007 nats | 127 s (2.0x) |
+| 3 bits | 67 | 591.3 MiB | 3.133 | 21.7 MiB (3.5%) | -0.017 +/- 0.009 nats | 129 s (2.0x) |
+| 3 bits | 35 | 581.8 MiB | 3.081 | 31.3 MiB (5.1%) | -0.033 +/- 0.024 nats | 741 s (11.4x) |
+| 4 bits | float16 knots | 797.0 MiB | 4.251 | | | 67 s |
+| 4 bits | 73 | 777.5 MiB | 4.145 | 19.6 MiB (2.5%) | +0.000 +/- 0.005 nats | 125 s (1.9x) |
+| 4 bits | 67 | 775.3 MiB | 4.133 | 21.7 MiB (2.7%) | +0.010 +/- 0.007 nats | 181 s at 4 threads |
+| 4 bits | 35 | 765.8 MiB | 4.081 | 31.3 MiB (3.9%) | +0.010 +/- 0.020 nats | 729 s (10.9x) |
+| 5 bits | float16 knots | 981.0 MiB | 5.251 | | | 89 s |
+| 5 bits | 73 | 961.5 MiB | 5.144 | 19.6 MiB (2.0%) | +0.001 +/- 0.002 nats | 150 s (1.7x) |
+| 5 bits | 67 | 959.3 MiB | 5.133 | 21.7 MiB (2.2%) | +0.003 +/- 0.003 nats | 149 s (1.7x) |
+| 5 bits | 35 | 949.8 MiB | 5.081 | 31.3 MiB (3.2%) | +0.008 +/- 0.012 nats | 756 s (8.5x) |
+| 6 bits | float16 knots | 1165.1 MiB | 6.251 | | | 103 s |
+| 6 bits | 73 | 1145.5 MiB | 6.144 | 19.6 MiB (1.7%) | +0.001 +/- 0.002 nats | 168 s (1.6x) |
+| 6 bits | 67 | 1143.3 MiB | 6.133 | 21.7 MiB (1.9%) | +0.002 +/- 0.003 nats | 171 s (1.7x) |
+| 6 bits | 35 | 1133.8 MiB | 6.081 | 31.3 MiB (2.7%) | +0.010 +/- 0.007 nats | 719 s (7.0x) |
+| 4 bits with GPTQ | float16 knots | 797.0 MiB | 4.251 | | | 443 s |
+| 4 bits with GPTQ | 73 | 777.5 MiB | 4.145 | 19.6 MiB (2.5%) | +0.022 +/- 0.014 nats | 560 s (1.3x) |
+| 4 bits with GPTQ | 67 | 775.3 MiB | 4.133 | 21.7 MiB (2.7%) | -0.015 +/- 0.016 nats | 1358 s at 4 threads |
+| 4 bits with GPTQ | 35 | 765.8 MiB | 4.081 | 31.3 MiB (3.9%) | +0.008 +/- 0.018 nats | 1701 s (3.8x) |
+| 5 bits with GPTQ | float16 knots | 981.0 MiB | 5.251 | | | 496 s |
+| 5 bits with GPTQ | 73 | 961.5 MiB | 5.144 | 19.6 MiB (2.0%) | +0.009 +/- 0.007 nats | 605 s (1.2x) |
+| 5 bits with GPTQ | 67 | 959.3 MiB | 5.133 | 21.7 MiB (2.2%) | -0.006 +/- 0.007 nats | 604 s (1.2x) |
+| 5 bits with GPTQ | 35 | 949.8 MiB | 5.081 | 31.3 MiB (3.2%) | +0.004 +/- 0.010 nats | 1680 s (3.4x) |
+
+- **67 and 73 are within noise of float16 knots at every width**, nearest rounding and GPTQ alike:
+  nothing in the grid reaches two standard errors. With nearest rounding they save 1.7 to 3.5% of
+  an archive, 21.7 and 19.6 MiB on the 1.5B, for 1.6 to 2.0 times the encode; with GPTQ, whose
+  calibration is the same whatever the curve, for 1.2 to 1.3 times.
+- **35 saves half again what 67 does**, 31.3 MiB on the 1.5B, 2.7 to 5.1% of an archive, and
+  pays twice. Its fit over 1,024 curves runs in NumPy, a thread at a time, where 67's and 73's
+  over 64 are cheap: 7 to 11 times the encode with nearest rounding, 3.4 to 3.8 with GPTQ. And a
+  tensor needs as many pages as the record has curves: the 1.5B's `k_proj` and `v_proj`, 384
+  pages each, are under 1,024, so at 35 fifty-six of its 196 page-coded tensors keep their
+  float16 knots, where at 67 and 73 none do.
+- **What the model does not show is not shown to be nothing.** 67 at 4 bits and 35 at 6 bits,
+  both with nearest rounding, each estimate +0.010 nats at 1.5 standard errors; 73 with GPTQ at
+  4 bits, +0.022 at 1.6. At 3 bits every record measures better than float16 knots. Eight
+  passages cannot tell a cost of 0.01 nats, one percent of perplexity, from none, and the
+  per-tensor costs above, measured on every page, are real.
+
+**The test 35 was held for.** The 35-bit record is offered only if, at 4, 5 and 6 bits, its paired
+NLL against the float16-knot archive of the same width is within two standard errors of zero, the
+way the README reads every other difference. It was, at each of the three, and `assemble` runs the
+test again into `_meta.gate_35`. It passed at each of the three: +0.010 +/- 0.020, +0.008 +/- 0.012
+and +0.010 +/- 0.007 nats. Whether 35 costs a hundredth of a nat is a question eight passages
+cannot answer, as the last point above says.
+
+## How it was built
+
+Each phase a commit on the branch `curve-record` that left the suite green.
+
+1. The record as pure functions in `src/waeq/codecs/curve_record.py`: the fit, the packing and the
+   unpacking, the records' widths. `tests/test_curve_record.py` holds it to the layout by hand,
+   to the exactness of the products, to the same bytes under thread counts and chunkings, and to
+   the conditions of the fallback.
+2. A second implementation of the format, written from this document alone:
+   `tests/curve_record_oracle.py`, in exact rational arithmetic. It disagreed with the first on
+   the edges the document had left open, and settled them: the rulings above are the ones both now
+   keep. `tests/data/curve_record_golden.json` holds 211 golden pages with their tables, and
+   `tests/test_curve_record_golden.py` holds the production module to them, knot for knot.
+3. The codecs: encode and decode, the paths that fit pages in chunks, error compensation's
    quantizer, the configuration and the manifest, the command line and the bit plans, and the
    loader keeping the record from the Rust module.
-3. The shaders and the Godot example.
-4. `benchmarks/bench_curve_record.py`: every record against float16 knots, per tensor and on the
-   whole of Qwen2.5-1.5B-Instruct, at 3, 4, 5 and 6 bits with nearest rounding and at 4 and 5
-   with GPTQ. Its results go to `results/`, and a table of the records goes in the README with
-   what each saves and what each costs.
-5. WoEQ, when its FP8 output dtypes have landed.
-
-**The 35-bit record is offered (`--curve-record 35`, and a row in the README) only if, at 4, 5 and
-6 bits, its paired NLL against the float16-knot archive of the same width is within two standard
-errors of zero** on the benchmark's eight passages, the way the README reads every other
-difference. Otherwise it stays built and unoffered, and the README says what it measured.
-
-## What the metrics give someone choosing
-
-For each record and width: bits a parameter and the archive's size; the tensor SNR against
-float16 knots; the paired NLL against float16 knots with its standard error, the perplexity, the
-logit cosine and the top-1 agreement against the source; the time to encode; and which decoders
-read it.
+4. The compute shaders and the Godot example: the third implementation of the decoder, held to
+   the same golden pages in `tests/test_shader.py`, to a record the real codec encoded, and to
+   torch through a model whose every matrix takes records, on every Vulkan device the host opens.
+5. `benchmarks/bench_curve_record.py` and its results, the numbers of the section before this one.
+6. WoEQ, when its FP8 output dtypes have landed.

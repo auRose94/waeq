@@ -98,6 +98,11 @@ model whose every layer is a linear attention, or one whose linear attention's c
 a bias. A single tensor is
 `waeq.shader.decode.decode(device, blob)`.
 
+An archive encoded with `--curve-record` ([`docs/curve-records.md`](../docs/curve-records.md))
+runs as it is: a `spline_quantile` page's curve is a 35-, 67- or 73-bit record in place of its
+float16 knots, and `decode_spline_quantile` computes the knots from it first, to the bit the
+Python decoders give, so nothing else in a step changes.
+
 A linear-attention layer keeps two states a layer, and they are what a prompt starts from empty:
 the convolution's last inputs, a channel's four, and the rule's, a head's matrix. `reset` empties
 them and the cache needs no emptying, its positions saying what was never written. So a prompt is
