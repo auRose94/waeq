@@ -559,14 +559,25 @@ def test_the_arrays_round_trip_through_bytes_and_the_meta_says_the_layout() -> N
     assert torch.equal(back_tables.steps, tables.steps)
     with pytest.raises(ValueError, match="no record"):
         tables_of({}, {})
-    with pytest.raises(ValueError, match="templates must be"):
-        tables_of(
-            {
-                "curve_templates": torch.zeros((32, 6), dtype=torch.int16),
-                "curve_steps": torch.zeros(6, dtype=torch.uint8),
-            },
-            {"curve_record": 67},
-        )
+    # a trimmed table below the layout's index space loads as it comes; a count that is not
+    # a power of two, or past the index space, does not
+    trimmed = tables_of(
+        {
+            "curve_templates": torch.zeros((32, 6), dtype=torch.int16),
+            "curve_steps": torch.zeros(6, dtype=torch.uint8),
+        },
+        {"curve_record": 67},
+    )
+    assert trimmed.templates.shape == (32, 6)
+    for bad_rows in ((33, 6), (128, 6)):
+        with pytest.raises(ValueError, match="templates must be"):
+            tables_of(
+                {
+                    "curve_templates": torch.zeros(bad_rows, dtype=torch.int16),
+                    "curve_steps": torch.zeros(6, dtype=torch.uint8),
+                },
+                {"curve_record": 67},
+            )
     # the records the arrays carry unpack to the knots the codec stored
     back = unpack_curve_records(
         bytes_to_tensor(*arrays["knot_records"]), 64, back_tables, layout_of({"curve_record": 67})

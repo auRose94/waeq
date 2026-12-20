@@ -224,11 +224,24 @@ def _curve_bits(layout: RecordLayout) -> int:
 
 
 def _checked_tables(tables: CurveTables, layout: RecordLayout) -> tuple[torch.Tensor, torch.Tensor]:
-    """The tables as contiguous CPU tensors, or what a layout's tables must look like."""
+    """The tables as contiguous CPU tensors, checked against the layout they serve.
+
+    An archive stores exactly the layout's curves; a trimmed table (a power of two of
+    rows under the layout's index space, as the golden vectors hold) is taken as it
+    comes, since a decoder checks nothing.
+    """
     templates, steps = tables.templates, tables.steps
-    if templates.ndim != 2 or tuple(templates.shape) != (layout.curves, _INNER_KNOTS) or templates.dtype != torch.int16:
+    rows = int(templates.shape[0]) if templates.ndim == 2 else -1
+    if (
+        templates.ndim != 2
+        or tuple(templates.shape) != (rows, _INNER_KNOTS)
+        or templates.dtype != torch.int16
+        or rows < 1
+        or rows > layout.curves
+        or rows & (rows - 1) != 0
+    ):
         raise ValueError(
-            f"templates must be int16 ({layout.curves}, {_INNER_KNOTS}), "
+            f"templates must be int16 (curves, {_INNER_KNOTS}) for at most {layout.curves} curves, "
             f"got {tuple(templates.shape)} {templates.dtype}"
         )
     if steps.ndim != 1 or tuple(steps.shape) != (_INNER_KNOTS,) or steps.dtype != torch.uint8:
@@ -517,4 +530,7 @@ def _decoded_knots(
         knots32[start:stop, 0] = torch.where(end != 0, other, held)
         knots32[start:stop, 1:7] = inner
         knots32[start:stop, 7] = torch.where(end != 0, held, other)
-    return knots32, knots32.to(torch.float16)
+    # A knot that is zero is +0, the pattern 0x0000, whatever the maximum made of the two
+    # zeros: -M with M = 0 and a negative template times M = 0 both make -0.0, and x + 0.0
+    # turns a -0.0 into a +0.0 and changes no other value.
+    return knots32, knots32.to(torch.float16) + 0.0
