@@ -3,8 +3,8 @@
 `waeq.codecs.curve_record` is the production implementation of docs/curve-records.md; the oracle
 (tests/curve_record_oracle.py) is a second, independent one, and
 tests/data/curve_record_golden.json holds the vectors both must agree on. The production module
-is imported inside each test: while it has not landed these fail at the import, and the oracle's
-own suite in test_curve_record_oracle.py runs without it.
+is imported inside each test, so a failure names its cross-check, and the oracle's own suite in
+test_curve_record_oracle.py stands on its own.
 """
 from __future__ import annotations
 
@@ -30,7 +30,8 @@ def _oracle_layout(case: dict) -> oracle.RecordLayout:
 
 def _bits_of(tensor) -> list[list[int]]:
     """The float16 bit patterns of a (pages, 8) tensor, unsigned, one row a page."""
-    flat = tensor.contiguous().view(torch.int16).to(torch.int32).bitwise_and(0xFFFF).tolist()
+    flat = (tensor.contiguous().view(torch.int16).to(torch.int32).bitwise_and(0xFFFF)
+            .reshape(-1).tolist())
     return [flat[i:i + 8] for i in range(0, len(flat), 8)]
 
 
@@ -97,25 +98,34 @@ def test_pack_and_unpack_agree_with_the_oracle_on_random_pages() -> None:
 
 
 def test_pack_reproduces_the_oracle_bytes_for_hand_chosen_fields() -> None:
-    # every page here decodes to knots the running maximum leaves alone and every inner product
-    # is exact in float16, so the fields an encoder derives from the knots are the fields below,
-    # and its bytes must be the oracle's. The bit rows were worked out by hand; they are
-    # asserted so the oracle's own reading is checked against them too.
+    # every page here decodes to knots an encoder can read its fields back from and every
+    # inner product is exact in float16, so the fields an encoder derives from the knots are
+    # the fields below, and its bytes must be the oracle's. The bit rows were worked out by
+    # hand; they are asserted so the oracle's own reading is checked against them too. The
+    # tables hold exactly the layout's curves, as an archive has them.
     from waeq.codecs.curve_record import CurveTables, RecordLayout, pack_curve_records
     cases = []
-    templates67 = [(0,) * 6] * 8
-    templates67[3] = (-1984, -992, 0, 992, 1500, 1984)
-    templates67[7] = (128, 256, 512, 1024, 1500, 1984)
-    fields67 = [oracle.PageFields(15360, 0, 255, 3, (-64, -32, 0, 31, 47, 63)),
-                oracle.PageFields(15360, 1, 1, 7, (-64, 0, 0, 0, 0, 63)),
-                oracle.PageFields(0, 0, 0, 0, (0,) * 6),  # a page of all zeros: a record of zeros
-                oracle.PageFields(15360, 1, 0, 0, (0,) * 6)]
-    bits67 = [[48128, 47104, 46080, 0, 13310, 13835, 14335, 15352],
-              [39936, 9216, 11264, 12288, 13312, 13788, 14335, 15360],
-              [0] * 8,
-              [0, 0, 0, 0, 0, 0, 0, 15360]]
+    templates67 = [(0,) * 6] * 64
+    templates67[3] = (-1024, -512, 1024, 1023, 512, 1024)
+    templates67[7] = (-2048, -1024, -512, -256, -128, -64)
+    fields67 = [
+        # end 0, a tail of 255: the maximum clamps the fifth and sixth knots, and the
+        # residuals the encoder derives from the clamped knots clip back to the ones below
+        oracle.PageFields(15360, 0, 255, 3, (-32, -32, 31, 31, 31, 31)),
+        oracle.PageFields(15360, 0, 0, 7, (0,) * 6),  # end 0, a tail of 0: the first knot is -M
+        oracle.PageFields(15360, 1, 255, 0, (0,) * 6),  # end 1, a tail of 255
+        oracle.PageFields(15360, 1, 0, 0, (0,) * 6),  # end 1, a tail of 0
+        oracle.PageFields(0, 0, 0, 0, (0,) * 6),  # a page of all zeros: a record of zeros
+    ]
+    bits67 = [
+        [48128, 46112, 45120, 13343, 13343, 13343, 13343, 15352],
+        [48128, 47104, 46080, 45056, 44032, 43008, 41984, 0],
+        [48120, 0, 0, 0, 0, 0, 0, 15360],
+        [0, 0, 0, 0, 0, 0, 0, 15360],
+        [0] * 8,
+    ]
     cases.append((oracle.RecordLayout(67, 64, 6), templates67, fields67, bits67))
-    templates73 = [(0,) * 6] * 4
+    templates73 = [(0,) * 6] * 64
     templates73[2] = (-1984, -992, 0, 992, 1500, 1984)
     fields73 = [oracle.PageFields(15360, 0, 255, 2, (-64, -32, 0, 63, 47, 63))]
     bits73 = [[48128, 47104, 46080, 0, 13343, 13835, 14335, 15352]]

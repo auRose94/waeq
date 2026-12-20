@@ -245,8 +245,9 @@ def page_knots(fields: PageFields, tables: CurveTables) -> tuple[tuple[int, ...]
 
     Returns the float16 bit patterns and, alongside them, the exact values they are rounded
     from: the products of the spec, exact in float32, after the running maximum the decoder
-    takes. A knot the maximum clamped holds the product that clamped it. Nothing here makes a
-    minus zero: a knot of no magnitude is plus zero, pattern 0.
+    takes. A knot the maximum clamped holds the product that clamped it. A knot that is zero,
+    or too small for a float16, is plus zero, pattern 0, whichever sign its product had: a
+    knot of no magnitude never reads 0x8000.
     """
     if len(tables.steps) != 6:
         raise ValueError(f"six step exponents are needed, got {len(tables.steps)}")
@@ -269,8 +270,13 @@ def page_knots(fields: PageFields, tables: CurveTables) -> tuple[tuple[int, ...]
     for value in exact:
         top = value if top is None or value > top else top
         running.append(top)
-    bits = tuple(float16_round_bits(value) for value in running)
-    return bits, tuple(running)
+    bits: list[int] = []
+    for value in running:
+        pattern = float16_round_bits(value)
+        # IEEE rounds a product under half of one unit to a minus zero when it was negative;
+        # the record says a knot that is zero is plus zero, 0x0000, whichever way it got there
+        bits.append(0 if pattern == 0x8000 else pattern)
+    return tuple(bits), tuple(running)
 
 
 def decode_page_knots(records: bytes | bytearray, num_pages: int, tables: CurveTables,
