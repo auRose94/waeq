@@ -46,7 +46,7 @@ def test_end_zero_and_one_with_a_tail_of_zero() -> None:
         fields = _fields(15360, end, 0, 0, (0,) * 6)
         bits, exact = oracle.page_knots(fields, tables)
         assert bits[0] == knot0 and bits[7] == knot7 and all(bit == 0 for bit in bits[1:7])
-        assert bits[1] == 0  # the +0 of tail 0, pattern 0
+        # the knot of a tail of zero is the plus zero, pattern 0: knot7 when end, knot0 when not
         assert exact[0] == (-1 if end == 0 else 0) and exact[7] == (0 if end == 0 else 1)
     assert oracle.encode_page_records([_fields(15360, 0, 0, 0, (0,) * 6)], L67) == bytes(
         [0x00, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])

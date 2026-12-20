@@ -251,7 +251,7 @@ def page_knots(fields: PageFields, tables: CurveTables) -> tuple[tuple[int, ...]
     if len(tables.steps) != 6:
         raise ValueError(f"six step exponents are needed, got {len(tables.steps)}")
     if not 0 <= fields.curve < len(tables.templates):
-        raise ValueError(f"curve {fields.curve} is not one of the {len(tables.templates)} the tables hold")
+        raise ValueError(f"curve {fields.curve} is not among the {len(tables.templates)} curves the tables hold")
     if len(fields.residuals) != 6:
         raise ValueError(f"six residuals are needed, got {len(fields.residuals)}")
     row = tables.templates[fields.curve]
@@ -367,7 +367,7 @@ def _golden_case(name: str, layout: RecordLayout, steps: tuple[int, ...], num_ra
 
 
 def build_golden_document() -> dict:
-    """The golden vectors: three cases over the three layouts, 210 pages in all."""
+    """The golden vectors: three cases over the three layouts, 211 pages in all."""
     rng = random.Random(20261219)
     return {
         "note": "Golden vectors for the page curve record of docs/curve-records.md: with the "
