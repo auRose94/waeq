@@ -645,9 +645,10 @@ def _add_codec_arguments(parser: argparse.ArgumentParser, *, default_sub_codec: 
     parser.add_argument("--lloyd-iters", type=int, default=10)
     parser.add_argument("--curve-record", type=int, choices=OFFERED, default=0,
                         help="spline_quantile pages, and dct_block's PCHIP ones: store each page's curve as a "
-                             "67- or 73-bit record instead of float16 knots, saving 61 or 55 bits a page of 512 "
-                             "weights (about 2.7%% or 2.5%% of a 4-bit archive) for under 0.015 dB of tensor SNR "
-                             "at 3 to 8 bits")
+                             "67-, 73- or 35-bit record instead of float16 knots: 61, 55 or 93 bits less a page of "
+                             "512 weights, 1.7 to 3.5%% of an archive for 67 and 73 and 2.7 to 5.1%% for 35, for "
+                             "under 0.025 dB of tensor SNR at 67 and 73 and 0.02 to 0.12 dB at 35, whose encode "
+                             "takes 7 to 11 times as long (docs/curve-records.md)")
     parser.add_argument("--compensate", choices=COMPENSATION_MODES, default="none",
                         help="choose each weight's level from its layer's input statistics: "
                              "gptq (column-wise error feedback) or imatrix (importance-weighted codebooks)")

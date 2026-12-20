@@ -53,7 +53,11 @@ LAYOUTS: dict[int, RecordLayout] = {
     73: RecordLayout(width=73, curves=64, inner_bits=7),
     35: RecordLayout(width=35, curves=1024, inner_bits=0),
 }
-OFFERED: tuple[int, ...] = (67, 73)
+
+# The widths the command line offers. 35 joined 67 and 73 on 2026-12-20, when the benchmark of
+# docs/curve-records.md found its paired NLL against float16 knots within two standard errors of
+# zero at 4, 5 and 6 bits on Qwen2.5-1.5B-Instruct.
+OFFERED: tuple[int, ...] = (67, 73, 35)
 
 
 @dataclass(frozen=True)

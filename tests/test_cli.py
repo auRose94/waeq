@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from waeq.cli import _codec_config, build_parser, main as cli_main
+from waeq.codecs.curve_record import OFFERED
 from waeq.container import WaeqReader
 
 
@@ -165,9 +166,11 @@ def test_cli_takes_the_curve_record_and_inspect_counts_it(tmp_path: Path, capsys
     args = build_parser().parse_args(["encode", "a", "b", "--curve-record", "67"])
     assert (args.curve_record, _codec_config(args).curve_record) == (67, 67)
     assert build_parser().parse_args(["encode", "a", "b"]).curve_record == 0
-    # 35 is built but not offered on the command line
+    # every record the benchmark measured is offered, and no other width is
+    for width in OFFERED:
+        assert build_parser().parse_args(["encode", "a", "b", "--curve-record", str(width)]).curve_record == width
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["encode", "a", "b", "--curve-record", "35"])
+        build_parser().parse_args(["encode", "a", "b", "--curve-record", "68"])
 
     src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
     # page_size 64: the tiny model's wide matrices then hold the 128 pages that clear the 103

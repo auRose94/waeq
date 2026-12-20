@@ -117,7 +117,7 @@ def _snr_db(truth: torch.Tensor, back: torch.Tensor) -> float:
 # ---------------------------------------------------------------------------
 
 def test_the_layouts_hold_their_numbers() -> None:
-    assert OFFERED == (67, 73)
+    assert OFFERED == (67, 73, 35)
     for width, (curves, inner) in {67: (64, 6), 73: (64, 7), 35: (1024, 0)}.items():
         layout = _layout(width)
         assert (layout.width, layout.curves, layout.inner_bits) == (width, curves, inner)
