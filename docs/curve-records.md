@@ -82,7 +82,7 @@ A record's fields, least significant bit first, in the bitstream `pack_bits` wri
 
 | Field | Bits | Holds |
 |---|---:|---|
-| `maximum` | 16 | the float16 bits of M, the larger in magnitude of the page's two tail knots (the first and the last); 0 for a page of all zeros, whose record is zeros |
+| `maximum` | 16 | the float16 bits of M, the larger in magnitude of the page's two tail knots (the first and the last); 0 for a page whose M is 0, whose record is zeros |
 | `end` | 1 | 1 when the last knot is that end, 0 when the first is; two tails equal in magnitude give 1 |
 | `tail` | 8 | t, the other tail's magnitude as a share of M |
 | `curve` | log2(curves) | the index of the page's curve |
@@ -106,8 +106,10 @@ They are monotone unless a residual was clipped.
 
 Three things a decoder in another language needs to know:
 
-- A knot that is zero is +0, the pattern 0x0000, whatever the maximum made of the two zeros. So
-  a page of all zeros has eight knots of 0x0000.
+- A knot that is zero is +0, the pattern 0x0000, whichever way it got there: it was zero, or too
+  small for float16, and whatever the maximum made of the two zeros. A decoder sees to that
+  after the running maximum, so no comparison of a -0 with a +0 is left to it. A page whose M is
+  0 has eight knots of 0x0000.
 - A rounding to even is monotone, so a decoder may round each product before the running maximum
   instead; the bits are the same.
 - The last byte's spare bits are zero from the encoder, and no decoder reads them.
@@ -117,15 +119,16 @@ beyond 4095 or a residual outside its code; a record it did not write decodes to
 formulas give.
 
 A record is used for a blob only when the fit gives eight knots and at least eight levels (3 to 8
-bits), the blob has as many pages as there are curves, and every page's first knot is at most 0
-and its last at least 0. Anywhere else the blob keeps `y_knots` and has no `curve_record`.
+bits), the blob has at least as many pages as there are curves, and every knot is finite with
+every page's first at most 0 and its last at least 0. Anywhere else the blob keeps `y_knots` and
+has no `curve_record`.
 
 ## Encoding a tensor
 
 1. The fit of today gives the float16 knots of every page, (pages, 8).
 2. The sample: every page when there are at most 16,384, else the 16,384 pages at indices
-   floor(i * pages / 16384). Pages of all zeros are left out of it. For each, n_k = knot_k / M for
-   the six inner knots, in float64.
+   floor(i * pages / 16384). Pages whose M is 0 are left out of it. For each, n_k = knot_k / M
+   for the six inner knots, in float64.
 3. The curves: Lloyd's algorithm over the sample, as many curves as the record has.
    - The first curve is the point nearest the sample's mean; each next one is the point farthest
      from the curves so far, squared distance over the six knots, ties to the lowest index.
@@ -137,14 +140,15 @@ and its last at least 0. Anywhere else the blob keeps `y_knots` and has no `curv
      result does not depend on a language, a thread count or an order of summation.
 4. The steps: for each inner knot k, r_k is the 99.9th percentile of |n_k - curve_k| over the
    sample (`numpy.quantile`, linear), and with inner_bits > 0
-   s_k = floor(log2((2^(inner_bits-1) - 1) / r_k)), kept to 0..12 and 12 when r_k is 0; with
+   s_k = floor(log2((2^(inner_bits-1) - 1) / r_k)), kept to 0..12 and 12 when r_k is 0 (the
+   exponent read as `math.frexp` gives it, so no logarithm's last bit moves it); with
    inner_bits = 0, s_k is 12. A curve is rounded to its knots' steps:
    templates[c][k] = round_half_even(curve_k * 2^s_k), kept within + or - 4095.
 5. The records, for every page of the tensor: its curve is the nearest by the same distance to the
    curves as rounded; `residual_k` is
    round_half_even((knot_k / M - templates[c][k] * 2^-s_k) * 2^s_k), clipped to the code's range;
    `maximum`, `end` and `tail` are as the table says, with t = round_half_even(256 * |tail| / M),
-   at most 255. A page of all zeros has a record of zeros.
+   at most 255. A page whose M is 0 has a record of zeros.
 6. The encoder unpacks what it packed, and the weights take their coordinates against the levels
    of those knots: the float32 evaluation of the float16 knots, as the decoder gives them.
 
