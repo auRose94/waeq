@@ -48,7 +48,8 @@ jobs:
       - name: Point the loader at Mesa's software Vulkan, lavapipe
         # The shader tests run on every device there is, and skip themselves where there is
         # none, which is what the job above does without this. The manifest's name differs
-        # with the release: lvp_icd.x86_64.json on 24.04, lvp_icd.json on 26.04.
+        # with the packaging: lvp_icd.x86_64.json from Mesa's own build, lvp_icd.json in
+        # Debian's and Ubuntu's packages.
         run: |
           icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 \( -name 'lvp_icd.x86_64.json' -o -name 'lvp_icd.json' \) | sort | head -n 1)
           if [ -z "$icd" ]; then
