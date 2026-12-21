@@ -59,6 +59,14 @@ def _should_passthrough(name: str, shape: tuple[int, ...], config: CodecConfig) 
         return True
     if config.keep_embeddings_fp16 and is_embedding_or_head(name):
         return True
+    if config.keep_small_fp16:
+        # a tensor this small is a rule and not a mass of weights: what it decides is not
+        # averaged over its many entries, so it is kept as it is
+        held = 1
+        for extent in shape:
+            held *= int(extent)
+        if held <= config.keep_small_fp16:
+            return True
     return False
 
 

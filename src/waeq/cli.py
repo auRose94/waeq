@@ -133,6 +133,7 @@ def _codec_config(args: argparse.Namespace) -> CodecConfig:
         gptq_damp=getattr(args, "gptq_damp", 0.01),
         gptq_act_order=getattr(args, "act_order", False),
         curve_record=getattr(args, "curve_record", 0),
+        keep_small_fp16=getattr(args, "keep_small_fp16", 0),
         calibration_samples=getattr(args, "calib_samples", 8),
         calibration_length=getattr(args, "calib_length", 1024),
         calibration_seed=getattr(args, "calib_seed", 0),
@@ -687,6 +688,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_calibration_arguments(p_enc)
     p_enc.add_argument("--quantize-1d", action="store_true")
     p_enc.add_argument("--keep-embeddings-fp16", action="store_true")
+    p_enc.add_argument("--keep-small-fp16", type=int, default=0, metavar="N",
+                       help="store tensors of at most N weights losslessly in fp16, as the 1D ones are")
     p_enc.add_argument("--no-tokenizer", action="store_true")
     p_enc.add_argument("--skip-metrics", action="store_true")
     p_enc.add_argument("--workers", type=int, default=1,
