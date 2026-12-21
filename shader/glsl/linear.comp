@@ -56,7 +56,8 @@
 // when the thread's page changes and read as the level each coordinate chooses: worth where a
 // step's eight weights lie in one page of four bits that holds eight weights or more and the row
 // begins at a multiple of eight weights, and the reads are what they were everywhere else, the
-// pair's page its own where a row begins inside a word of coordinates.
+// pair's page its own where a row begins inside a word of coordinates. With BFE, the narrow
+// build takes a pair's two coordinates by the one instruction a bitfield extract is.
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows of x
 layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
@@ -290,10 +291,17 @@ uint pair_of_words(uint w0, uint c0, uint w1, uint c1) {
 #endif
 
 #if defined(PAGES) && defined(P_BITS)
-// A pair's two coordinates out of the one word they fill, by shifts of constants.
+// A pair's two coordinates out of the one word they fill, by shifts of constants; where BFE is
+// defined, by the one instruction a bitfield extract is, where the shift and the mask were two.
+#ifdef BFE
+#define STEP_COORDS(window, p) \
+    uint c0 = bitfieldExtract(window.x, int(8u * (p)), 4); \
+    uint c1 = bitfieldExtract(window.x, int(8u * (p)) + 4, 4);
+#else
 #define STEP_COORDS(window, p) \
     uint c0 = (window.x >> (8u * (p))) & 15u; \
     uint c1 = (window.x >> (8u * (p) + 4u)) & 15u;
+#endif
 
 // A lane's eight weights over pages built for four bits a coordinate: the pair `p`'s two
 // coordinates are shifts by constants of the one word `held` is, and no window is moved on. The

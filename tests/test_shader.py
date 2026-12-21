@@ -1338,11 +1338,13 @@ def test_a_slot_s_pages_are_the_ones_its_slot_chose(device, rows: int, hidden: i
 
 
 # the builds of the token's page kernel, each held to `linear_pages`, to the bit: ask, then use;
-# the levels of a lane's page in shared memory; both together; and the narrow builds of the same.
-# The narrow ones read pages of four bits and 512 alone, as `linear_pages4` does
+# the levels of a lane's page in shared memory; both together; the narrow builds of the same; and
+# the narrow build's coordinates by bitfield extract. The narrow ones read pages of four bits and
+# 512 alone, as `linear_pages4` does
 VARIANT_KERNELS = [
     ("linear_pages_ask", False), ("linear_pages_a8", False), ("linear_pages_held", False), ("linear_pages_held_ask", False),
     ("linear_pages4_ask", True), ("linear_pages4_a8", True), ("linear_pages4_held", True), ("linear_pages4_held_ask", True),
+    ("linear_pages4_bfe", True),
 ]
 
 # the routed experts' gate (inputs 4096, 2048 rows) and their down (inputs 2048, 4096 rows) on
