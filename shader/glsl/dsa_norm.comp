@@ -1,0 +1,62 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// LayerNorm over a row: the DSA indexer normalises its keys this way, with a gain and a bias of
+// their own and an epsilon of their own, where the layer's other norms are RMS. One workgroup
+// takes a row and sums it in a fixed order: each thread over its share, then a tree. The mean is
+// taken out and the variance is the mean of the squared deviations from it; the division by the
+// root is exact_div, as rmsnorm's reciprocal is.
+//
+// The rows land in the keys the cache keeps, at the position the cache's count says, so a
+// recorded batch writes a later token's keys where that token's count puts them.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;
+layout(std430, binding = 1) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
+layout(std430, binding = 2) readonly buffer Input { float values[]; } x;
+layout(std430, binding = 3) readonly buffer Gain { uint words[]; } gain;  // float16, one a unit
+layout(std430, binding = 4) readonly buffer Bias { uint words[]; } bias;  // float16, one a unit
+layout(std430, binding = 5) buffer Keys { float values[]; } keys;  // [position][width], bound at this layer's
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint stride;      // floats from one row of x to the next
+    uint out_stride;  // floats from one position of the cache to the next
+    uint eps_bits;  // the epsilon, as the bits of a float
+};
+
+shared float s_sum[64];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationIndex;
+    float total = 0.0;
+    for (uint i = tid; i < width; i += 64u) total += x.values[m * stride + i];
+    s_sum[tid] = total;
+    for (uint reduce = 32u; reduce > 0u; reduce >>= 1u) {
+        barrier();
+        if (tid < reduce) s_sum[tid] += s_sum[tid + reduce];
+    }
+    barrier();
+    float mean = s_sum[0] / float(width);
+    barrier();  // every thread has the mean before a slot is written over
+    total = 0.0;
+    for (uint i = tid; i < width; i += 64u) {
+        float d = x.values[m * stride + i] - mean;
+        total += d * d;
+    }
+    s_sum[tid] = total;
+    for (uint reduce = 32u; reduce > 0u; reduce >>= 1u) {
+        barrier();
+        if (tid < reduce) s_sum[tid] += s_sum[tid + reduce];
+    }
+    barrier();
+    float root = sqrt(s_sum[0] / float(width) + uintBitsToFloat(eps_bits));
+    uint at = (state.values[0] + m) * out_stride;
+    for (uint i = tid; i < width; i += 64u) {
+        float hat = exact_div(x.values[m * stride + i] - mean, root);
+        keys.values[at + i] = hat * half_of(gain.words[i >> 1u], i & 1u) + half_of(bias.words[i >> 1u], i & 1u);
+    }
+}

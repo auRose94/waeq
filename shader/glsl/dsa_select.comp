@@ -1,0 +1,74 @@
+#version 450
+
+// The selection: a row's budget of the best groups by score, each expanded into the kpool
+// positions it stands for, and then the kpool - 1 positions of the group the sequence has not
+// filled yet, which are taken whatever they score when the model always selects the tail. One
+// workgroup takes a row. A group the row's query may not see is never picked, and a picked one
+// is struck from the scores so the next pick finds another; ties go to the lowest group. The
+// slots nothing fills are -1, which the attention skips.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) buffer Scores { float values[]; } scores;  // [row][g_stride], struck where picked
+layout(std430, binding = 2) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
+layout(std430, binding = 3) buffer Indices { int values[]; } indices;  // [row][out_stride], a position or -1
+
+layout(push_constant) uniform Push {
+    uint kpool;  // the tokens of a group
+    uint budget;  // the groups a row selects: index_topk / kpool
+    uint g_stride;  // floats from one row of scores to the next
+    uint out_stride;  // the indices a row holds: budget * kpool, the tail's after them
+    uint tail;  // 1: the unfinished group's positions are selected whatever their score
+};
+
+shared float s_val[64];
+shared uint s_ix[64];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint rows = params.values[1];
+    if (m >= rows) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint count = state.values[0];
+    uint total = (count + rows) / kpool;  // the groups that are pooled
+    uint complete = (count + m + 1u) / kpool;  // the groups this row's query may see
+    for (uint pick = 0u; pick < budget; pick++) {
+        float best = -uintBitsToFloat(0x7F800000u);
+        uint at = 0u;
+        for (uint g = tid; g < total; g += 64u) {
+            if (g >= complete) continue;
+            float v = scores.values[m * g_stride + g];
+            if (v > best) {
+                best = v;
+                at = g;
+            }
+        }
+        s_val[tid] = best;
+        s_ix[tid] = at;
+        for (uint reduce = 32u; reduce > 0u; reduce >>= 1u) {
+            barrier();
+            if (tid < reduce && s_val[tid + reduce] > s_val[tid]) {
+                s_val[tid] = s_val[tid + reduce];
+                s_ix[tid] = s_ix[tid + reduce];
+            }
+        }
+        barrier();
+        if (tid == 0u) {
+            if (s_val[0] == -uintBitsToFloat(0x7F800000u)) {
+                // every group left is one the query may not see: the slot stands empty
+                for (uint w = 0u; w < kpool; w++) indices.values[m * out_stride + pick * kpool + w] = -1;
+            } else {
+                for (uint w = 0u; w < kpool; w++) indices.values[m * out_stride + pick * kpool + w] = int(s_ix[0] * kpool + w);
+                scores.values[m * g_stride + s_ix[0]] = -uintBitsToFloat(0x7F800000u);  // struck, for the next pick
+            }
+        }
+        barrier();  // the strike and the indices stand before the next pick reads
+    }
+    if (tail != 0u) {
+        for (uint w = tid; w < kpool - 1u; w += 64u) {
+            uint rank = complete * kpool + w;
+            indices.values[m * out_stride + budget * kpool + w] = rank < count + m + 1u ? int(rank) : -1;
+        }
+    }
+}
