@@ -4,18 +4,21 @@
 // The row's positions come from the indices, -1 where nothing was selected, and only those are
 // scored, shared under the softmax, and summed with their values. The scores go to a scratch
 // row of their own and are taken twice there, the largest first and then the sum of the
-// exponentials, as attention.comp takes them. The last thing the batch does is advance the
-// cache's count of positions, which the selection of the next step reads.
+// exponentials, as attention.comp takes them. A chunk's own keys and values are still where
+// their matrix left them, and a position before the count is read from the cache. The count is
+// not advanced here: a workgroup that wrote it would race the ones still reading it, and the
+// advance is a dispatch of its own (dsa_advance.comp).
 
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
 layout(std430, binding = 1) readonly buffer Queries { float values[]; } q;  // [row][heads * qk_dim]
 layout(std430, binding = 2) readonly buffer Cache { float values[]; } cache;  // [position][heads * (qk_dim + v_dim)], bound at this layer's
-layout(std430, binding = 3) readonly buffer Indices { int values[]; } indices;  // [row][stride], a position or -1
-layout(std430, binding = 4) buffer Scores { float values[]; } scores;  // [row][heads][stride]
-layout(std430, binding = 5) buffer Output { float values[]; } attn;  // [row][heads * v_dim]
-layout(std430, binding = 6) buffer State { uint values[]; } state;  // [0] the cache's count of positions
+layout(std430, binding = 3) readonly buffer NewKV { float values[]; } new_kv;  // [row][heads * (qk_dim + v_dim)], where the matrix left them
+layout(std430, binding = 4) readonly buffer Indices { int values[]; } indices;  // [row][stride], a position or -1
+layout(std430, binding = 5) buffer Scores { float values[]; } scores;  // [row][heads][stride]
+layout(std430, binding = 6) buffer Output { float values[]; } attn;  // [row][heads * v_dim]
+layout(std430, binding = 7) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
 
 layout(push_constant) uniform Push {
     uint heads;
@@ -51,12 +54,22 @@ void reduce_sum() {
     barrier();
 }
 
+// A selected position's key and value: the cache's before the count, this chunk's own after it.
+float key_of(uint ind, uint d, uint count, uint k0) {
+    return ind < count ? cache.values[ind * kv_stride + k0 + d] : new_kv.values[(ind - count) * kv_stride + k0 + d];
+}
+
+float value_of(uint ind, uint d, uint count, uint k0) {
+    return ind < count ? cache.values[ind * kv_stride + k0 + qk_dim + d] : new_kv.values[(ind - count) * kv_stride + k0 + qk_dim + d];
+}
+
 void main() {
     uint head = gl_WorkGroupID.x;
     uint m = gl_WorkGroupID.y;
     uint rows = params.values[1];
     if (m >= rows) return;
     uint tid = gl_LocalInvocationIndex;
+    uint count = state.values[0];
     uint at = m * stride;
     uint q0 = m * heads * qk_dim + head * qk_dim;
     uint k0 = head * (qk_dim + v_dim);
@@ -68,8 +81,7 @@ void main() {
         int ind = indices.values[at + j];
         float dot = 0.0;
         if (ind >= 0) {
-            uint base = uint(ind) * kv_stride + k0;
-            for (uint d = 0u; d < qk_dim; d++) dot += q.values[q0 + d] * cache.values[base + d];
+            for (uint d = 0u; d < qk_dim; d++) dot += q.values[q0 + d] * key_of(uint(ind), d, count, k0);
             dot *= scale;
         }
         scores.values[scores_at + j] = ind >= 0 ? dot : NEG_INFINITY;
@@ -97,9 +109,8 @@ void main() {
         float acc = 0.0;
         for (uint j = 0u; j < stride; j++) {
             int ind = indices.values[at + j];
-            if (ind >= 0) acc += scores.values[scores_at + j] * cache.values[uint(ind) * kv_stride + k0 + qk_dim + d];
+            if (ind >= 0) acc += scores.values[scores_at + j] * value_of(uint(ind), d, count, k0);
         }
         attn.values[m * heads * v_dim + head * v_dim + d] = acc / total;
     }
-    if (head == 0u && m == 0u && tid == 0u) state.values[0] += rows;
 }

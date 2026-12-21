@@ -4,55 +4,61 @@
 
 // The indexer's key pool: the kpool tokens of a compression group go into one pooled key, the
 // average of their keys under softmax(gate + ape) taken over the tokens of the group, a
-// dimension at a time. A workgroup pools one group. The group's place comes from the cache's
-// count of positions, not from the workgroup alone, because the first group of a chunk is the
-// one the chunk's first tokens complete: the tokens of the count before the chunk that no group
-// had filled yet. Only whole groups are pooled; a group the chunk leaves unfinished is scored
-// against nothing (the selection masks it) and is pooled by the chunk that completes it.
+// dimension at a time. Only whole groups are pooled; a group the chunk leaves unfinished is
+// scored against nothing (the selection masks it) and is pooled by the chunk that completes it.
+//
+// A workgroup pools one group. The group's place comes from the cache's count of positions, not
+// from the workgroup alone, because the first group of a chunk is the one the chunk's first
+// tokens complete: the tokens of the count before the chunk that no group had filled yet. The
+// gates of a chunk's own tokens are still where their matrix left them, so the workgroup that
+// pools reads them there, and workgroup 0 puts them where the cache keeps a position's gates,
+// at the count, for the chunks after this one.
 
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
 layout(std430, binding = 1) readonly buffer Keys { float values[]; } keys;  // [position][dim], the normalised indexer keys
-layout(std430, binding = 2) readonly buffer Gates { float values[]; } gates;  // [position][dim]
-layout(std430, binding = 3) readonly buffer Ape { uint words[]; } ape;  // float16, [kpool][dim]
-layout(std430, binding = 4) buffer Pool { float values[]; } pool;  // [group][dim]
-layout(std430, binding = 5) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
+layout(std430, binding = 2) buffer Gates { float values[]; } gates;  // [position][dim], the cache's; workgroup 0 writes the chunk's own there
+layout(std430, binding = 3) readonly buffer NewGates { float values[]; } new_gates;  // [row][dim], where the matrix left them
+layout(std430, binding = 4) readonly buffer Ape { uint words[]; } ape;  // float16, [kpool][dim]
+layout(std430, binding = 5) buffer Pool { float values[]; } pool;  // [group][dim]
+layout(std430, binding = 6) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
 
 layout(push_constant) uniform Push {
     uint dim;  // the indexer's head dim
     uint kpool;  // the tokens of a group
 };
 
-float ape_at(uint w, uint d) {
-    uint at = w * dim + d;
-    return half_of(ape.words[at >> 1u], at & 1u);
+// The gate of the w-th token of group g, a chunk's own from where their matrix left them.
+float gate_at(uint g, uint w, uint d, uint count) {
+    uint rank = g * kpool + w;
+    uint at = rank * dim + d;
+    float gate = rank < count ? gates.values[at] : new_gates.values[(rank - count) * dim + d];
+    uint word = w * dim + d;
+    return gate + half_of(ape.words[word >> 1u], word & 1u);
 }
 
 void main() {
     uint count = state.values[0];
-    uint past = count / kpool;
-    uint total = (count + params.values[1]) / kpool;
-    uint g = past + gl_WorkGroupID.x;
-    if (g >= total) return;
+    uint rows = params.values[1];
     uint tid = gl_LocalInvocationIndex;
+    if (gl_WorkGroupID.x == 0u) {
+        // a chunk's own gates into the cache, where the next chunk reads them as older ones
+        for (uint i = tid; i < rows * dim; i += 64u) gates.values[count * dim + i] = new_gates.values[i];
+        return;
+    }
+    uint past = count / kpool;
+    uint total = (count + rows) / kpool;
+    uint g = past + gl_WorkGroupID.x - 1u;
+    if (g >= total) return;
     for (uint d = tid; d < dim; d += 64u) {
         // the softmax over the tokens of the group, the largest taken out as torch's is
         float biggest = -uintBitsToFloat(0x7F800000u);
-        for (uint w = 0u; w < kpool; w++) {
-            float gate = gates.values[(g * kpool + w) * dim + d] + ape_at(w, d);
-            biggest = max(biggest, gate);
-        }
+        for (uint w = 0u; w < kpool; w++) biggest = max(biggest, gate_at(g, w, d, count));
         float share = 0.0;
-        for (uint w = 0u; w < kpool; w++) {
-            float gate = gates.values[(g * kpool + w) * dim + d] + ape_at(w, d);
-            share += exp(gate - biggest);
-        }
+        for (uint w = 0u; w < kpool; w++) share += exp(gate_at(g, w, d, count) - biggest);
         float pooled = 0.0;
-        for (uint w = 0u; w < kpool; w++) {
-            float gate = gates.values[(g * kpool + w) * dim + d] + ape_at(w, d);
-            pooled += exp(gate - biggest) / share * keys.values[(g * kpool + w) * dim + d];
-        }
+        for (uint w = 0u; w < kpool; w++) pooled += exp(gate_at(g, w, d, count) - biggest) / share * keys.values[(g * kpool + w) * dim + d];
         pool.values[g * dim + d] = pooled;
     }
 }

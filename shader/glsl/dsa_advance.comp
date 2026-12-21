@@ -1,0 +1,15 @@
+#version 450
+
+// The cache's count of positions, advanced by the rows a step took. It stands alone as its own
+// dispatch, after the attention, because the attention's workgroups read the count while they
+// gather: a workgroup that wrote it would race the ones still reading, and a device is free to
+// interleave them.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) buffer State { uint values[]; } state;  // [0] the cache's count of positions
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) state.values[0] += params.values[1];
+}
