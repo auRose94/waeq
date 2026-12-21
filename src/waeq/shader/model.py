@@ -43,7 +43,7 @@ import torch
 
 from waeq.container import WaeqReader, extract_tokenizer_files
 from waeq.shader import rope
-from waeq.shader.glm5 import FAMILY as GLM5, Glm5, read_glm5
+from waeq.shader.glm5 import FAMILY as GLM5, SAID, Glm5, read_glm5
 from waeq.shader.decode import (
     Code,
     Equations,
@@ -422,7 +422,7 @@ def _experts(reader: WaeqReader, names: dict[str, str], config: dict, layer: int
         if f"{at}.mlp.experts.{index}.gate_proj.bias" in names:
             raise NotImplementedError("the shaders read an expert without biases")
     width = int(_pages_of(reader, names[f"{at}.mlp.experts.0.gate_proj.weight"]).shape[0])
-    taken = int(config["num_experts_per_tok"])
+    taken = int(config.get("num_experts_per_tok", SAID["num_experts_per_tok"]))
     if not 1 <= taken <= 64 or taken > count:
         raise ValueError(f"the config sends a token to {taken} of layer {layer}'s {count} experts")
     shared_at = _shared(at, names)
@@ -450,7 +450,7 @@ def _experts(reader: WaeqReader, names: dict[str, str], config: dict, layer: int
         GLM5: dict(
             sigmoid=True,
             epsilon=True,
-            scale=float(config.get("routed_scaling_factor", 1.0)),
+            scale=float(config.get("routed_scaling_factor", SAID["routed_scaling_factor"])),
             groups=int(config.get("n_group") or 1),
             keep=int(config.get("topk_group") or 1),
         ),
@@ -523,15 +523,16 @@ def _read_glm5(reader: WaeqReader, names: dict[str, str], config: dict) -> Shape
     vocab = int(config.get("vocab_size") or rows)
     if vocab > rows:
         raise ValueError(f"the config counts {vocab} tokens and the embedding has {rows} rows")
+    heads = int(config.get("num_attention_heads", SAID["num_attention_heads"]))
     return Shape(
         hidden=hidden,
         intermediate=intermediate,
-        heads=int(config["num_attention_heads"]),
-        kv_heads=int(config["num_attention_heads"]),
+        heads=heads,
+        kv_heads=heads,
         head_dim=latent.v_dim if latent is not None else kda.dim,
         layers=layers,
         vocab=vocab,
-        eps=float(config.get("rms_norm_eps", 1e-6)),
+        eps=float(config.get("rms_norm_eps", SAID["rms_norm_eps"])),
         plan=tuple(Layer(LINEAR if kind == LINEAR else SPARSE, 0, -1) for kind in glm5.kinds),
         ropes=(),
         fused=False,

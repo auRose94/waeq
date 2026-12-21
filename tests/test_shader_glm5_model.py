@@ -15,7 +15,9 @@ their own.
 """
 from __future__ import annotations
 
+import json
 import re
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -27,7 +29,7 @@ from test_shader import device, requires_vulkan  # noqa: F401  (the fixture, on 
 from test_shader_models import MIXTURE_RESIDENCIES, NEW_TOKENS, PROMPTS, Tiny, _archived, _unstacked
 from waeq.container import WaeqReader
 from waeq.types import CodecConfig
-from waeq.shader.glm5 import LINEAR_ATTENTION, SPARSE_ATTENTION, read_glm5
+from waeq.shader.glm5 import LINEAR_ATTENTION, SPARSE_ATTENTION, Glm5, read_glm5
 from waeq.shader.model import SPARSE, Experts, ShaderCausalLM, read_shape
 
 # The real model's numbers, in the small: four streams, 20 Sinkhorn steps, a clamped SwiGLU at 10, a
@@ -79,8 +81,8 @@ GLM5 = {
     "linear_conv_kernel_dim": 4,
     "linear_lower_bound": -5.0,
 }
-# What the released config says and a config transformers saves leaves out, because it is the
-# class's own: the archive's config gets all of it, as a checkpoint's does
+# The fields the reader fills in with the class's own where a config leaves them out, said
+# outright in the tiny archive's config, as a checkpoint's does
 SAID = (
     "hc_mult", "hc_eps", "hc_sinkhorn_iters", "swiglu_limit", "routed_scaling_factor", "norm_topk_prob", "n_group", "topk_group",
     "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "index_n_heads", "index_head_dim", "index_topk",
@@ -91,6 +93,60 @@ KINDS = [LINEAR_ATTENTION, SPARSE_ATTENTION, LINEAR_ATTENTION, SPARSE_ATTENTION]
 # The blocks are held to transformers at 1e-8 on their own; through four layers of streams it is
 # the last bits of sums in another order that differ, 2e-6 at the widest
 ATTENTION_TOLERANCE = 1e-5
+# The release's own text config, as its archive keeps it, with what the reader takes and the keys
+# about them: the linear attention in a dict of its own and no `linear_*` beside it, a pool of four
+# positions, and lists the shaders read nothing of.
+RELEASE = {
+    "model_type": "glm5_next_text",
+    "hidden_act": "silu",
+    "hidden_size": 4096,
+    "intermediate_size": 12288,
+    "moe_intermediate_size": 2048,
+    "first_k_dense_replace": 3,
+    "mlp_layer_types": ["dense"] * 3 + ["sparse"] * 42,
+    "n_routed_experts": 288,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 8,
+    "norm_topk_prob": True,
+    "scoring_func": "sigmoid",
+    "topk_method": "noaux_tc",
+    "n_group": 1,
+    "topk_group": 1,
+    "routed_scaling_factor": 2.5,
+    "num_hidden_layers": 45,
+    "layer_types": ["deepseek_sparse_attention" if layer % 4 == 3 else "linear_attention" for layer in range(45)],
+    "indexer_types": ["full"] * 45,
+    "hc_mult": 4,
+    "hc_eps": 1e-6,
+    "hc_sinkhorn_iters": 20,
+    "swiglu_limit": 10.0,
+    "rms_norm_eps": 1e-5,
+    "linear_attn_config": {
+        "num_heads": 64,
+        "head_dim": 128,
+        "short_conv_kernel_size": 4,
+        "gate_lower_bound": -5.0,
+        "kda_layers": [layer for layer in range(45) if layer % 4 != 3],
+        "full_attn_layers": [layer for layer in range(45) if layer % 4 == 3],
+    },
+    "num_attention_heads": 64,
+    "num_key_value_heads": 64,
+    "q_lora_rank": 1536,
+    "kv_lora_rank": 512,
+    "qk_head_dim": 256,
+    "qk_rope_head_dim": 0,
+    "qk_nope_head_dim": 256,
+    "v_head_dim": 256,
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_topk": 2048,
+    "index_kpool": 4,
+    "index_kpool_always_select_tail": True,
+    "index_kpool_compress": True,
+    "indexer_rope_interleave": True,
+    "vocab_size": 154880,
+}
+
 
 
 def _checkpointed(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -306,8 +362,6 @@ def test_what_a_model_in_streams_is_is_read(glm5):
     """From the archive and the config, before any device: the streams, the steps and the epsilon
     of a hyper-connection, where the gated MLP is clamped, which layer attends how, and what each
     attention is; and the mixture, dense first."""
-    from waeq.shader.glm5 import Kda, Latent
-
     _, tiny = glm5
     with WaeqReader(tiny.archive) as reader:
         shape = read_shape(reader)
@@ -325,6 +379,152 @@ def test_what_a_model_in_streams_is_is_read(glm5):
     # the same config with transformers' words for a sparse layer
     said = read_glm5({**GLM5, "layer_types": ["linear_attention", "indexed_attention"] * 2}, 4)
     assert said.kinds == (LINEAR_ATTENTION, SPARSE_ATTENTION) * 2
+
+
+def _as_the_class_makes_it(config: dict) -> tuple[Glm5, object]:
+    """What the reader reads of a config, and `Glm5NextTextConfig` made of the same one."""
+    from waeq.shader.glm5 import Kda, Latent
+
+    made = Glm5NextTextConfig(**config)
+    read = read_glm5(config, config["num_hidden_layers"])
+    wanted = Glm5(
+        streams=made.hc_mult,
+        hc_eps=made.hc_eps,
+        sinkhorn=made.hc_sinkhorn_iters,
+        limit=made.swiglu_limit,
+        kinds=read.kinds,  # the words of the layers are the reader's own to check
+        kda=Kda(heads=made.linear_num_heads, dim=made.linear_head_dim, kernel=made.linear_conv_kernel_dim, lower_bound=made.linear_lower_bound),
+        latent=Latent(
+            heads=made.num_attention_heads,
+            q_rank=made.q_lora_rank,
+            kv_rank=made.kv_lora_rank,
+            qk_dim=made.qk_nope_head_dim,
+            v_dim=made.v_head_dim,
+            index_heads=made.index_n_heads,
+            index_dim=made.index_head_dim,
+            index_topk=made.index_topk,
+            pool=made.index_kpool,
+            compress=config.get("index_kpool_compress", False),  # read by nothing in transformers: the pooling is unconditional there
+            tail=made.index_kpool_always_select_tail,
+            interleave=config.get("indexer_rope_interleave", False),
+        ),
+    )
+    return read, wanted
+
+
+def test_what_a_config_leaves_out_is_what_transformers_class_gives_it():
+    """`SAID`: a value for each field the reader takes from a config, each the one transformers'
+    `Glm5NextTextConfig` is made with, so that an archive reads the same from a config that
+    leaves a field out as from one that says it."""
+    from waeq.shader.glm5 import SAID
+
+    own = Glm5NextTextConfig().to_dict()
+    assert own.keys() >= SAID.keys(), sorted(SAID.keys() - own.keys())
+    assert {key: own[key] for key in SAID} == SAID
+
+
+def test_what_is_read_of_a_config_is_what_transformers_class_makes_of_it():
+    """The reader and `Glm5NextTextConfig`, each given the same config, agree on the streams, the
+    epsilon and the steps of a hyper-connection, where the gated MLP is clamped, and every number
+    of each attention: on the release's own config, which says its linear attention in a dict of
+    its own and leaves four fields out; on the tiny model's; and on the tiny model's without the
+    fields whose value is the class's own."""
+    from waeq.shader.glm5 import Glm5
+
+    own = Glm5NextTextConfig().to_dict()
+    thin = {key: value for key, value in GLM5.items() if own.get(key) != value}
+    assert "hc_mult" not in thin and "linear_num_heads" in thin, sorted(GLM5.keys() - thin.keys())
+    for config in (RELEASE, GLM5, thin):
+        read, wanted = _as_the_class_makes_it(config)
+        assert read == wanted, f"of {len(config)} fields"
+
+
+def test_the_release_s_own_config_says_what_layers_it_has():
+    """GLM-5.3-Flash's config: a linear attention in three layers of four and a latent one in the
+    fourth, 45 of them; a mixture after three dense layers; and the numbers of each attention."""
+    glm = read_glm5(RELEASE, 45)
+    assert glm.kinds == tuple(SPARSE_ATTENTION if layer % 4 == 3 else LINEAR_ATTENTION for layer in range(45))
+    assert (glm.kda.heads, glm.kda.dim, glm.kda.kernel, glm.kda.lower_bound) == (64, 128, 4, -5.0)
+    assert (glm.latent.pool, glm.latent.index_topk, glm.latent.index_heads, glm.latent.index_dim) == (4, 2048, 32, 128)
+    assert (glm.latent.heads, glm.latent.q_rank, glm.latent.kv_rank, glm.latent.qk_dim, glm.latent.v_dim) == (64, 1536, 512, 256, 256)
+    assert [layer for layer, kind in enumerate(glm.kinds) if kind == LINEAR_ATTENTION] == RELEASE["linear_attn_config"]["kda_layers"]
+
+
+LINEAR_SAID = [
+    {"linear_lower_bound": None},
+    {"linear_lower_bound": None, "linear_attn_config": {}},
+    {"linear_lower_bound": None, "linear_attn_config": {"gate_lower_bound": None, "safe_gate": False}},
+    {"linear_lower_bound": None, "linear_attn_config": {"gate_lower_bound": None, "safe_gate": True}},
+    {"linear_lower_bound": -1.0, "linear_attn_config": {"gate_lower_bound": None}},
+    {"linear_attn_config": {"num_heads": 3, "head_dim": 16, "short_conv_kernel_size": 3, "gate_lower_bound": -2.0}},
+    {"linear_attn_config": {"gate_lower_bound": 0.0}},
+    {"linear_lower_bound": -7.0, "linear_attn_config": None},
+]
+
+
+@pytest.mark.parametrize(
+    "said",
+    LINEAR_SAID,
+    ids=["softplus", "safe-gate", "unbound-and-unsafe", "unbound-and-safe", "unbound-over-a-bound", "the-dict-says-all", "a-bound-of-zero", "no-dict"],
+)
+def test_the_linear_attention_is_read_as_transformers_class_reads_its_dict(said: dict):
+    """The flat fields of a linear attention and the dict the release says them in, each way they
+    can disagree: the reader's heads, their width, the convolution and the gate's bound are the
+    class's."""
+    read, wanted = _as_the_class_makes_it({**GLM5, **said})
+    assert read.kda == wanted.kda
+
+
+def test_a_config_transformers_saves_is_read_as_the_one_it_saved(tmp_path):
+    """What `save_pretrained` writes, read back from its file: the model it was saved from, in
+    transformers' word for a sparse layer, which the reader has for the release's."""
+    Glm5NextTextConfig(**GLM5).save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text())
+    assert read_glm5(saved, 4) == read_glm5(dict(GLM5), 4)
+
+
+def test_the_text_s_config_under_a_model_with_a_vision_tower_is_read():
+    """The release's whole config, as its archive keeps it: the text's own under `text_config`
+    with a vision tower's beside it, and nothing of the text at the top. It is the text's own that
+    is read, in the word of the text's model."""
+    from waeq.shader.model import _text
+
+    whole = {
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "model_type": "glm5_next",
+        "image_token_id": 154854,
+        "text_config": {**RELEASE, "model_type": "glm5_next_text"},
+        "vision_config": {"model_type": "glm5_next_vision", "hidden_size": 1536},
+    }
+    assert not {"hidden_size", "layer_types", "hc_mult"} & whole.keys()  # nothing of the text at the top
+    assert _text(whole)["model_type"] == "glm5_next_text"  # the text's own word over the whole's
+    assert read_glm5(_text(whole), 45) == read_glm5(RELEASE, 45)
+    assert read_glm5(_text(dict(GLM5)), 4) == read_glm5(dict(GLM5), 4)
+
+
+class _Saying:
+    """A reader saying another config: everything else is the reader's own."""
+
+    def __init__(self, reader: WaeqReader, config: dict) -> None:
+        self._reader, self.manifest = reader, replace(reader.manifest, model_config=config)
+
+    def __getattr__(self, name: str):
+        return getattr(self._reader, name)
+
+
+def test_an_archive_whose_config_leaves_out_the_class_s_own_is_read_as_the_model(glm5):
+    """The tiny archive's config thinned to what differs from the class's own, its `model_type`
+    kept as a saved config keeps it, and laid under `text_config` as the release's is: from the
+    same tensors, the same shape."""
+    own = Glm5NextTextConfig().to_dict()
+    with WaeqReader(glm5[1].archive) as reader:
+        said = read_shape(reader)
+        whole = dict(reader.manifest.model_config)
+        thin = {key: value for key, value in whole.items() if key == "model_type" or own.get(key) != value}
+        assert not {"hc_mult", "rms_norm_eps", "linear_conv_kernel_dim"} & thin.keys() and {"num_experts_per_tok", "linear_num_heads"} <= thin.keys()
+        # the same tensors read through a reader that says the thinned config, laid under `text_config` as the release's is
+        read = read_shape(_Saying(reader, {"model_type": "glm5_next", "text_config": thin}))
+    assert read == said
 
 
 def test_what_the_shaders_do_not_run_of_a_model_in_streams_is_refused():
