@@ -696,6 +696,37 @@ def test_the_host_puts_bytes_into_a_mapped_buffer_s_own_memory(device, device_lo
 
 
 @requires_vulkan
+def test_a_buffer_wider_than_a_binding_reaches_is_read_over_the_whole_of_it(device) -> None:
+    """A buffer larger than a binding reaches, bound whole: its first bytes, and the last 256 of
+    what `wq_info` says a binding reaches, are the buffer's own, and what lies past the reach is
+    read through a binding begun there. RADV says a binding reaches 2^32 - 1 bytes, and one of
+    exactly that many, over a payload of 4.6 GiB, gave a page codec nothing it could decode on the
+    Radeon 8060S; 256 bytes less reads right. So the host binds that much and says it, and what
+    lies past the reach is placed from nearer: none of the reach is read from beyond it."""
+    reach = device.max_storage_range
+    width = 64  # the floats of 256 bytes: what a binding stops short of what the device says
+    try:
+        big = device.buffer(reach + 2 * 1024 * 1024)
+    except HostError as refused:
+        pytest.skip(f"this device makes no buffer wider than a binding reaches: {refused}")
+    rng = np.random.default_rng(11)
+    # where in the buffer a row lies, and the binding it is read through: the buffer's own at its start and
+    # again over the last words of the reach, then one begun past the reach
+    past = reach + 1024 * 1024
+    places = [(0, big), ((reach // 4 - width) * 4, big), (past, (big, past))]  # a byte, and the binding
+    params, out = device.buffer(32), device.buffer(4 * width)
+    params.write(np.array([0, 1], np.uint32))
+    for at, bound in places:
+        wanted = rng.standard_normal(width).astype(np.float32)
+        big.write(wanted, offset=at)
+        device.begin()
+        # the buffer's own binding holds the row at its offset; one begun elsewhere holds it first
+        device.dispatch("slice", (params, bound, out), {"width": width, "stride": width, "skip": at // 4 if bound is big else 0}, x=1)
+        device.submit()
+        np.testing.assert_array_equal(out.read(np.empty(width, np.float32)), wanted, err_msg=f"the bytes at {at}")
+
+
+@requires_vulkan
 def test_a_godot_project_is_given_what_it_needs(device, equations, tmp_path: Path) -> None:
     """For a Godot project: the SPIR-V of every shader as it was built, the curve axis exactly as
     the equations upload it to a device, since a script doing double arithmetic could not be held

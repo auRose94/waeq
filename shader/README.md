@@ -275,6 +275,11 @@ passed until something larger ran.
   one buffer larger than that measured 295 GB/s on a device whose memory does 235, and one that
   reads the same bytes over again measures its cache, 400 to 700 GB/s from 192 MB: it turns over
   enough copies to fill 3 GiB.
+- **A binding of exactly 2^32 - 1 bytes reads nothing right on RADV.** It says a binding reaches
+  that much of one buffer. A payload of 4.6 GiB bound whole, with every tensor lying within its
+  first 4 GiB, decoded to nothing finite, where the same bytes in a buffer of their own decoded
+  exactly; a range 256 bytes smaller reads right. So the host binds that much and says it through
+  `wq_info`, and what lies past it is bound from nearer, as what lies past 4 GiB always was.
 - **A read that straddles a buffer's end is each device's own to answer.** A bias of an odd
   number of halves was read as a whole 32-bit word, half of it past the end of its buffer: the
   Radeon gave the half that was there, and llvmpipe the whole word as zero, so the last output

@@ -546,6 +546,16 @@ void wq_destroy(WqVk *v) {
         teardown(v);
 }
 
+/* The most of a buffer one binding covers: the device's own limit, less where that is 2^32 - 1
+ * bytes, the most RADV says. A binding of exactly that many bytes over a buffer that is larger
+ * still did not read right on the Radeon 8060S (a page codec decoded to nothing finite from a
+ * payload of 4.6 GiB), and 256 bytes less did. So the range stops 256 under it, and wq_info says
+ * so, that what a caller places past it is bound from nearer. */
+static uint64_t bindable(const WqVk *v) {
+    uint64_t most = v->props.limits.maxStorageBufferRange;
+    return most == UINT32_MAX ? most - 256 : most;
+}
+
 int wq_info(WqVk *v, char *name, size_t cap, int *kind, uint64_t *max_shared, uint64_t *max_range) {
     clear_error();
     if (!v) {
@@ -559,7 +569,7 @@ int wq_info(WqVk *v, char *name, size_t cap, int *kind, uint64_t *max_shared, ui
     if (max_shared)
         *max_shared = v->props.limits.maxComputeSharedMemorySize;
     if (max_range)
-        *max_range = v->props.limits.maxStorageBufferRange;
+        *max_range = bindable(v);
     return 1;
 }
 
@@ -897,8 +907,8 @@ static int dispatch(
          * that is read a tensor at a time, each from where it lies: the range stops at the limit
          * rather than at the end of the buffer, and what is bound still covers the tensor. */
         uint64_t range = b->size - at;
-        if (range > v->props.limits.maxStorageBufferRange)
-            range = v->props.limits.maxStorageBufferRange;
+        if (range > bindable(v))
+            range = bindable(v);
         infos[i] = (VkDescriptorBufferInfo){.buffer = b->handle, .offset = at, .range = range};
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
