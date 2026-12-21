@@ -784,15 +784,27 @@ def test_a_tensor_s_page_data_moves_by_one_step():
     assert (moved.sizes, moved.shapes, moved.meta, moved.name, moved.shape) == (data.sizes, data.shapes, data.meta, data.name, data.shape)
 
 
+@pytest.fixture(scope="session")
+def glm4_moe_tensor_an_entry(tmp_path_factory) -> Tiny:
+    """The same mixture where the archive keeps a tensor an entry, as `waeq encode` does without the
+    trajectory codec: an expert's three matrices lie together in it."""
+    return _encode(
+        tmp_path_factory.mktemp("tiny_glm4_moe_alone"), Glm4MoeConfig(**GLM), make=_unstacked,
+        codec=CodecConfig(codec="spline_quantile", bits=6, page_size=512),
+    )
+
+
 @requires_vulkan
-def test_under_stream_the_device_holds_no_expert_and_a_step_reads_what_its_rows_chose(device, mixtures, monkeypatch):
+@pytest.mark.parametrize("name, reads_an_expert", [("glm4_moe", 3), ("glm4_moe_tensor_an_entry", 1)])
+def test_under_stream_the_device_holds_no_expert_and_a_step_reads_what_its_rows_chose(device, mixtures, glm4_moe_tensor_an_entry, monkeypatch, name, reads_an_expert):
     """A mixture under `stream`: nothing of the experts is held, the payload on the device is the
-    archive's without them, and the room is a slot a matrix for every pick a chunk's rows could
-    make. A cut reads the experts its rows chose, three matrices each: a token's its `taken`, a
-    chunk's as many as its rows chose between them. The logits are torch's, as under the others."""
+    archive's without them, and there is a room for every pick a chunk's rows could make. A cut
+    reads the experts its rows chose: a token's its `taken`, a chunk's as many as its rows chose
+    between them; each matrix a read where the archive keeps them apart, as a trajectory does, and
+    one for the three where they lie together. The logits are torch's, as under the others."""
     import waeq.shader.model as module
 
-    tiny = mixtures["glm4_moe"]
+    tiny = mixtures[name] if name in mixtures else glm4_moe_tensor_an_entry
     logits, _ = _reference(tiny)
     prompt, want = PROMPTS[2], logits[2]  # seven rows, one chunk
     with WaeqReader(tiny.archive) as reader:
@@ -801,8 +813,8 @@ def test_under_stream_the_device_holds_no_expert_and_a_step_reads_what_its_rows_
         assert lm._staged is not None and lm.payload.size < whole
         assert all(held is None and pages is None for held, pages in zip(lm._expert_weights, lm._expert_pages))
         e = lm.shape.experts[1]
-        span = lm._arrays_of("layers.1.mlp.experts.0.gate_proj.weight")[1]
-        assert (lm._slots, lm._slot_bytes) == (ROWS * e.taken * 3, (span + 255) // 256 * 256)
+        _, where, room = lm._expert_layout(1, 0)
+        assert (lm._rooms, lm._room_bytes) == (ROWS * e.taken, room) and set(where) == {"gate", "up", "down"}
         cuts: list[tuple[int, int]] = []  # a cut: the rows that chose, and the experts read
         reads: list[int] = []  # the reads of the archive since, a matrix each
         chosen, into, span_of = module.chosen_experts, module.read_into, WaeqReader.read_span
@@ -827,4 +839,4 @@ def test_under_stream_the_device_holds_no_expert_and_a_step_reads_what_its_rows_
         assert len(cuts) == 3 and all(rows == len(prompt) and 1 <= n <= min(rows * e.taken, e.count) for rows, n in cuts)  # the three layers with experts, a cut each
         lm.generate([2, 3], 4)
         assert cuts[3:] == [(1, e.taken)] * 15  # the last prompt token's chunk, then four steps; a row's taken, each
-        assert len(reads) == 3 * sum(n for _, n in cuts)
+        assert len(reads) == reads_an_expert * sum(n for _, n in cuts)

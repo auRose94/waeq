@@ -717,7 +717,7 @@ class ShaderCausalLM:
         self._staging_view: memoryview | None = None
         self._stream_levels: Buffer | None = None
         self._stream_pool: ThreadPoolExecutor | None = None
-        self._slot_bytes = self._slots = self._level_bytes = 0
+        self._room_bytes = self._rooms = self._level_bytes = 0
         # the linear-attention layers, and the place each one's states have, which the load needs
         # to tell what a layer is made of
         self._linear_at = [None] * s.layers
@@ -1139,38 +1139,62 @@ class ShaderCausalLM:
     def _expert_name(self, layer: int, expert: int, part: str) -> str:
         return f"layers.{layer}.mlp.experts.{expert}.{part}_proj.weight"
 
+    def _expert_layout(self, layer: int, expert: int) -> tuple[list[tuple[int, int, int]], dict[str, int], int]:
+        """How an expert's matrices are staged. The reads, each the byte in the archive it begins
+        at, the bytes it takes and the byte of the room it goes to; where each matrix then lies in
+        the room; and the room's bytes. Matrices that lie together in the archive, as a release
+        keeps them that stores a tensor an entry, are read as one and lie together in the room as
+        they do there; the others, a layer of a trajectory among them, get a place of their own,
+        to 256 bytes."""
+        spans = sorted((*self._arrays_of(self._expert_name(layer, expert, part)), part) for part in PARTS)
+        groups: list[list[tuple[int, int, str]]] = []
+        for span in spans:
+            if groups and span[0] <= groups[-1][-1][0] + groups[-1][-1][1] + 8:  # the last byte's padding at most between them
+                groups[-1].append(span)
+            else:
+                groups.append([span])
+        reads: list[tuple[int, int, int]] = []
+        where: dict[str, int] = {}
+        room = 0
+        for group in groups:
+            base, extent = group[0][0], group[-1][0] + group[-1][1] - group[0][0]
+            reads.append((base, extent, room))
+            for first, _, part in group:
+                where[part] = room + first - base
+            room = (room + extent + 255) // 256 * 256
+        return reads, where, room
+
     def _hold_staging(self) -> None:
-        """Under ``stream``, the room a step's rows choose into, a layer at a time: a slot a matrix,
-        holding its pages as they were read from the archive; the levels of its pages, made as the
-        batch that reads them is recorded; and a table a matrix, saying of every expert where its
-        own begin. One of each for the whole model: a layer's experts are read, used and left
-        behind before the next layer's router has said which of its own to read. A slot for every
-        pick of a chunk's rows, so no chunk wants more than there are."""
+        """Under ``stream``, the room a step's rows choose into, a layer at a time: an expert's
+        room, holding its matrices' pages as they were read from the archive; the levels of their
+        pages, made as the batch that reads them is recorded; and a table a matrix, saying of
+        every expert where its own begin. One of each for the whole model: a layer's experts are
+        read, used and left behind before the next layer's router has said which of its own to
+        read. A room for every pick of a chunk's rows, so no chunk wants more than there are."""
         layers = [layer for layer, e in enumerate(self.shape.experts) if e is not None]
         taken = max(self.shape.experts[layer].taken for layer in layers)
         count = max(self.shape.experts[layer].count for layer in layers)
-        span = levels = 0
+        room = levels = 0
         for layer in layers:
+            room = max(room, self._expert_layout(layer, 0)[2])
             for part in PARTS:
                 end = self._expert_name(layer, 0, part)
-                span = max(span, self._arrays_of(end)[1])
                 levels = max(levels, levels_bytes(_pages_of(self.reader, self._names.get(end, end))))
-        self._slot_bytes = (span + 255) // 256 * 256
+        self._room_bytes = room
         self._level_bytes = (levels + 255) // 256 * 256
-        self._slots = ROWS * taken * len(PARTS)
-        self._staging = self.device.buffer(self._slots * self._slot_bytes)
+        self._rooms = ROWS * taken
+        self._staging = self.device.buffer(self._rooms * self._room_bytes)
         self._staging_view = self._staging.view()
-        self._stream_levels = self.device.buffer(self._slots * self._level_bytes)
+        self._stream_levels = self.device.buffer(self._rooms * len(PARTS) * self._level_bytes)
         self._staged = _ExpertPages((self._staging, 0), self._stream_levels, {part: self.device.buffer(16 * count) for part in PARTS})
-        self._stream_pool = ThreadPoolExecutor(max_workers=min(8, self._slots))
+        self._stream_pool = ThreadPoolExecutor(max_workers=min(8, self._rooms))
 
     def _cut(self, layer: int, rows: int) -> None:
         """After a layer's router chose and before its experts are read. Where the residency
         records once, the batch goes on as it was. Under ``stream`` the batch ends here and is
-        run; the matrices of the experts the rows chose are read from the archive into their
-        slots, a thread a read; and a batch goes on from here, in which the levels of their pages
-        are made before the matrices read them, and the tables say of every expert where its
-        pages begin."""
+        run; the experts the rows chose are read from the archive into their rooms, a thread a
+        read; and a batch goes on from here, in which the levels of their pages are made before
+        the matrices read them, and the tables say of every expert where its pages begin."""
         if self._staged is None:
             return
         e = self.shape.experts[layer]
@@ -1182,34 +1206,35 @@ class ShaderCausalLM:
         self.device.begin(STREAM)
         if not chosen:
             return
-        view, step, base = self._staging_view, self._slot_bytes, self.reader.payload_start
-        # a slot a matrix: the expert's place among the chosen, then which of its three
-        reads = [
-            (place * len(PARTS) + index, *self._arrays_of(self._expert_name(layer, expert, part)))
-            for place, expert in enumerate(chosen)
-            for index, part in enumerate(PARTS)
-        ]
+        view, room, base = self._staging_view, self._room_bytes, self.reader.payload_start
+        reads: list[tuple[int, int, int]] = []  # a read: the byte in the archive, the bytes, the byte of the staging it goes to
+        layouts: list[dict[str, int]] = []
+        for place, expert in enumerate(chosen):
+            expert_reads, where, _ = self._expert_layout(layer, expert)
+            layouts.append(where)
+            reads += [(first, size, place * room + at) for first, size, at in expert_reads]
 
         def one(read: tuple[int, int, int]) -> None:
-            slot, first, size = read
+            first, size, at = read
             if view is None:
-                self._staging.write(self.reader.read_span(first, size), slot * step)
+                self._staging.write(self.reader.read_span(first, size), at)
             else:
-                read_into(view[slot * step : slot * step + size], self.reader.fileno, base + first)
+                read_into(view[at : at + size], self.reader.fileno, base + first)
 
         list(self._stream_pool.map(one, reads))
         if view is not None:
-            self._staging.flush(0, len(reads) * step)
+            self._staging.flush(0, len(chosen) * room)
         words = {part: np.zeros((e.count, 4), "<u4") for part in PARTS}
-        for slot, first, _ in reads:
-            place, index = divmod(slot, len(PARTS))
-            part = PARTS[index]
-            end = self._expert_name(layer, chosen[place], part)
-            data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # as it lies in its slot
-            at = slot * self._level_bytes
-            self.equations.levels((self._staging, slot * step), data, out=(self._stream_levels, at), independent=True)
-            # the coordinates from the buffer's start, as the table is read against it, and the levels from theirs
-            words[part][chosen[place]] = (slot * step + self.equations.at(data, "packed_idx"), at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
+        for place, expert in enumerate(chosen):
+            for index, part in enumerate(PARTS):
+                end = self._expert_name(layer, expert, part)
+                first = self._arrays_of(end)[0]
+                at = place * room + layouts[place][part]  # where the matrix's first byte lies
+                data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # its arrays from its first byte
+                levels_at = (place * len(PARTS) + index) * self._level_bytes
+                self.equations.levels((self._staging, at), data, out=(self._stream_levels, levels_at), independent=True)
+                # the coordinates from the buffer's start, as the table is read against it
+                words[part][expert] = (at + self.equations.at(data, "packed_idx"), levels_at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
         for part, table in self._staged.tables.items():
             table.write(words[part].reshape(-1))
 
