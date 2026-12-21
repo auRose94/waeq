@@ -265,6 +265,56 @@ def test_a_record_encoded_by_the_codec_is_the_python_decoders_to_the_bit(device,
     assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
 
 
+@requires_vulkan
+@pytest.mark.parametrize("width, bits", RECORD_END_TO_END, ids=[f"{width}-{bits}" for width, bits in RECORD_END_TO_END])
+def test_the_levels_a_thread_a_page_makes_are_the_decoded_weights_to_the_bit(device, equations, width: int, bits: int) -> None:
+    """The levels of recorded pages, which `levels_spline_record` makes with a thread to a page:
+    read back, they give the tensor through the blob's own coordinates, to the bit the other kernel
+    writes its weights, at every width of a record. A workgroup of 64 threads that writes a page's
+    weights and a thread that writes its levels alone agree on what a level is."""
+    blob = encode_tensor("w", _record_tensor(width), CodecConfig(codec="spline_quantile", bits=bits, page_size=512, curve_record=width))
+    raw, data = of_blob(blob)
+    payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+    payload.write(raw)
+    device.begin()
+    held = equations.levels(payload, data)
+    device.submit()
+    pages, per_page = int(data.meta["num_pages"]), 1 << bits
+    table = held.read(np.empty(held.size // 4, np.uint32)).view(np.uint16)[: pages * per_page].reshape(pages, per_page)
+    numel = _record_tensor(width).numel()
+    named = table[np.arange(numel) // 512, unpack_bits(blob.arrays["packed_idx"], numel, bits)]
+    assert np.array_equal(named, decode(device, blob, equations=equations).view(np.uint16).reshape(-1))
+
+
+@requires_vulkan
+def test_the_levels_of_recorded_pages_are_made_a_thread_a_page(device, equations, monkeypatch) -> None:
+    """Where the levels alone are made, pages whose knots come from records go to
+    `levels_spline_record`, the 64 threads of a workgroup to 64 pages, and pages whose knot values
+    are float16 in the archive to `decode_spline_quantile`, a workgroup to a page; a decode of
+    weights is the other kernel's always, a workgroup to a page. As the Godot runtime dispatches them."""
+    asked: list[tuple[str, int]] = []  # a kernel, and the workgroups it was given
+    dispatch = device.dispatch
+
+    def kept(kernel, buffers, push, **how):
+        asked.append((kernel, how.get("x", 1)))
+        return dispatch(kernel, buffers, push, **how)
+
+    monkeypatch.setattr(device, "dispatch", kept)
+    for recorded in (67, 0):
+        blob = encode_tensor("w", _tensors()["gaussian"], CodecConfig(codec="spline_quantile", bits=4, page_size=512, curve_record=recorded))
+        raw, data = of_blob(blob)
+        payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+        payload.write(raw)
+        pages = int(data.meta["num_pages"])
+        device.begin()
+        equations.levels(payload, data)
+        device.submit()
+        assert asked[-1] == (("levels_spline_record", (pages + 63) // 64) if recorded else ("decode_spline_quantile", pages)), asked
+        asked.clear()
+        decode(device, blob, equations=equations)
+        assert ("decode_spline_quantile", pages) in asked, asked
+
+
 def test_a_record_is_taken_only_where_it_pays() -> None:
     """The codec's rule on the size: a blob takes a record only when the record and its tables
     are smaller than the float16 knots they replace. From 103 pages at 67 bits, 115 at 73 and

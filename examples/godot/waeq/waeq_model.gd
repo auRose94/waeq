@@ -743,7 +743,7 @@ func _buffer(bytes: PackedByteArray) -> RID:
 func _build() -> void:
 	_dummy = _buffer(PackedByteArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
 	_payload = _buffer(_payload_bytes)
-	for name in ["decode_passthrough", "decode_spline_quantile", "decode_quantile_curve", "decode_entropy_levels",
+	for name in ["decode_passthrough", "decode_spline_quantile", "levels_spline_record", "decode_quantile_curve", "decode_entropy_levels",
 			"embed", "embed_pages", "slice", "linear", "linear16", "linear_pages", "linear16_pages",
 			"rmsnorm", "rope", "attention", "gate", "swiglu", "route", "moe_sum", "conv", "delta", "gnorm", "sample"]:
 		var spirv := RDShaderSPIRV.new()
@@ -1161,6 +1161,14 @@ func _levels_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var axis: RID = _axis[bits]
 	var codec: String = pages["codec"]
 	if codec == "spline_quantile":
+		if meta.has("curve_record"):
+			# a thread a page: the other kernel gives a page a workgroup, for the weights it writes.
+			# Its words, without those of the weights: the pages, the levels, the knots' places,
+			# the output, and the record's
+			var all := _spline_words(pages, out_at)
+			@warning_ignore("integer_division")
+			return _step("levels_spline_record", [_payload, out, axis],
+					[all[2], all[5], all[6], all[9], all[10], all[11], all[12], all[13], all[14], all[15]], (int(meta["num_pages"]) + 63) / 64)
 		var words := _spline_words(pages, out_at)
 		words.append(1)
 		return _step("decode_spline_quantile", [_payload, out, axis], words, int(meta["num_pages"]))

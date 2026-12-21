@@ -369,6 +369,23 @@ class Equations:
             knots_at = self._record(data, num_pages, knots)
         else:
             knots_at = {"y_at": self.at(data, "y_knots"), "rec_at": 0, "rec_bits": 0, "tpl_at": 0, "steps_at": 0, "curve_bits": 0, "inner_bits": 0}
+        if levels_only and "curve_record" in data.meta:
+            # a thread a page: the other kernel gives a page a workgroup of 64 threads for the
+            # weights it writes, and its barriers cost more than a page's levels' arithmetic
+            self.device.dispatch(
+                "levels_spline_record",
+                (payload, out, (self.axis, self.axis_at(bits))),
+                {
+                    "num_pages": num_pages,
+                    "levels": 1 << bits,
+                    "x_at": self.at(data, "x_knots"),
+                    "out_at": at,
+                    **{key: knots_at[key] for key in ("rec_at", "rec_bits", "tpl_at", "steps_at", "curve_bits", "inner_bits")},
+                },
+                x=(num_pages + 63) // 64,
+                independent=independent,
+            )
+            return
         self.device.dispatch(
             "decode_spline_quantile",
             (payload, out, (self.axis, self.axis_at(bits))),

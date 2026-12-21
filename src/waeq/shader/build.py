@@ -47,6 +47,9 @@ SHADERS: dict[str, Shader] = {
     # the page equations: a tensor's pages to its weights, in float16
     "decode_entropy_levels": Shader("decode_entropy_levels.comp"),
     "decode_spline_quantile": Shader("decode_spline_quantile.comp"),
+    # the levels alone of pages whose knots come from records, a thread a page: what the
+    # residencies `pages` and `stream` have made where the kernel above gives a page a workgroup
+    "levels_spline_record": Shader("levels_spline_record.comp"),
     "decode_quantile_curve": Shader("decode_quantile_curve.comp"),
     "decode_passthrough": Shader("decode_passthrough.comp"),
     # the division and the float16 conversions of the device and of waeq_float.glsl, for tests
