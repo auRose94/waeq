@@ -362,6 +362,8 @@ def test_what_a_model_in_streams_is_is_read(glm5):
     """From the archive and the config, before any device: the streams, the steps and the epsilon
     of a hyper-connection, where the gated MLP is clamped, which layer attends how, and what each
     attention is; and the mixture, dense first."""
+    from waeq.shader.glm5 import Kda, Latent
+
     _, tiny = glm5
     with WaeqReader(tiny.archive) as reader:
         shape = read_shape(reader)
