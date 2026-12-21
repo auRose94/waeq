@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import struct
 import threading
 from pathlib import Path
@@ -79,17 +80,34 @@ class WaeqWriter:
         model_config: dict[str, Any],
         tokenizer_files: dict[str, str] | None = None,
         tied_weights: dict[str, str] | None = None,
+        payload_to: str | os.PathLike[str] | None = None,
     ) -> None:
+        """`payload_to` is a file the payload is written to as it is made, for an archive too large
+        for memory: `finalize` then writes the header and the manifest before it into the archive
+        and removes the file. Left out, the payload is held in memory until then."""
         self._codec_config = codec_config
         self._model_config = dict(model_config)
         self._tokenizer_files = dict(tokenizer_files or {})
         self._tied_weights = dict(tied_weights or {})
         self._entries: list[BlobIndexEntry] = []
         self._chunks: list[bytes] = []
+        self._payload_file = Path(payload_to) if payload_to is not None else None
+        self._sink = None
+        if self._payload_file is not None:
+            self._payload_file.parent.mkdir(parents=True, exist_ok=True)
+            self._sink = self._payload_file.open("wb")
         self._cursor: int = 0
         self._hasher = hashlib.sha256()
         self._total_params: int = 0
         self._source_fp16_bytes: int = 0
+
+    def _emit(self, data: bytes) -> None:
+        """A piece of the payload: to its file where there is one, else held until `finalize`."""
+        self._hasher.update(data)
+        if self._sink is not None:
+            self._sink.write(data)
+        else:
+            self._chunks.append(data)
 
     def add_blob(
         self,
@@ -103,13 +121,10 @@ class WaeqWriter:
         for arr_name, raw in blob.arrays.items():
             aligned = _align_up(self._cursor)
             if aligned > self._cursor:
-                pad = b"\x00" * (aligned - self._cursor)
-                self._chunks.append(pad)
-                self._hasher.update(pad)
+                self._emit(b"\x00" * (aligned - self._cursor))
                 self._cursor = aligned
             offset = self._cursor
-            self._chunks.append(raw)
-            self._hasher.update(raw)
+            self._emit(raw)
             self._cursor += len(raw)
             array_index[arr_name] = {
                 "offset": offset,
@@ -196,6 +211,13 @@ class WaeqWriter:
             f.write(manifest_bytes)
             if header_pad_len:
                 f.write(b"\x00" * header_pad_len)
+            if self._sink is not None:
+                # the payload made in a file: copied after the header, and the file removed
+                self._sink.close()
+                self._sink = None
+                with self._payload_file.open("rb") as payload:
+                    shutil.copyfileobj(payload, f, length=16 << 20)
+                self._payload_file.unlink()
             for chunk in self._chunks:
                 f.write(chunk)
 
