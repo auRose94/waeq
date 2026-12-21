@@ -16,14 +16,30 @@
 // makes is the word a float16 matrix holds, so what multiplies it is what multiplied it before,
 // to the bit.
 
+// A kernel may be built for one width of coordinate and one page size, `P_BITS` and `P_SHIFT`,
+// as an archive's pages mostly are one: four bits and 512 weights. The width and the size are
+// then constants of the shader, and not words read where a kernel runs: taking a coordinate and
+// finding its level come out in shifts by constants, where in the general kernel every shift is by
+// an amount it reads, and on the Radeon 8060S those were five instructions to the kernel's one
+// multiply-accumulate; and a lane's eight coordinates are the one word they fill, read once,
+// where the general kernel reads three words for them (`step_of`). What is bound must be of that
+// width and that size: the caller chooses the kernel so, and nothing here finds otherwise.
+#ifdef P_BITS
+#define p_bits P_BITS
+#define p_shift P_SHIFT
+#define p_mask ((1u << P_BITS) - 1u)
+#endif
+
 // The stream of a tensor's coordinates, `bits` bits a weight, the first weight's at the byte `idx_at`.
 layout(std430, binding = 2) readonly buffer Coordinates { uint words[]; } coords;
 // A page's levels, float16 two to a word, `1 << bits` a page, the first page's at the byte `levels_at`.
 layout(std430, binding = 6) readonly buffer Levels { uint words[]; } levels;
 
+#ifndef P_BITS
 uint p_bits;    // bits a coordinate
 uint p_mask;    // the low bits a coordinate holds
 uint p_shift;   // log2 of the weights a page holds
+#endif
 uint p_base;    // the word the first coordinate lies in
 uint p_last;    // the word the last coordinate lies in: no word past it is read
 uint p_levels;  // the word the first page's levels begin at
@@ -31,9 +47,11 @@ uint p_levels;  // the word the first page's levels begin at
 // Which pages are read: their width, their size as a power of two, the bytes their coordinates and
 // their levels begin at (each on a word, in what is bound), and the weights the tensor holds.
 void set_pages(uint bits, uint page_shift, uint idx_at, uint levels_at, uint numel) {
+#ifndef P_BITS
     p_bits = bits;
     p_mask = (1u << bits) - 1u;
     p_shift = page_shift;
+#endif
     p_base = idx_at >> 2u;
     p_levels = levels_at >> 2u;
     // the word the last coordinate lies in, found without the product of the two overflowing
@@ -63,6 +81,18 @@ uvec2 stream(uint f) {
     uint within = whole - 1u;        // all ones where it begins inside one
     uint moved = (second >> shift) | (third << over);
     return uvec2((first >> shift) | ((second << over) & within), (second & (0u - whole)) | (moved & within));
+}
+
+// The eight coordinates of a lane's step from the `f`-th weight's: the one word they fill where
+// the kernel is built for four bits a coordinate and they begin on a word, read once; elsewhere,
+// a row that begins inside a word among them, the window `stream` opens.
+uvec2 step_of(uint f) {
+#if defined(P_BITS) && P_BITS == 4
+    if ((f & 7u) != 0u) return stream(f);
+    return uvec2(coords.words[p_base + (f >> 3u)], 0u);
+#else
+    return stream(f);
+#endif
 }
 
 // The next of eight coordinates, from the front of two words, which are moved on by it.

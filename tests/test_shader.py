@@ -265,6 +265,56 @@ def test_a_record_encoded_by_the_codec_is_the_python_decoders_to_the_bit(device,
     assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
 
 
+@requires_vulkan
+@pytest.mark.parametrize("width, bits", RECORD_END_TO_END, ids=[f"{width}-{bits}" for width, bits in RECORD_END_TO_END])
+def test_the_levels_a_thread_a_page_makes_are_the_decoded_weights_to_the_bit(device, equations, width: int, bits: int) -> None:
+    """The levels of recorded pages, which `levels_spline_record` makes with a thread to a page:
+    read back, they give the tensor through the blob's own coordinates, to the bit the other kernel
+    writes its weights, at every width of a record. A workgroup of 64 threads that writes a page's
+    weights and a thread that writes its levels alone agree on what a level is."""
+    blob = encode_tensor("w", _record_tensor(width), CodecConfig(codec="spline_quantile", bits=bits, page_size=512, curve_record=width))
+    raw, data = of_blob(blob)
+    payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+    payload.write(raw)
+    device.begin()
+    held = equations.levels(payload, data)
+    device.submit()
+    pages, per_page = int(data.meta["num_pages"]), 1 << bits
+    table = held.read(np.empty(held.size // 4, np.uint32)).view(np.uint16)[: pages * per_page].reshape(pages, per_page)
+    numel = _record_tensor(width).numel()
+    named = table[np.arange(numel) // 512, unpack_bits(blob.arrays["packed_idx"], numel, bits)]
+    assert np.array_equal(named, decode(device, blob, equations=equations).view(np.uint16).reshape(-1))
+
+
+@requires_vulkan
+def test_the_levels_of_recorded_pages_are_made_a_thread_a_page(device, equations, monkeypatch) -> None:
+    """Where the levels alone are made, pages whose knots come from records go to
+    `levels_spline_record`, the 64 threads of a workgroup to 64 pages, and pages whose knot values
+    are float16 in the archive to `decode_spline_quantile`, a workgroup to a page; a decode of
+    weights is the other kernel's always, a workgroup to a page. As the Godot runtime dispatches them."""
+    asked: list[tuple[str, int]] = []  # a kernel, and the workgroups it was given
+    dispatch = device.dispatch
+
+    def kept(kernel, buffers, push, **how):
+        asked.append((kernel, how.get("x", 1)))
+        return dispatch(kernel, buffers, push, **how)
+
+    monkeypatch.setattr(device, "dispatch", kept)
+    for recorded in (67, 0):
+        blob = encode_tensor("w", _tensors()["gaussian"], CodecConfig(codec="spline_quantile", bits=4, page_size=512, curve_record=recorded))
+        raw, data = of_blob(blob)
+        payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+        payload.write(raw)
+        pages = int(data.meta["num_pages"])
+        device.begin()
+        equations.levels(payload, data)
+        device.submit()
+        assert asked[-1] == (("levels_spline_record", (pages + 63) // 64) if recorded else ("decode_spline_quantile", pages)), asked
+        asked.clear()
+        decode(device, blob, equations=equations)
+        assert ("decode_spline_quantile", pages) in asked, asked
+
+
 def test_a_record_is_taken_only_where_it_pays() -> None:
     """The codec's rule on the size: a blob takes a record only when the record and its tables
     are smaller than the float16 knots they replace. From 103 pages at 67 bits, 115 at 73 and
@@ -640,7 +690,7 @@ def test_the_float_helpers_are_one_copy() -> None:
         for helper in ("uvec2 stream(", "uint take(", "uint level_half(", "uint pair_word(", "void set_pages("):
             assert text.count(helper) == 0, f"{name} carries a copy of {helper}"
             assert pages.count(helper) == 1, f"the pages helpers carry {helper} {pages.count(helper)} times"
-    for name in ("linear_pages", "linear16_pages", "embed_pages"):
+    for name in ("linear_pages", "linear_pages4", "linear16_pages", "embed_pages"):
         inlined = source_text(name)
         assert "uvec2 stream(" in inlined and not re.search(r"^\s*#include", inlined, re.MULTILINE), name
     for name in ("linear", "linear16", "embed"):
@@ -1177,21 +1227,28 @@ def _as_pages(rng, outputs: int, inputs: int, bits: int, page_len: int) -> tuple
 # eight lie across pages, with rows that end inside a step and inside a lane's eight
 PAGE_CASES = [(inputs, outputs, 512) for inputs, outputs in MATRIX_CASES] + [
     (66, 130, 8), (100, 70, 16), (192, 1536, 64), (130, 6, 4), (64, 64, 2), (1536, 192, 1024), (640, 6, 8), (384, 6, 32),
+    (260, 200, 512),  # rows that fill whole steps and begin inside a word of four-bit coordinates
 ]
 
 
 @requires_vulkan
+@pytest.mark.parametrize("built", ["", "4"], ids=["general", "four-bits"])
 @pytest.mark.parametrize("kernel", ["linear", "linear16"])
 @pytest.mark.parametrize("bits", range(1, 9))
-def test_a_matrix_read_from_its_pages_is_the_float16_matrix(device, kernel: str, bits: int):
+def test_a_matrix_read_from_its_pages_is_the_float16_matrix(device, kernel: str, bits: int, built: str):
     """y = x W^T + bias + residual with W read as pages, at every width from 1 to 8 bits: what the
     kernel gives from the float16 of the same weights, to the bit, and NumPy's to float32 noise.
     The stream begins past junk in its buffer and ends inside its last word, with no word after
-    it; the levels begin past junk in theirs."""
+    it; the levels begin past junk in theirs. The kernel built for four bits a coordinate and
+    pages of 512 is held to the same, on the pages it is built for and on no others."""
+    if built and (kernel != "linear" or bits != 4):
+        pytest.skip("a token's kernel alone is built for four bits, and for pages of four bits alone")
     rng = np.random.default_rng(bits)
     params = device.buffer(32)
     none = device.buffer(16)
     for inputs, outputs, page_len in PAGE_CASES:
+        if built and page_len != 512:
+            continue  # the kernel built for pages of 512 reads none other
         w, stream, levels = _as_pages(rng, outputs, inputs, bits, page_len)
         x = rng.standard_normal((16, inputs)).astype(np.float32)
         bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
@@ -1215,7 +1272,7 @@ def test_a_matrix_read_from_its_pages_is_the_float16_matrix(device, kernel: str,
             device.begin()
             device.dispatch(kernel, (params, x_b, w_b, from_float16, bias_b, none), push, x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS)
             device.dispatch(
-                kernel + "_pages",
+                kernel + "_pages" + built,
                 (params, x_b, pages_b, from_pages, bias_b, none, levels_b, None),
                 {**push, "bits": bits, "page_shift": page_len.bit_length() - 1, "idx_at": 64, "levels_at": 32},
                 x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
@@ -1229,13 +1286,66 @@ def test_a_matrix_read_from_its_pages_is_the_float16_matrix(device, kernel: str,
 
 
 @requires_vulkan
+@pytest.mark.parametrize("built", ["", "4"], ids=["general", "four-bits"])
 @pytest.mark.parametrize("rows, hidden, outputs, count, per_row", SELECT_CASES)
-def test_a_slot_s_pages_are_the_ones_its_slot_chose(device, rows: int, hidden: int, outputs: int, count: int, per_row: int):
+def test_a_slot_s_pages_are_the_ones_its_slot_chose(device, rows: int, hidden: int, outputs: int, count: int, per_row: int, built: str):
     """y[s] = x[s / per_row] W[chosen[s]]^T + bias + residual over pages: each slot reads the
     expert it chose through the table that says where every expert's coordinates and levels begin.
     The experts are of different widths and page sizes, and lie in one binding of coordinates and
-    one of levels with junk between them."""
+    one of levels with junk between them. Where every expert's pages are of four bits and 512
+    weights, the kernel built for them gives what the general one gives, to the bit."""
     rng = np.random.default_rng(1)
+    slots = rows * per_row
+    x = rng.standard_normal((rows, hidden)).astype(np.float32)
+    chosen = rng.integers(0, count, slots).astype(np.uint32)
+    bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+    residual = rng.standard_normal((slots, outputs)).astype(np.float32)
+    streams, tables, matrices = bytearray(b"\xFF" * 64), [], []
+    all_levels = bytearray(b"\xFF" * 32)
+    for index in range(count):
+        bits, page_len = (4, 512) if built else (1 + index % 8, (512, 16, 8, 64, 4, 2, 1024, 32)[index % 8])
+        w, stream, levels = _as_pages(rng, outputs, hidden, bits, page_len)
+        streams += bytes(-len(streams) % 8)
+        all_levels += bytes(-len(all_levels) % 8)
+        tables += [len(streams), len(all_levels), bits, page_len.bit_length() - 1]
+        streams += stream
+        all_levels += levels.tobytes()
+        matrices.append(w)
+    matrices = np.stack(matrices)
+    x_b, y_b, chosen_b = [device.buffer(array.nbytes) for array in (x, residual, chosen)]
+    built_b = device.buffer(residual.nbytes)  # where the kernel built for four bits writes
+    bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
+    pages_b, levels_b, table_b = device.buffer(-(-len(streams) // 4) * 4), device.buffer(len(all_levels)), device.buffer(16 * count)
+    for buffer, array in zip((x_b, y_b, built_b, bias_b, chosen_b), (x, residual, residual, bias, chosen)):
+        buffer.write(array)
+    pages_b.write(np.frombuffer(bytes(streams), np.uint8))
+    levels_b.write(np.frombuffer(bytes(all_levels), np.uint8))
+    table_b.write(np.array(tables, np.uint32))
+    params = device.buffer(32)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    said = {"inputs": hidden, "outputs": outputs, "x_stride": hidden, "y_stride": outputs, "flags": 3, "select": 1, "per_row": per_row, "bits": 0, "page_shift": 0, "idx_at": 0, "levels_at": 0}
+    groups = (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
+    device.begin()
+    device.dispatch("linear_pages", (params, x_b, pages_b, y_b, bias_b, chosen_b, levels_b, table_b), said, x=groups, y=slots)
+    if built:
+        device.dispatch("linear_pages" + built, (params, x_b, pages_b, built_b, bias_b, chosen_b, levels_b, table_b), said, x=groups, y=slots)
+    device.submit()
+    got = y_b.read(np.empty((slots, outputs), np.float32))
+    if built:
+        assert np.array_equal(got, built_b.read(np.empty((slots, outputs), np.float32))), (rows, hidden, outputs, count, per_row)
+    want = np.einsum("rk,rok->ro", x.repeat(per_row, axis=0), matrices[chosen].astype(np.float32)) + bias.astype(np.float32) + residual
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
+
+
+@requires_vulkan
+def test_a_slot_whose_expert_s_table_says_so_is_left_to_another_dispatch(device) -> None:
+    """The top bit of an expert's third word in the table says its pages lie in what another
+    dispatch binds: a slot that chose that expert writes nothing, and its row of y stays as it
+    was, for the other dispatch to write. Two dispatches over the slots, each with the bit on the
+    experts the other binds, give what one gives over them all; and one with the bit on every
+    expert leaves y as it found it."""
+    rng = np.random.default_rng(1)
+    rows, hidden, outputs, count, per_row = 4, 64, 32, 5, 2
     slots = rows * per_row
     x = rng.standard_normal((rows, hidden)).astype(np.float32)
     chosen = rng.integers(0, count, slots).astype(np.uint32)
@@ -1255,25 +1365,75 @@ def test_a_slot_s_pages_are_the_ones_its_slot_chose(device, rows: int, hidden: i
     matrices = np.stack(matrices)
     x_b, y_b, chosen_b = [device.buffer(array.nbytes) for array in (x, residual, chosen)]
     bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
-    pages_b, levels_b, table_b = device.buffer(-(-len(streams) // 4) * 4), device.buffer(len(all_levels)), device.buffer(16 * count)
+    pages_b, levels_b = device.buffer(-(-len(streams) // 4) * 4), device.buffer(len(all_levels))
+    table_b = device.buffer(16 * count)
     for buffer, array in zip((x_b, y_b, bias_b, chosen_b), (x, residual, bias, chosen)):
         buffer.write(array)
     pages_b.write(np.frombuffer(bytes(streams), np.uint8))
     levels_b.write(np.frombuffer(bytes(all_levels), np.uint8))
-    table_b.write(np.array(tables, np.uint32))
     params = device.buffer(32)
     params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
-    device.begin()
-    device.dispatch(
-        "linear_pages",
-        (params, x_b, pages_b, y_b, bias_b, chosen_b, levels_b, table_b),
-        {"inputs": hidden, "outputs": outputs, "x_stride": hidden, "y_stride": outputs, "flags": 3, "select": 1, "per_row": per_row, "bits": 0, "page_shift": 0, "idx_at": 0, "levels_at": 0},
-        x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
-        y=slots,
-    )
-    device.submit()
+    words = np.array(tables, np.uint32).reshape(count, 4)
+    somewhere = (chosen.min() + 1) % count  # an expert whose slots one dispatch binds, and the other leaves
+
+    def run(elsewhere: np.ndarray) -> None:
+        table_b.write(np.where(elsewhere[:, None], words | np.array([0, 0, 1 << 31, 0], np.uint32), words).reshape(-1))
+        device.begin()
+        device.dispatch(
+            "linear_pages",
+            (params, x_b, pages_b, y_b, bias_b, chosen_b, levels_b, table_b),
+            {"inputs": hidden, "outputs": outputs, "x_stride": hidden, "y_stride": outputs, "flags": 3, "select": 1, "per_row": per_row, "bits": 0, "page_shift": 0, "idx_at": 0, "levels_at": 0},
+            x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
+            y=slots,
+        )
+        device.submit()
+
+    run(np.ones(count, bool))
+    np.testing.assert_array_equal(y_b.read(np.empty((slots, outputs), np.float32)), residual)  # every slot left to another dispatch
+    elsewhere = np.arange(count) != somewhere
+    run(~elsewhere)
+    run(elsewhere)
     want = np.einsum("rk,rok->ro", x.repeat(per_row, axis=0), matrices[chosen].astype(np.float32)) + bias.astype(np.float32) + residual
     np.testing.assert_allclose(y_b.read(np.empty((slots, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+    assert (chosen == somewhere).any() and (chosen != somewhere).any()
+
+
+def test_where_a_byte_is_past_what_a_push_constant_holds_the_buffer_is_bound_from_nearer() -> None:
+    """`Equations.from_nearer`: a byte a push constant holds, 32 bits of it, leaves the buffer whole;
+    past it the buffer is bound from 256 bytes before the byte at most and the byte told from
+    there. A host that binds whole buffers only, as Godot's does, writes no further than that."""
+    assert Equations.from_nearer("buffer", 0) == ("buffer", 0)
+    assert Equations.from_nearer("buffer", 2**32 - 1) == ("buffer", 2**32 - 1)
+    assert Equations.from_nearer("buffer", 2**32) == (("buffer", 2**32), 0)
+    assert Equations.from_nearer("buffer", 2**32 + 2**31 + 300) == (("buffer", 2**32 + 2**31 + 256), 44)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("codec", ["spline_quantile", "quantile_curve"])
+def test_levels_are_written_right_past_4_gib_into_a_buffer(device, equations, codec: str) -> None:
+    """A buffer wider than a push constant's 32 bits of a byte: the levels written at a byte past
+    4 GiB into it are the tensor's own, and the byte they would have wrapped to, the buffer's
+    start, is left as it was."""
+    try:
+        big = device.buffer(2**32 + (1 << 20))
+    except HostError as refused:
+        pytest.skip(f"this device makes no buffer of 4 GiB: {refused}")
+    blob = encode_tensor("w", _tensors()["gaussian"][:70], CodecConfig(codec=codec, bits=4, page_size=512))
+    raw, data = of_blob(blob)
+    payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+    payload.write(raw)
+    device.begin()
+    whole = equations.levels(payload, data)
+    device.submit()
+    guard = np.arange(4096, dtype=np.uint8).tobytes()
+    big.write(guard)
+    at = 2**32 + 4096
+    device.begin()
+    assert equations.levels(payload, data, out=(big, at)) is big
+    device.submit()
+    want = whole.read(np.empty(whole.size // 4, np.uint32))
+    np.testing.assert_array_equal(big.read(np.empty(whole.size // 4, np.uint32), at), want)
+    assert big.read(np.empty(4096, np.uint8)).tobytes() == guard
 
 
 @requires_vulkan

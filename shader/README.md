@@ -131,7 +131,10 @@ An archive encoded with `--curve-record` ([`docs/curve-records.md`](../docs/curv
 runs as it is: a `spline_quantile` page's curve is a 35-, 67- or 73-bit record in place of its
 float16 knots, and `decode_spline_quantile` computes the knots from it first, to the bit the
 Python decoders give, so nothing else in a step changes. Under `pages` the levels it makes from
-the record are what the step reads.
+the record are what the step reads. The levels alone are `levels_spline_record`'s, a thread to a
+page: the other kernel gives a workgroup of 64 threads to a page for the 512 weights it
+writes, and a page's five barriers cost more than the arithmetic of its levels, which was a
+third of a GLM-5.3-Flash token under `stream` before it.
 
 A linear-attention layer keeps two states a layer, and they are what a prompt starts from empty:
 the convolution's last inputs, a channel's four, and the rule's, a head's matrix. `reset` empties
@@ -153,6 +156,16 @@ recorded again as it runs, ends after each layer's router, and goes on once the 
 chose are read from the archive into one buffer with room for a chunk's worth of picks, a slot a
 matrix, their levels made in the batch that reads them. A model far larger than the device's
 memory runs so, a token reading only the experts its rows chose.
+
+`kept=N` keeps N experts of each layer on the device from step to step, the least recently
+chosen the first out: a token that chooses one of them reads nothing for it, its pages and
+their levels lying where the step that read them put them. The kept rooms are a block a layer,
+bound on their own, since a binding and a table's word reach 4 GiB; the expert kernels run
+once for the block of a layer's kept rooms and once for the rooms of a step's own, a table's
+third word saying of every other expert that its pages are not there. A cut that chooses more
+than half a layer's kept rooms at once, as a prompt's rows do between them, keeps what the
+layer has and puts nothing out. On GLM-5.3-Flash the 32 most lately chosen experts of a layer
+hold 54% of a token's picks over 200 tokens, and cost 18 GiB: 2.85 tokens a second, from 2.31.
 
 A decoder step is recorded once as a batch of dispatches and run again for every token: it reads
 its position from a small block of parameters that its last kernel advances, and writes the token
@@ -280,6 +293,11 @@ passed until something larger ran.
   first 4 GiB, decoded to nothing finite, where the same bytes in a buffer of their own decoded
   exactly; a range 256 bytes smaller reads right. So the host binds that much and says it through
   `wq_info`, and what lies past it is bound from nearer, as what lies past 4 GiB always was.
+- **A push constant holds 32 bits of a byte.** A decoder told to write past 4 GiB into a buffer
+  bound whole wraps to the buffer's start, and writes there: under `stream` with experts kept,
+  the levels of layer 42 landed in layer 5's rooms. The Python host binds the buffer from 256
+  bytes before the byte at most and tells the byte from there (`Equations.from_nearer`); a
+  script that binds whole buffers only, as Godot's does, writes no further than 4 GiB into one.
 - **A read that straddles a buffer's end is each device's own to answer.** A bias of an odd
   number of halves was read as a whole 32-bit word, half of it past the end of its buffer: the
   Radeon gave the half that was there, and llvmpipe the whole word as zero, so the last output
@@ -397,7 +415,9 @@ model under `pages` gives the logits and the tokens it gives under `weights`, to
 archive that codes its tensors of one dimension in pages too, as `--quantize-1d` keeps them, is
 opened under the three and is torch's, its gains and its biases expanded as under `weights`. A
 mixture under `stream` is torch's too, the device holding none of its experts, and a cut reads
-each layer's chosen and no other. GLM-5.3-Flash's hyper-connection gates, its clamped activation
+each layer's chosen and no other; with experts kept, one kept is read by nothing, a room put
+out and filled again holds its new expert's bytes, and the slot a table leaves to another
+dispatch writes nothing. GLM-5.3-Flash's hyper-connection gates, its clamped activation
 and each of its two attentions are held to transformers' own modules, and the whole model to
 transformers' `Glm5NextTextModel` on a tiny checkpoint written as the release names its tensors. A
 buffer's bytes come back as they went in each kind of

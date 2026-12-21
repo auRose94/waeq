@@ -47,6 +47,9 @@ SHADERS: dict[str, Shader] = {
     # the page equations: a tensor's pages to its weights, in float16
     "decode_entropy_levels": Shader("decode_entropy_levels.comp"),
     "decode_spline_quantile": Shader("decode_spline_quantile.comp"),
+    # the levels alone of pages whose knots come from records, a thread a page: what the
+    # residencies `pages` and `stream` have made where the kernel above gives a page a workgroup
+    "levels_spline_record": Shader("levels_spline_record.comp"),
     "decode_quantile_curve": Shader("decode_quantile_curve.comp"),
     "decode_passthrough": Shader("decode_passthrough.comp"),
     # the division and the float16 conversions of the device and of waeq_float.glsl, for tests
@@ -62,6 +65,10 @@ SHADERS: dict[str, Shader] = {
     # the same two over a matrix's pages, the residency `pages` of waeq.shader.model
     "linear_pages": Shader("linear.comp", defines=("PAGES",)),
     "linear16_pages": Shader("linear.comp", defines=("PAGES", "M_TILE=16")),
+    # a token's kernel over pages of four bits a coordinate and 512 weights a page, built for them:
+    # the width and the size constants of the shader, and a lane's eight coordinates one word. The
+    # model gives it a tensor's pages only where they are of that width and that size
+    "linear_pages4": Shader("linear.comp", defines=("PAGES", "P_BITS=4", "P_SHIFT=9")),
     "rmsnorm": Shader("rmsnorm.comp"),
     "rope": Shader("rope.comp"),
     "attention": Shader("attention.comp"),
@@ -133,7 +140,7 @@ def source_text(name: str) -> str:
         return _INCLUDE.sub(included, path.read_text())
 
     text = open(GLSL_DIR / shader.source)
-    defines = "".join(f"#define {define}\n" for define in shader.defines)
+    defines = "".join(f"#define {define.replace('=', ' ')}\n" for define in shader.defines)
     # the defines go after #version, where they must
     version, rest = text.split("\n", 1)
     return f"{version}\n{defines}{rest}"

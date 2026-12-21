@@ -40,6 +40,9 @@
 // where they lie (waeq_pages.glsl): a tensor's coordinates bound at binding 2 and its levels at
 // binding 6, and where it selects, a table at binding 7 that says of each expert where its
 // coordinates begin, where its levels begin, its width and its page size, four words an expert.
+// The top bit of the third word, a width's own never being more than eight, says the expert's
+// pages lie in what another dispatch binds: a slot that chose the expert writes nothing here,
+// and the other dispatch writes its row of y.
 // A lane asks for its eight coordinates as it asks for eight weights, and makes each pair's word
 // from the levels of its page: what is multiplied is the word it would have read. The steps of a
 // row that fill no whole group of AHEAD are taken one at a time, and a step the row does not have
@@ -85,7 +88,8 @@ float bias_at(uint n) {
 void read_pages(uint m) {
     if (select != 0u) {
         uint at = 4u * chosen.values[m];
-        set_pages(tables.words[at + 2u], tables.words[at + 3u], tables.words[at], tables.words[at + 1u], outputs * inputs);
+        // the top bit of the third word says the expert's pages lie in what another dispatch binds
+        set_pages(tables.words[at + 2u] & 0x7FFFFFFFu, tables.words[at + 3u], tables.words[at], tables.words[at + 1u], outputs * inputs);
     } else {
         set_pages(bits, page_shift, idx_at, levels_at, outputs * inputs);
     }
@@ -169,7 +173,7 @@ void main() {
         float xb[4][V];
         for (uint s = 0u; s < full; s += AHEAD) {
             uvec2 held[AHEAD];
-            for (uint i = 0u; i < AHEAD; i++) held[i] = stream(row + (s + i) * STEP + l * V);
+            for (uint i = 0u; i < AHEAD; i++) held[i] = step_of(row + (s + i) * STEP + l * V);
             ASK(xa, 0u, s * STEP + l * V)
             for (uint i = 0u; i < AHEAD; i++) {
                 uint k = (s + i) * STEP + l * V;
@@ -179,7 +183,7 @@ void main() {
         // the last whole steps, fewer than AHEAD of them: one at a time
         for (uint s = full; s < steps; s++) {
             uint k = s * STEP + l * V;
-            uvec2 held = stream(row + k);
+            uvec2 held = step_of(row + k);
             ASK(xa, 0u, k)
             PAGE_STEP(held, row + k, k, s + 1u < steps)
         }
@@ -256,6 +260,20 @@ float pair(uint word, uint x0, uint k) {
     return dot(unpackHalf2x16(word), vec2(x.values[x0 + k], x.values[x0 + k + 1u]));
 }
 
+#if defined(PAGES) && defined(P_BITS)
+// A lane's eight weights over pages built for four bits a coordinate: the pair `p`'s two
+// coordinates are shifts by constants of the one word `held` is, and no window is moved on. The
+// page is a pair's own, as in the general kernel: where a row begins inside a word of
+// coordinates, eight can reach from one page into the next. What it adds is the general
+// kernel's to the bit.
+void add_pairs(inout float acc, uvec2 held, uint f, uint x0, uint k) {
+    for (uint p = 0u; p < V / 2u; p++) {
+        uint c0 = (held.x >> (8u * p)) & 15u;
+        uint c1 = (held.x >> (8u * p + 4u)) & 15u;
+        acc += pair(pair_word((f + 2u * p) >> p_shift, c0, c1), x0, k + 2u * p);
+    }
+}
+#else
 #ifdef PAGES
 // A lane's eight weights over pages, four pairs added as the float16 kernel adds its four: from
 // the coordinates in `held`, the step at `f` in the tensor.
@@ -266,6 +284,7 @@ void add_pairs(inout float acc, inout uvec2 held, uint f, uint x0, uint k) {
     }
 }
 #endif
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
@@ -274,6 +293,11 @@ void main() {
     uint n = gl_WorkGroupID.x * WAVE_OUTPUTS + r;
     uint m = gl_WorkGroupID.y;  // a row of y: a token's, or a slot where the kernel selects
     if (select != 0u && m >= params.values[1] * per_row) return;  // past the slots there are
+#ifdef PAGES
+    // a slot whose expert's table says its pages lie in what another dispatch binds: that one
+    // writes its row of y, and this one leaves it
+    if (select != 0u && (tables.words[4u * chosen.values[m] + 2u] & 0x80000000u) != 0u) return;
+#endif
     // where the row of the matrix begins (an expert's where the slot chose one), and the row of
     // x its slot belongs to
     uint at = (select != 0u ? chosen.values[m] * select : 0u) + n * (inputs / 2u);
@@ -290,7 +314,7 @@ void main() {
         uint full = steps / AHEAD * AHEAD;
         for (uint s = 0u; s < full; s += AHEAD) {
             uvec2 held[AHEAD];
-            for (uint i = 0u; i < AHEAD; i++) held[i] = stream(row + (s + i) * STEP + l * V);
+            for (uint i = 0u; i < AHEAD; i++) held[i] = step_of(row + (s + i) * STEP + l * V);
             for (uint i = 0u; i < AHEAD; i++) {
                 uint k = (s + i) * STEP + l * V;
                 add_pairs(acc, held[i], row + k, x0, k);
@@ -299,7 +323,7 @@ void main() {
         // the last whole steps, fewer than AHEAD of them: one at a time
         for (uint s = full; s < steps; s++) {
             uint k = s * STEP + l * V;
-            uvec2 held = stream(row + k);
+            uvec2 held = step_of(row + k);
             add_pairs(acc, held, row + k, x0, k);
         }
 #else

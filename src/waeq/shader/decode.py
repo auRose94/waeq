@@ -274,8 +274,9 @@ class Equations:
             out, at = out
             if at % 4:
                 raise ValueError(f"a decode writes its weights from byte {at}, not on a word")
+            whole, (out, at) = out, self.from_nearer(out, at)
         else:
-            at = 0
+            whole, at = out, 0
         payload, data = self.within_reach(payload, data)
         if data.codec == "passthrough":
             self._passthrough(payload, data, out, at, independent)
@@ -287,7 +288,7 @@ class Equations:
             self._entropy(payload, data, out, at, code, independent)
         else:
             raise ValueError(f"the shaders do not read pages of {data.codec!r}")
-        return out
+        return whole
 
     def levels(
         self, payload: Buffer, data: PageData, *, out: Buffer | tuple[Buffer, int] | None = None, independent: bool = False
@@ -305,17 +306,30 @@ class Equations:
             raise ValueError(f"the page decoders write no levels for {data.codec!r}")
         if out is None:
             out = self.device.buffer(levels_bytes(data))
-        at = 0
+        whole, at = out, 0
         if isinstance(out, tuple):
             out, at = out
             if at % 4:
                 raise ValueError(f"the levels are written from byte {at}, not on a word")
+            whole, (out, at) = out, self.from_nearer(out, at)
         payload, data = self.within_reach(payload, data)
         if data.codec == "spline_quantile":
             self._spline(payload, data, out, at, independent, levels_only=True)
         else:
             self._chebyshev(payload, data, out, at, independent, levels_only=True)
-        return out
+        return whole
+
+    @staticmethod
+    def from_nearer(out: Buffer, at: int) -> tuple[Buffer | tuple[Buffer, int], int]:
+        """A buffer and the byte in it a decoder writes at, as its dispatch takes them: the
+        buffer whole and the byte told, where a push constant holds the byte, 32 bits of it;
+        and where it does not, the buffer bound from 256 bytes before the byte at most and the
+        byte told from there. A host that binds whole buffers only, as Godot's does, writes no
+        further than 4 GiB into one for that reason."""
+        if at < 2**32:
+            return out, at
+        base = at // 256 * 256
+        return (out, base), at - base
 
     def within_reach(self, payload: Buffer, data: PageData) -> tuple[Buffer | tuple[Buffer, int], PageData]:
         """The payload as a binding reaches the whole of a tensor, and the tensor's arrays as
@@ -369,6 +383,23 @@ class Equations:
             knots_at = self._record(data, num_pages, knots)
         else:
             knots_at = {"y_at": self.at(data, "y_knots"), "rec_at": 0, "rec_bits": 0, "tpl_at": 0, "steps_at": 0, "curve_bits": 0, "inner_bits": 0}
+        if levels_only and "curve_record" in data.meta:
+            # a thread a page: the other kernel gives a page a workgroup of 64 threads for the
+            # weights it writes, and its barriers cost more than a page's levels' arithmetic
+            self.device.dispatch(
+                "levels_spline_record",
+                (payload, out, (self.axis, self.axis_at(bits))),
+                {
+                    "num_pages": num_pages,
+                    "levels": 1 << bits,
+                    "x_at": self.at(data, "x_knots"),
+                    "out_at": at,
+                    **{key: knots_at[key] for key in ("rec_at", "rec_bits", "tpl_at", "steps_at", "curve_bits", "inner_bits")},
+                },
+                x=(num_pages + 63) // 64,
+                independent=independent,
+            )
+            return
         self.device.dispatch(
             "decode_spline_quantile",
             (payload, out, (self.axis, self.axis_at(bits))),
