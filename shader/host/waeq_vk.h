@@ -21,6 +21,12 @@
  * stretches in order and waits. wq_flush waits not at all, and wq_free neither, a buffer a
  * queued stretch binds being held by the pins until the slot that queued it is begun again.
  *
+ * The sets of the dispatches are kept in a table a slot holds, in pools a begin does not
+ * reset: a set is kept for eight bindings the second time they are given, for under a stream
+ * only about half of a token's bindings are the same from token to token. A buffer made or freed
+ * empties every table, that a set made for one buffer's bytes is never bound again by its id;
+ * the pools of an emptied table go at the slot's next begin.
+ *
  * Every call clears the error of the call before it, so wq_error() describes the call that
  * just failed. Functions return 0 or NULL on failure.
  */

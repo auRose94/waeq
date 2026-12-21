@@ -21,6 +21,13 @@
  *   wq_free       waits not at all: the pins hold a buffer a queued stretch binds, as one a
  *                 recorded batch binds, and the last pin only falls in wq_begin, which has
  *                 waited for its slot by then.
+ * The sets of the dispatches are kept: a dispatch whose eight bindings were given before is
+ * given its set again out of a table of the slot, in pools a begin leaves alone. A set is kept
+ * for bindings the second time they are given and not the first, for a stream records its token
+ * again and again and the experts it reads lie somewhere else every time. A buffer made or freed
+ * empties every table, that a set may never say a buffer's id of another buffer's bytes than the
+ * one it was made for; the pools of an emptied table go at the next begin of their slot, which
+ * has waited by then for all that bound their sets.
  * Where the device has no timeline semaphores, the host has none of this: every submit queues
  * and waits as it did, and wq_submit_later is refused.
  */
@@ -62,7 +69,30 @@ typedef struct Slot {
     uint32_t dispatches;
     uint32_t *pins; /* the ids of the buffers its dispatches bind */
     int n_pins, cap_pins;
+    VkDescriptorPool *kept; /* the pools the kept sets come from, a begin leaving them alone */
+    int n_kept, cap_kept;
+    uint32_t kept_sets_left; /* free sets in the last of them */
+    VkDescriptorPool *retired; /* the pools of a table emptied, that go at the next begin */
+    int n_retired, cap_retired;
+    struct Cache *cache; /* the bindings a dispatch was given more than once, and the set made for them */
+    uint64_t *seen; /* the hash of the bindings a dispatch was given once, that the second time be known */
+    uint32_t age; /* the table's age: an entry is someone's while it says it, a hash seen while it was stamped with it */
+    int n_cache;
 } Slot;
+
+/* The most the table of a slot holds. A token under a stream asks for some two thousand
+ * bindings, about half of them the same from token to token: kept on the second asking, they are
+ * a third of the table and their search short. A table that fills is emptied, and fills again
+ * from what is asked of it next. */
+#define CACHE_SETS (1 << 12)
+
+typedef struct Cache {
+    uint64_t hash; /* of the eight pairs, to ask the table by */
+    uint32_t ids[WQ_BINDINGS];
+    uint64_t offsets[WQ_BINDINGS];
+    VkDescriptorSet set;
+    uint32_t age;
+} Cache;
 
 typedef struct {
     VkBuffer handle;
@@ -77,6 +107,7 @@ typedef struct {
 
 static void destroy_buffer(WqVk *v, Buf *b);
 static void forget_pins(WqVk *v, Slot *slot);
+static void forget_sets(WqVk *v);
 
 struct WqVk {
     VkInstance instance;
@@ -259,9 +290,16 @@ static void teardown(WqVk *v) {
         for (int i = 0; i < v->n_bufs; i++)
             if (v->bufs[i].live)
                 destroy_buffer(v, &v->bufs[i]);
-        for (int slot = 0; slot < SLOTS; slot++)
+        for (int slot = 0; slot < SLOTS; slot++) {
             for (int i = 0; i < v->slots[slot].n_pools; i++)
                 vkDestroyDescriptorPool(v->device, v->slots[slot].pools[i], NULL);
+            for (int i = 0; i < v->slots[slot].n_kept; i++)
+                vkDestroyDescriptorPool(v->device, v->slots[slot].kept[i], NULL);
+            for (int i = 0; i < v->slots[slot].n_retired; i++)
+                vkDestroyDescriptorPool(v->device, v->slots[slot].retired[i], NULL);
+            free(v->slots[slot].cache);
+            free(v->slots[slot].seen);
+        }
         for (int i = 0; i < v->n_pipes; i++)
             vkDestroyPipeline(v->device, v->pipes[i], NULL);
         vkDestroyPipelineLayout(v->device, v->pipe_layout, NULL);
@@ -277,6 +315,8 @@ static void teardown(WqVk *v) {
     for (int slot = 0; slot < SLOTS; slot++) {
         free(v->slots[slot].pools);
         free(v->slots[slot].pins);
+        free(v->slots[slot].kept);
+        free(v->slots[slot].retired);
     }
     free(v->pipes);
     free(v->push_bytes);
@@ -441,6 +481,7 @@ static uint32_t make_buffer(WqVk *v, uint64_t size, int want) {
         vkMapMemory(v->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->map);
     b->size = size;
     b->live = 1;
+    forget_sets(v);
     return (uint32_t)slot;
 }
 
@@ -665,6 +706,7 @@ void wq_free(WqVk *v, uint32_t buffer) {
     b->dead = 1;
     if (!b->pins)
         destroy_buffer(v, b);
+    forget_sets(v);
 }
 
 uint64_t wq_size(WqVk *v, uint32_t buffer) {
@@ -940,6 +982,191 @@ static int new_pool(WqVk *v, int slot) {
     return 1;
 }
 
+/* A pool for the sets the table keeps: what a begin leaves alone, that bindings given again ask
+ * for their set over the cuts that record them. */
+static int new_kept_pool(WqVk *v, Slot *into) {
+    if (into->n_kept == into->cap_kept) {
+        int cap = into->cap_kept ? into->cap_kept * 2 : 4;
+        VkDescriptorPool *grown = realloc(into->kept, (size_t)cap * sizeof *grown);
+        if (!grown) {
+            set_error("out of memory");
+            return 0;
+        }
+        into->kept = grown;
+        into->cap_kept = cap;
+    }
+    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = POOL_SETS * WQ_BINDINGS};
+    VkDescriptorPoolCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = POOL_SETS, .poolSizeCount = 1, .pPoolSizes = &size};
+    TRY(vkCreateDescriptorPool(v->device, &info, NULL, &into->kept[into->n_kept]));
+    into->n_kept++;
+    into->kept_sets_left = POOL_SETS;
+    return 1;
+}
+
+/* The table of a slot, made the first time a dispatch of it asks. Fresh memory is the first age:
+ * no entry says it, and no hash was stamped with it. */
+static int new_cache(Slot *into) {
+    if (into->cache)
+        return 1;
+    struct Cache *cache = calloc(CACHE_SETS, sizeof(Cache));
+    uint64_t *seen = calloc(CACHE_SETS, sizeof *seen);
+    if (!cache || !seen) {
+        free(cache);
+        free(seen);
+        set_error("out of memory");
+        return 0;
+    }
+    into->cache = cache;
+    into->seen = seen;
+    into->age = 1;
+    return 1;
+}
+
+/* The pools a slot's kept sets were made in are asked for none again: what was recorded before
+ * may still bind their sets, so they stand until the slot's next begin, which has waited for it. */
+static int retire_kept(Slot *into) {
+    if (into->n_retired + into->n_kept > into->cap_retired) {
+        int cap = into->cap_retired ? into->cap_retired : 4;
+        while (cap < into->n_retired + into->n_kept)
+            cap *= 2;
+        VkDescriptorPool *grown = realloc(into->retired, (size_t)cap * sizeof *grown);
+        if (!grown) {
+            set_error("out of memory");
+            return 0;
+        }
+        into->retired = grown;
+        into->cap_retired = cap;
+    }
+    for (int i = 0; i < into->n_kept; i++)
+        into->retired[into->n_retired++] = into->kept[i];
+    into->n_kept = 0;
+    into->kept_sets_left = 0;
+    return 1;
+}
+
+/* A slot's table is emptied: no entry is anyone's, and no hash was seen; the pools its sets were
+ * made in are retired. Nothing recorded from here binds one of their sets, and what was recorded
+ * before is run or dropped by the slot's next begin, where they go. The age is counted up to the
+ * end of its word and begun again over a table of fresh memory, where no entry says any age. */
+static int empty_cache(Slot *into) {
+    if (!retire_kept(into))
+        return 0;
+    into->n_cache = 0;
+    if (into->cache && into->age == 0xFFFFFFFFu) {
+        memset(into->cache, 0, CACHE_SETS * sizeof(Cache));
+        into->age = 0;
+    }
+    into->age++;
+    return 1;
+}
+
+/* The eight pairs of a dispatch, hashed to ask the table by. */
+static uint64_t hash_of(const uint32_t *ids, const uint64_t *offsets) {
+    uint64_t hash = 1469598103934665603ull;
+    unsigned char const *bytes = (unsigned char const *)ids;
+    for (size_t at = 0; at < sizeof(uint32_t[WQ_BINDINGS]); at++)
+        hash = (hash ^ bytes[at]) * 1099511628211ull;
+    bytes = (unsigned char const *)offsets;
+    for (size_t at = 0; at < sizeof(uint64_t[WQ_BINDINGS]); at++)
+        hash = (hash ^ bytes[at]) * 1099511628211ull;
+    return hash;
+}
+
+/* The set the bindings were given before and kept for, or none. An entry that is no one's ends
+ * the search: nothing is taken out of the table but everything at once. */
+static VkDescriptorSet cached_set(Slot *into, uint64_t hash, const uint32_t *ids, const uint64_t *offsets) {
+    for (uint32_t at = (uint32_t)hash & (CACHE_SETS - 1u); into->cache[at].age == into->age; at = (at + 1u) & (CACHE_SETS - 1u)) {
+        Cache *entry = &into->cache[at];
+        if (entry->hash == hash && !memcmp(entry->ids, ids, sizeof entry->ids) &&
+            !memcmp(entry->offsets, offsets, sizeof entry->offsets))
+            return entry->set;
+    }
+    return VK_NULL_HANDLE;
+}
+
+/* Whether the bindings were given before once, asked by the top of their hash in a table of its
+ * own: one hash stands in a place for whatever was seen there before, and bindings seen once and
+ * then passed over make their set another time. */
+static int seen_before(Slot *into, uint64_t hash) {
+    uint64_t stamped = hash ^ ((uint64_t)into->age << 32);
+    uint64_t at = (hash >> 20) & (CACHE_SETS - 1u);
+    if (into->seen[at] == stamped)
+        return 1;
+    into->seen[at] = stamped;
+    return 0;
+}
+
+/* A set for the bindings: the one kept for them, where there is one; else one made now, kept for
+ * them where they were given before once, out of a pool a begin leaves alone; else one out of the
+ * pools a begin resets, as every dispatch's was before there was a table. A dispatch that binds
+ * no buffer is never kept. */
+static VkDescriptorSet descriptor_set(WqVk *v, Slot *into, int bound, const uint32_t *ids, const uint64_t *offsets,
+                                      VkDescriptorBufferInfo *infos) {
+    uint64_t hash = 0;
+    int keep = 0;
+    if (bound) {
+        if (into->n_cache == CACHE_SETS && !empty_cache(into))
+            return VK_NULL_HANDLE;
+        if (!new_cache(into))
+            return VK_NULL_HANDLE;
+        hash = hash_of(ids, offsets);
+        VkDescriptorSet again;
+        if ((again = cached_set(into, hash, ids, offsets)) != VK_NULL_HANDLE)
+            return again; /* the bindings were given before, and their set says it all again */
+        keep = seen_before(into, hash);
+    }
+    VkDescriptorPool pool;
+    if (keep) {
+        if (!into->kept_sets_left && !new_kept_pool(v, into))
+            return VK_NULL_HANDLE;
+        pool = into->kept[into->n_kept - 1];
+        into->kept_sets_left--;
+    } else {
+        if (!into->sets_left && !new_pool(v, v->recording))
+            return VK_NULL_HANDLE;
+        pool = into->pools[into->n_pools - 1];
+        into->sets_left--;
+    }
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &v->set_layout,
+    };
+    TRY(vkAllocateDescriptorSets(v->device, &alloc, &set));
+    if (keep) {
+        uint32_t at = (uint32_t)hash & (CACHE_SETS - 1u);
+        while (into->cache[at].age == into->age)
+            at = (at + 1u) & (CACHE_SETS - 1u);
+        into->cache[at] = (Cache){.hash = hash, .set = set, .age = into->age};
+        memcpy(into->cache[at].ids, ids, sizeof into->cache[at].ids);
+        memcpy(into->cache[at].offsets, offsets, sizeof into->cache[at].offsets);
+        into->n_cache++;
+    }
+    VkWriteDescriptorSet writes[WQ_BINDINGS];
+    for (int i = 0; i < WQ_BINDINGS; i++)
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = (uint32_t)i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .pBufferInfo = &infos[i],
+        };
+    vkUpdateDescriptorSets(v->device, WQ_BINDINGS, writes, 0, NULL);
+    return set;
+}
+
+/* A buffer was made or freed: its id may come again as another buffer's, whose bytes the sets
+ * the tables hold would read. Every table is emptied, and the pools of their sets go at the next
+ * begin of each: the first dispatches after ask the tables for nothing and make their sets anew. */
+static void forget_sets(WqVk *v) {
+    for (int slot = 0; slot < SLOTS; slot++)
+        empty_cache(&v->slots[slot]);
+}
+
 /* The batch recorded in a slot is not run again: its buffers are no longer bound by it. */
 static void forget_pins(WqVk *v, Slot *slot) {
     for (int i = 0; i < slot->n_pins; i++)
@@ -990,6 +1217,10 @@ int wq_begin(WqVk *v, int slot) {
      * and its sets are free, as its command buffer is reset below and no batch elsewhere binds
      * them. */
     forget_pins(v, into);
+    /* the pools of a table emptied since the last begin: nothing binds their sets now */
+    for (int i = 0; i < into->n_retired; i++)
+        vkDestroyDescriptorPool(v->device, into->retired[i], NULL);
+    into->n_retired = 0;
     for (int i = 0; i < into->n_pools; i++)
         TRY(vkResetDescriptorPool(v->device, into->pools[i], 0));
     into->sets_left = into->n_pools ? POOL_SETS : 0;
@@ -1050,21 +1281,10 @@ static int dispatch(
         set_error("a dispatch needs a workgroup in every dimension");
         return 0;
     }
-    if (!into->sets_left && !new_pool(v, v->recording))
-        return 0;
-    VkDescriptorSetAllocateInfo alloc = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = into->pools[into->n_pools - 1],
-        .descriptorSetCount = 1,
-        .pSetLayouts = &v->set_layout,
-    };
-    VkDescriptorSet set;
-    TRY(vkAllocateDescriptorSets(v->device, &alloc, &set));
-    into->sets_left--;
-    /* Every binding is written, the ones its caller left out too: a shader may read only what
-     * it declares, but an unbound slot is a validation error and a crash on some drivers. */
     VkDescriptorBufferInfo infos[WQ_BINDINGS];
-    VkWriteDescriptorSet writes[WQ_BINDINGS];
+    uint32_t ids[WQ_BINDINGS] = {0};
+    uint64_t ats[WQ_BINDINGS] = {0};
+    int bound = 0;
     for (int i = 0; i < WQ_BINDINGS; i++) {
         Buf *b = &v->bufs[0];
         uint64_t at = 0;
@@ -1078,6 +1298,9 @@ static int dispatch(
                           (unsigned long long)b->size);
                 return 0;
             }
+            ids[i] = buffers[i];
+            ats[i] = at;
+            bound++;
         }
         /* A device binds no more than maxStorageBufferRange of a buffer at once. A payload past
          * that is read a tensor at a time, each from where it lies: the range stops at the limit
@@ -1086,14 +1309,6 @@ static int dispatch(
         if (range > bindable(v))
             range = bindable(v);
         infos[i] = (VkDescriptorBufferInfo){.buffer = b->handle, .offset = at, .range = range};
-        writes[i] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = set,
-            .dstBinding = (uint32_t)i,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .descriptorCount = 1,
-            .pBufferInfo = &infos[i],
-        };
     }
     /* Every buffer is there: the batch being recorded holds them from here. */
     for (int i = 0; i < WQ_BINDINGS; i++) {
@@ -1120,7 +1335,13 @@ static int dispatch(
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
                              0, NULL, 0, NULL);
     }
-    vkUpdateDescriptorSets(v->device, WQ_BINDINGS, writes, 0, NULL);
+    /* Every binding is said by the set, the ones the caller left out too: a shader may read only
+     * what it declares, but an unbound slot is a validation error and a crash on some drivers.
+     * The set was written where it was made, and the bindings a set says are the eight pairs it
+     * was made for, so the one the cache holds says what this dispatch would have it say. */
+    VkDescriptorSet set = descriptor_set(v, into, bound, ids, ats, infos);
+    if (!set)
+        return 0;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipes[p]);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipe_layout, 0, 1, &set, 0, NULL);
     if (push_bytes)

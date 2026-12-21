@@ -848,29 +848,94 @@ def test_a_slot_begun_again_while_its_later_submits_are_still_queued_is_safe(dev
     np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
 
 
+def _software_alone(device: Device) -> Device:
+    """A device of its own on the software device, where a test tries what would race a hardware
+    queue, or wants a buffer's id to be given away again to the next buffer made, as it is only on
+    a device where nothing else was freed; none where the device of the tests is not that one."""
+    if not device.is_software:
+        pytest.skip("tried on the software device, that no hardware queue is raced")
+    fresh = Device(-1)
+    if not fresh.is_software:
+        fresh.close()
+        pytest.skip("the device of the test is the one WQ_VK_DEVICE names, and this is not it")
+    return fresh
+
+
 @requires_vulkan
 def test_a_buffer_freed_while_a_queued_stretch_binds_it_is_safe(device) -> None:
     """A stretch queued binds a buffer the host frees before the device has run it: the pins
     hold the buffer until the slot is begun again, which has waited for the queue by then, and
     the id is given away only after, the buffer made of it holding its own bytes."""
-    if not device.is_software:
-        pytest.skip("a later submit is tried on the software device, that no hardware queue is raced")
-    params, wanted = _copier(device)
-    source, held, out = device.buffer(16), device.buffer(16), device.buffer(16)
-    source.write(wanted)
-    device.begin()
-    _copy(device, params, source, held)
-    device.submit(wait=False)
-    was = held.id
-    held.close()
-    device.begin()  # waits for the queued stretch, and its pins fall with it
-    again = device.buffer(16)  # the freed id, given away again
-    assert again.id == was
-    sent = np.array([7.0, 1.0, 7.0, 3.0], np.float32)
-    again.write(sent)
-    _copy(device, params, again, out)
-    device.submit()
-    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
+    with _software_alone(device) as fresh:
+        params, wanted = _copier(fresh)
+        source, held, out = fresh.buffer(16), fresh.buffer(16), fresh.buffer(16)
+        source.write(wanted)
+        fresh.begin()
+        _copy(fresh, params, source, held)
+        fresh.submit(wait=False)
+        was = held.id
+        held.close()
+        fresh.begin()  # waits for the queued stretch, and its pins fall with it
+        again = fresh.buffer(16)  # the freed id, given away again
+        assert again.id == was
+        sent = np.array([7.0, 1.0, 7.0, 3.0], np.float32)
+        again.write(sent)
+        _copy(fresh, params, again, out)
+        fresh.submit()
+        np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
+
+
+@requires_vulkan
+def test_a_set_kept_for_bindings_is_never_bound_again_by_a_freed_buffer_s_id(device) -> None:
+    """A set is kept for eight bindings the second time they are given. A buffer of them freed
+    lets its id go, and every table is emptied: a buffer of the same id after is another buffer,
+    whose bytes the copy of the same bindings reads, and not what the freed one held. A device of
+    its own, that the id freed is the id the next buffer takes."""
+    with _software_alone(device) as fresh:
+        params, wanted = _copier(fresh)
+        source, out = fresh.buffer(16), fresh.buffer(16)
+        source.write(wanted)
+        for _ in range(2):  # given twice: a set is kept for them the second time
+            fresh.begin()
+            _copy(fresh, params, source, out)
+            fresh.submit()
+        was = source.id
+        source.close()
+        fresh.begin()  # the pins fall, and the freed buffer with them
+        again = fresh.buffer(16)  # the id given away again, another buffer
+        assert again.id == was
+        sent = np.array([13.0, 14.0, 15.0, 16.0], np.float32)
+        again.write(sent)
+        _copy(fresh, params, again, out)  # the same ids the set was kept by: the table was emptied
+        fresh.submit()
+        np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
+
+
+@requires_vulkan
+def test_a_table_of_kept_sets_that_fills_is_emptied_and_goes_on_right(device) -> None:
+    """A table holds 4096 kept sets, one for bindings given twice. Given twice each for more
+    bindings than it holds, it fills, is emptied, and the pools of its sets go at the begin after;
+    and every copy reads the four floats its own offsets say, the first of all among them when
+    they are asked again at the end."""
+    with _software_alone(device) as fresh:
+        count = 4096 + 300
+        params, _ = _copier(fresh)
+        source, out = fresh.buffer(4 * (count + 3)), fresh.buffer(4 * count)
+        floats = np.arange(count + 3, dtype=np.float32)
+        source.write(floats)
+        fresh.begin()
+        for i in range(count):
+            bindings = (params, (source, 4 * i), (out, 4 * i))
+            push = {"width": 4, "stride": 4, "skip": 0}
+            fresh.dispatch("slice", bindings, push, x=1)
+            fresh.dispatch("slice", bindings, push, x=1, independent=True)  # the same again, kept
+        fresh.submit()
+        np.testing.assert_array_equal(out.read(np.empty(count, np.float32)), floats[:count])
+        for i in (0, 1, count // 2, count - 1):  # asked again after the table was emptied
+            fresh.begin()
+            fresh.dispatch("slice", (params, (source, 4 * i), (out, 4 * i)), {"width": 4, "stride": 4, "skip": 0}, x=1)
+            fresh.submit()
+        np.testing.assert_array_equal(out.read(np.empty(count, np.float32)), floats[:count])
 
 
 @requires_vulkan
