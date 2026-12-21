@@ -11,6 +11,7 @@ its logits to within float32 noise, and its greedy tokens the same.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -37,7 +38,7 @@ from waeq.math_ops import eval_spline_quantile_pages, normalize_coords, pack_bit
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, PageData, decode, levels_bytes, of_basis, of_blob, of_entry, read_as_pages, readable_as_pages, weight_bytes, weights
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
-from waeq.shader.model import FULL, Layer, RESIDENCIES, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_shape
+from waeq.shader.model import FULL, Layer, RESIDENCIES, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_into, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Buffer, Device, HostError, devices
 from waeq.types import CodecConfig, EncodedBlob
@@ -662,6 +663,36 @@ def test_a_buffer_s_bytes_come_back_as_they_went(device, device_local: bool):
     for sent in (data, data[::-1]):
         buffer.write(sent)
         assert (buffer.read(np.empty_like(data)) == sent).all()
+
+
+@requires_vulkan
+@pytest.mark.parametrize("device_local", [False, True])
+def test_the_host_puts_bytes_into_a_mapped_buffer_s_own_memory(device, device_local: bool, tmp_path: Path) -> None:
+    """`view` is the memory the device reads, where the host may put bytes itself, a file's among
+    them with `read_into`, and `flush` makes them the device's: they come back as they went. None
+    for a buffer the host cannot map, whose `flush` is refused."""
+    payload = bytes(range(256)) * 64
+    source = tmp_path / "pages.bin"
+    source.write_bytes(payload)
+    buffer = device.buffer(len(payload) + 8, device_local=device_local)
+    view = buffer.view(8, len(payload))
+    if view is None:
+        assert not buffer.mapped
+        with pytest.raises(HostError, match="device memory"):
+            buffer.flush(0, 4)
+        return
+    fd = os.open(source, os.O_RDONLY)
+    try:
+        read_into(view, fd, 0)
+    finally:
+        os.close(fd)
+    buffer.flush(8, len(payload))
+    assert buffer.read(np.empty(len(payload), np.uint8), 8).tobytes() == payload
+    view[:4] = b"\x01\x02\x03\x04"
+    buffer.flush(8, 4)
+    assert buffer.read(np.empty(4, np.uint8), 8).tobytes() == b"\x01\x02\x03\x04"
+    with pytest.raises(ValueError, match="lie outside a buffer"):
+        buffer.view(0, len(payload) + 9)
 
 
 @requires_vulkan

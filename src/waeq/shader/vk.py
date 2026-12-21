@@ -162,7 +162,7 @@ class Buffer:
         pointer = library().wq_map(self._device._handle, self.id)
         if not pointer:
             return None
-        return memoryview((ctypes.c_char * size).from_address(pointer + offset))
+        return memoryview((ctypes.c_char * size).from_address(pointer + offset)).cast("B")
 
     def flush(self, offset: int = 0, size: int | None = None) -> None:
         """Make what was written through ``view`` from `offset`, `size` bytes of it, the device's."""
