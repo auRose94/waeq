@@ -2,9 +2,10 @@
 
 **Status:** 2026-12-20. Built and measured. The record is in the codecs, the command line, the bit
 plans, the runtime's gating, the compute shaders and the Godot example. Three widths are offered on
-the command line: 67, 73, and 35 since it passed the test set for it. WoEQ's Rust decoder reads
-the record in a later phase; until then the loader keeps a record archive from the module and
-decodes it here. Every archive that does not ask for a record is byte for byte what it was.
+the command line: 67, 73, and 35 since it passed the test set for it. WoEQ's Rust decoder on the
+CPU reads the record in a later phase; until then the loader keeps a record archive from the
+module and decodes it here. Every archive that does not ask for a record is byte for byte what it
+was.
 
 ## The idea in one paragraph
 
@@ -190,9 +191,13 @@ for it, at the end of [what it costs and what it saves](#what-it-costs-and-what-
   so the coordinates GPTQ chooses are against the curve the archive will have.
 - The decoders. This package unpacks the knots and goes on as today. The compute shaders compute
   a page's knots from its record in `decode_spline_quantile.comp`, where they read the float16
-  knots today, and the Godot example runs the same shader. WoEQ's Rust decoder reads the record
-  in a later phase: until then the loader keeps a record archive from the module, which goes by
-  the codec's name and would look for `y_knots`, and decodes it here.
+  knots today, and the Godot example runs the same shader. Under the residency `pages` the levels
+  are all a page is turned into: the decoders make them once at load, from the record, and the
+  matrix kernels read the coordinates in place, so a token never waits on a knot
+  ([shader/README.md](../shader/README.md)). WoEQ's Rust decoder on the CPU reads the record in a
+  later phase: until then the loader keeps a record archive from the module, which goes by the
+  codec's name and would look for `y_knots`, and decodes it here. Its HIP kernels do read it: a
+  page's knots come from its record in the kernel, so a record archive runs on the GPU as it lies.
 
 ## What it costs and what it saves
 
@@ -295,4 +300,7 @@ Each phase a commit on the branch `curve-record` that left the suite green.
    the same golden pages in `tests/test_shader.py`, to a record the real codec encoded, and to
    torch through a model whose every matrix takes records, on every Vulkan device the host opens.
 5. `benchmarks/bench_curve_record.py` and its results, the numbers of the section before this one.
-6. WoEQ, when its FP8 output dtypes have landed.
+6. WoEQ, when its FP8 output dtypes have landed. Its HIP kernels are ahead of that, on the branch
+   `record-hip`: they rebuild a page's knots from its record in the kernel, and a `--curve-record`
+   archive of the 1.5B runs on the GPU with nothing re-encoded and every tensor to the bit. The
+   decoder on the CPU still keeps the loader's detour above.

@@ -1,8 +1,9 @@
 """The shaders by name, and building them.
 
 The GLSL is in ``shader/glsl``: one Vulkan compute shader to a file. A shader includes
-``waeq_float.glsl`` and nothing else, which holds what several of them need of floating point;
-``source_text`` writes that include into a shader's text, which is how ``glslc`` and an engine
+``waeq_float.glsl`` and nothing else, which holds what several of them need of floating point,
+but the two that read a matrix's pages, with ``PAGES`` defined, include ``waeq_pages.glsl`` too;
+``source_text`` writes those includes into a shader's text, which is how ``glslc`` and an engine
 that compiles at run time both get the same shader. SPIR-V and the host's library are built
 into ``shader/build`` by ``shader/build.sh`` or on first use, and again when a source, an
 include, or this file is newer than what it built.
@@ -30,6 +31,9 @@ HOST_SOURCES = (HOST_SOURCE, SHADER_DIR / "host" / "waeq_vk.h", Path(__file__).r
 # builds the pipeline, so nothing is lost at run time.
 GLSLC_FLAGS = ("-O0",)
 
+# What the kernels that read a matrix's pages share, included by the shaders that define PAGES.
+PAGES_HELPERS = "waeq_pages.glsl"
+
 _INCLUDE = re.compile(r'^[ \t]*#include[ \t]+"([^"]+)"', re.MULTILINE)
 
 
@@ -51,9 +55,13 @@ SHADERS: dict[str, Shader] = {
     # the model: a Llama-family decoder layer (RMSNorm, rotary attention with grouped queries,
     # a gated MLP), a layer of experts, and a linear-attention layer: one recorded batch to a step
     "embed": Shader("embed.comp"),
+    "embed_pages": Shader("embed.comp", defines=("PAGES",)),  # the embedding read from its pages
     "slice": Shader("slice.comp"),
     "linear": Shader("linear.comp"),
     "linear16": Shader("linear.comp", defines=("M_TILE=16",)),
+    # the same two over a matrix's pages, the residency `pages` of waeq.shader.model
+    "linear_pages": Shader("linear.comp", defines=("PAGES",)),
+    "linear16_pages": Shader("linear.comp", defines=("PAGES", "M_TILE=16")),
     "rmsnorm": Shader("rmsnorm.comp"),
     "rope": Shader("rope.comp"),
     "attention": Shader("attention.comp"),
@@ -94,8 +102,14 @@ def source_text(name: str) -> str:
     shader = SHADERS[name]
 
     def open(path: Path) -> str:
-        text = _INCLUDE.sub(lambda match: open(path.parent / match[1]), path.read_text())
-        return text
+        def included(match: re.Match[str]) -> str:
+            # a shader includes its pages guarded by PAGES: where its defines do not set it, the
+            # include is written out as the nothing the guard makes of it
+            if match[1] == PAGES_HELPERS and "PAGES" not in shader.defines:
+                return ""
+            return open(path.parent / match[1])
+
+        return _INCLUDE.sub(included, path.read_text())
 
     text = open(GLSL_DIR / shader.source)
     defines = "".join(f"#define {define}\n" for define in shader.defines)

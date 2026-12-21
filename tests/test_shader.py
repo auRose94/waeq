@@ -33,11 +33,11 @@ from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.entropy import cell_indices, fit_levels
-from waeq.math_ops import eval_spline_quantile_pages, normalize_coords, pack_bits
+from waeq.math_ops import eval_spline_quantile_pages, normalize_coords, pack_bits, unpack_bits
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
-from waeq.shader.decode import Equations, PageData, decode, of_basis, of_blob, of_entry, weight_bytes, weights
+from waeq.shader.decode import Equations, PageData, decode, levels_bytes, of_basis, of_blob, of_entry, read_as_pages, readable_as_pages, weight_bytes, weights
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
-from waeq.shader.model import FULL, Layer, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_shape
+from waeq.shader.model import FULL, Layer, RESIDENCIES, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Buffer, Device, HostError, devices
 from waeq.types import CodecConfig, EncodedBlob
@@ -214,6 +214,29 @@ def test_curve_pages_are_the_python_decoders_to_the_bit(device, equations, codec
     blob = encode_tensor("w", tensor, CodecConfig(codec=codec, bits=bits, page_size=512, curve_record=curve_record))
     expected = decode_tensor(blob, dtype=torch.float16).numpy().view(np.uint16)
     assert np.array_equal(decode(device, blob, equations=equations).view(np.uint16), expected)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("codec, kind, bits, curve_record", CURVE_CASES, ids=[f"{codec}-{kind}-{bits}-{record or 'f16'}" for codec, kind, bits, record in CURVE_CASES])
+def test_the_levels_are_what_their_coordinates_name(device, equations, codec: str, kind: str, bits: int, curve_record: int) -> None:
+    """The levels a page keeps, read back from the device, give the tensor through the blob's own
+    coordinates, to the bit the decoder writes its weights: so a matrix kernel that takes a weight
+    from the levels multiplies the weight it would have read. The same curve pages as above, with
+    the knots as float16 and as records, and the Chebyshev pages."""
+    tensor = _tensors()[kind]
+    blob = encode_tensor("w", tensor, CodecConfig(codec=codec, bits=bits, page_size=512, curve_record=curve_record))
+    raw, data = of_blob(blob)
+    payload = device.buffer((len(raw) + 255) // 256 * 256 + 256)
+    payload.write(raw)
+    device.begin()
+    held = equations.levels(payload, data)
+    device.submit()
+    assert held.size == levels_bytes(data)
+    pages, per_page = int(data.meta["num_pages"]), 1 << bits
+    table = held.read(np.empty(held.size // 4, np.uint32)).view(np.uint16)[: pages * per_page].reshape(pages, per_page)
+    numel = tensor.numel()
+    named = table[np.arange(numel) // 512, unpack_bits(blob.arrays["packed_idx"], numel, bits)]
+    assert np.array_equal(named, decode(device, blob, equations=equations).view(np.uint16).reshape(-1))
 
 
 # (width, bits): a real tensor encoded by the codec with a curve record, of more pages than the
@@ -474,11 +497,11 @@ def test_a_binding_begins_before_a_tensor_past_the_reach() -> None:
     A tensor within the reach is bound as it was, and one wider than the reach is refused."""
     reach = SimpleNamespace(max_range=256)
     near = PageData("passthrough", (4,), {}, {"a": 0, "b": 100}, None, {"a": 100, "b": 50})
-    assert Equations._within_reach(reach, "payload", near) == ("payload", near)
+    assert Equations.within_reach(reach, "payload", near) == ("payload", near)
     far = replace(near, arrays={"a": 1024, "b": 1100})
-    assert Equations._within_reach(reach, "payload", far) == (("payload", 1024), replace(far, arrays={"a": 0, "b": 76}))
+    assert Equations.within_reach(reach, "payload", far) == (("payload", 1024), replace(far, arrays={"a": 0, "b": 76}))
     with pytest.raises(ValueError, match="reaches 256"):
-        Equations._within_reach(reach, "payload", replace(near, sizes={"a": 100, "b": 300}))
+        Equations.within_reach(reach, "payload", replace(near, sizes={"a": 100, "b": 300}))
 
 
 @pytest.fixture(scope="module")
@@ -522,6 +545,49 @@ def test_every_tensor_of_an_archive_is_the_python_decoders_to_the_bit(
             assert name and np.array_equal(weights(out, data).view(np.uint16), expected.numpy().view(np.uint16)), name
 
 
+def test_what_is_read_as_pages_and_what_its_levels_take() -> None:
+    """The rule for a tensor the matrix kernels read as pages, and the room its levels take. No
+    device."""
+    def data(codec: str, bits: int, page_len: int, pages: int = 4) -> PageData:
+        return PageData(codec, (pages * page_len,), {"bits": bits, "page_size": page_len, "num_pages": pages}, {})
+
+    for bits in range(1, 8):
+        assert readable_as_pages(data("spline_quantile", bits, 512)), bits
+        assert readable_as_pages(data("quantile_curve", bits, 512)), bits
+    # a page's levels take less room than its coordinates, since both are read for every weight:
+    # at 8 bits in pages of 512 the two are the float16 they would replace
+    assert not readable_as_pages(data("spline_quantile", 8, 512))
+    assert readable_as_pages(data("spline_quantile", 8, 1024))
+    assert not readable_as_pages(data("spline_quantile", 4, 64)) and readable_as_pages(data("spline_quantile", 3, 64))
+    # a page that is not a power of two, and a codec whose pages keep no levels
+    assert not readable_as_pages(data("spline_quantile", 4, 300))
+    assert not readable_as_pages(data("entropy_levels", 4, 512)) and not readable_as_pages(data("passthrough", 4, 512))
+    # only what a matrix kernel reads as a matrix, or the embedding, is read as pages: a norm's
+    # gain, a bias, a router's correction and a convolution are the float16 they are expanded to,
+    # whatever an archive codes them in
+    matrices = (
+        "embed_tokens.weight", "lm_head.weight", "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.self_attn.qkv_proj.weight", "model.layers.0.linear_attn.out_proj.weight",
+        "model.layers.0.linear_attn.in_proj_qkv.weight", "model.layers.0.linear_attn.in_proj_qkvz.weight", "model.layers.0.linear_attn.in_proj_ba.weight",
+        "model.layers.1.mlp.gate_proj.weight", "model.layers.1.mlp.gate_up_proj.weight", "model.layers.1.mlp.gate.weight",
+        "model.layers.1.mlp.shared_expert_gate.weight", "model.layers.1.mlp.shared_experts.down_proj.weight", "model.layers.1.mlp.experts.2.down_proj.weight",
+    )
+    for name in matrices:
+        assert read_as_pages(name, data("spline_quantile", 4, 512)), name
+    for name in (
+        "model.norm.weight", "model.layers.0.input_layernorm.weight", "model.layers.0.self_attn.q_norm.weight", "model.layers.0.linear_attn.norm.weight",
+        "model.layers.0.self_attn.softmax_offset", "model.layers.0.self_attn.q_proj.bias", "lm_head.bias", "model.layers.1.mlp.gate.e_score_correction_bias",
+        "model.layers.0.linear_attn.conv1d.weight", "model.layers.0.linear_attn.A_log", "model.layers.0.linear_attn.dt_bias",
+    ):
+        assert not read_as_pages(name, data("spline_quantile", 4, 512)), name
+    assert not read_as_pages("model.layers.0.self_attn.o_proj.weight", data("entropy_levels", 4, 512))
+    # the levels: a page's `2**bits` in float16, to a whole number of words
+    assert levels_bytes(data("spline_quantile", 4, 512, pages=103)) == 103 * 16 * 2
+    assert levels_bytes(data("spline_quantile", 6, 512, pages=3)) == 3 * 64 * 2
+    assert levels_bytes(data("spline_quantile", 1, 512, pages=3)) == 16
+    assert levels_bytes(data("spline_quantile", 4, 512, pages=0)) == 0
+
+
 @requires_build
 def test_push_constants_are_packed_by_name() -> None:
     """The members a shader reads are read from its SPIR-V, and a dispatch is packed against them."""
@@ -542,7 +608,7 @@ def test_a_member_a_shader_never_reads_is_not_there_to_pass() -> None:
     assert "out_words" not in push_constant_layout(spirv_path("decode_spline_quantile").read_bytes())
     assert set(push_constant_layout(spirv_path("decode_spline_quantile").read_bytes())) == {
         "slots", "page_len", "num_pages", "bits", "knots", "levels", "x_at", "y_at", "idx_at", "out_at",
-        "rec_at", "rec_bits", "tpl_at", "steps_at", "curve_bits", "inner_bits",
+        "rec_at", "rec_bits", "tpl_at", "steps_at", "curve_bits", "inner_bits", "levels_only",
     }
 
 
@@ -562,6 +628,24 @@ def test_the_float_helpers_are_one_copy() -> None:
     assert not re.search(r"^\s*#include", inlined, re.MULTILINE), "an include directive was left in the text"
     assert "precise float exact_div(" in inlined and "uint f32_to_f16_bits(" in inlined
     assert inlined.startswith("#version 450\n")
+    # and what reads a matrix's pages is one copy too, in waeq_pages.glsl
+    pages = (glsl / "waeq_pages.glsl").read_text()
+    assert not re.search(r"^\s*#include", pages, re.MULTILINE), "the pages helpers include a file"
+    for name, shader in SHADERS.items():
+        text = (glsl / shader.source).read_text()
+        reads = "waeq_pages.glsl" in text
+        uses = any(word in text for word in ("stream(", "take(", "pair_word(", "level_half("))
+        assert reads == uses, f"{name} {'uses the pages helpers without including them' if uses else 'includes what it does not use'}"
+        for helper in ("uvec2 stream(", "uint take(", "uint level_half(", "uint pair_word(", "void set_pages("):
+            assert text.count(helper) == 0, f"{name} carries a copy of {helper}"
+            assert pages.count(helper) == 1, f"the pages helpers carry {helper} {pages.count(helper)} times"
+    for name in ("linear_pages", "linear16_pages", "embed_pages"):
+        inlined = source_text(name)
+        assert "uvec2 stream(" in inlined and not re.search(r"^\s*#include", inlined, re.MULTILINE), name
+    for name in ("linear", "linear16", "embed"):
+        plain = source_text(name)
+        assert "uvec2 stream(" not in plain and "binding = 6" not in plain, name
+        assert not re.search(r"^\s*#include", plain, re.MULTILINE), name
 
 
 @requires_vulkan
@@ -654,6 +738,20 @@ def _evaluated_bytes(model: TinyModel) -> int:
     return sum(t.numel() for name, t in model.state.items() if name in pages) * 2
 
 
+def _held_bytes(model: TinyModel) -> dict[str, int]:
+    """What the device holds apart from an archive under `pages`, by tensor: the levels of a tensor
+    the matrix kernels read as pages, and the float16 of one they do not, as under `weights`."""
+    held: dict[str, int] = {}
+    with WaeqReader(model.archive) as reader:
+        for name in reader.tensor_names:
+            entry, k = reader.lookup_member(name)
+            if entry.codec == "passthrough":
+                continue
+            data = of_entry(reader, entry) if k is None else of_basis(reader, entry, k)
+            held[name] = levels_bytes(data) if readable_as_pages(data) else weight_bytes(data)
+    return held
+
+
 # a token; a row short of a chunk; a chunk and one row; two chunks; and a ragged tail
 PROMPTS = [[1], [2, 3], [1, 5, 7, 8, 9, 3, 12], [3] * 17, list(range(20, 52)), (list(range(4, 30)) * 2)[:50]]
 NEW_TOKENS = 12
@@ -677,22 +775,48 @@ def reference(tiny_archives) -> dict[tuple[str, int], tuple[list[np.ndarray], li
     return out
 
 
-RESIDENCY_CASES = [(residency, *entry) for residency in ("weights", "equations") for entry in TINY]
+RESIDENCY_CASES = [(residency, *entry) for residency in RESIDENCIES for entry in TINY]
 
 
 @requires_vulkan
 @pytest.mark.parametrize("residency, codec, bits, curve_record", RESIDENCY_CASES)
 def test_the_model_is_torch_with_its_decoded_weights(device, tiny_archives, reference, residency: str, codec: str, bits: int, curve_record: int):
     """The logits of every prompt to within float32 noise of torch's, and the same greedy tokens
-    after it, with the weights evaluated at load and evaluated anew by every step."""
+    after it: with the weights evaluated at load, evaluated anew by every step, and never
+    expanded at all, the kernels reading the pages of the archive."""
     model = tiny_archives[(codec, bits, curve_record)]
     logits, greedy = reference[(codec, bits, curve_record)]
     with ShaderCausalLM.from_waeq(model.archive, device=device, residency=residency) as lm:
-        # under `equations` the embedding alone is evaluated at load: each layer's pages wait in the archive
-        assert lm.weights_bytes == _evaluated_bytes(model) if residency == "weights" else lm.weights_bytes == 128 * 64 * 2
+        if residency == "weights":
+            assert lm.weights_bytes == _evaluated_bytes(model)
+        elif residency == "equations":
+            # the embedding alone is evaluated at load: each layer's pages wait in the archive
+            assert lm.weights_bytes == 128 * 64 * 2
+        else:
+            # the levels of what is read as pages; the entropy code's pages have none, and are expanded
+            held = _held_bytes(model)
+            assert lm.weights_bytes == sum(held.values())
+            if codec != "entropy_levels":
+                assert all(held[name] < 2 * model.state[name].numel() for name in held)
         for prompt, want, tokens in zip(PROMPTS, logits, greedy):
             np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, prompt
+
+
+@requires_vulkan
+@pytest.mark.parametrize("codec, bits, curve_record", [entry for entry in TINY if entry[0] != "entropy_levels"], ids=[f"{c}-{b}-{r or 'f16'}" for c, b, r in TINY if c != "entropy_levels"])
+def test_under_pages_a_step_is_the_step_under_weights_to_the_bit(device, tiny_archives, codec: str, bits: int, curve_record: int):
+    """The same archive under `pages` and under `weights`: the logits of a prompt are one array's
+    bits, and the tokens that follow a prompt are the same, greedy and sampled. A weight taken
+    from its page's level is the float16 the matrix kernel would have read."""
+    model = tiny_archives[(codec, bits, curve_record)]
+    prompt = list(range(4, 30))
+    outs = []
+    for residency in ("weights", "pages"):
+        with ShaderCausalLM.from_waeq(model.archive, device=device, residency=residency) as lm:
+            outs.append((lm.logits(prompt).view(np.uint32), lm.generate(prompt, 40), lm.generate(prompt, 40, temperature=0.7, top_k=20, seed=7)))
+    assert np.array_equal(outs[0][0], outs[1][0])
+    assert outs[0][1] == outs[1][1] and outs[0][2] == outs[1][2]
 
 
 def build_wide_hf_llama_checkpoint(model_dir: Path, *, tied: bool = True) -> Path:
@@ -792,7 +916,7 @@ def record_reference(record_model) -> tuple[list[np.ndarray], list[list[int]]]:
 
 
 @requires_vulkan
-@pytest.mark.parametrize("residency", ["weights", "equations"])
+@pytest.mark.parametrize("residency", RESIDENCIES)
 def test_a_model_whose_matrices_take_records_is_torch_with_its_decoded_weights(device, record_model, record_reference, residency: str):
     """The wide Llama, a hybrid trajectory whose every matrix is a spline_quantile blob with its
     own curve records, against torch running the Python decoders' weights in float32: the logits
@@ -821,7 +945,7 @@ def recycled_memory(monkeypatch) -> None:
 
 
 @requires_vulkan
-@pytest.mark.parametrize("residency", ["weights", "equations"])
+@pytest.mark.parametrize("residency", RESIDENCIES)
 def test_a_model_opened_where_fresh_memory_is_not_zero_is_torch_s(device, tiny_archives, reference, recycled_memory, residency: str):
     """Every buffer of the model starts as 0xFF: what a kernel reads before anything wrote it
     is a number that is not one, and a token that is no token. The batches a model records as it
@@ -838,7 +962,7 @@ def test_a_model_opened_where_fresh_memory_is_not_zero_is_torch_s(device, tiny_a
 
 
 @requires_vulkan
-@pytest.mark.parametrize("residency", ["weights", "equations"])
+@pytest.mark.parametrize("residency", RESIDENCIES)
 def test_the_wide_model_opened_where_fresh_memory_is_not_zero_is_torch_s(device, record_model, record_reference, recycled_memory, residency: str):
     """The wide Llama on the same memory, where a layer's projections are rows of two steps of
     weights where the kernel asks for four, so each reads past the rows of its inputs: against
@@ -972,6 +1096,149 @@ def test_a_slot_s_matrix_is_the_one_its_slot_chose(device, rows: int, hidden: in
     device.submit()
     want = np.einsum("rk,rok->ro", x.repeat(per_row, axis=0), matrices[chosen].astype(np.float32)) + bias.astype(np.float32) + residual
     np.testing.assert_allclose(y_b.read(np.empty((slots, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+
+
+def _as_pages(rng, outputs: int, inputs: int, bits: int, page_len: int) -> tuple[np.ndarray, bytes, np.ndarray]:
+    """A matrix as the archive keeps a page-coded one: its float16 weights, the stream of its
+    coordinates (`bits` bits a weight, the first weight's first), and its levels, a row of
+    `2**bits` float16 a page. The two are anything at all: what the kernels do with them does not
+    depend on how a page codec chose them."""
+    numel = outputs * inputs
+    pages = -(-numel // page_len)
+    levels = (rng.standard_normal((pages, 1 << bits)) * 0.1).astype(np.float16)
+    coordinates = rng.integers(0, 1 << bits, pages * page_len)
+    weights_ = np.take_along_axis(levels, coordinates.reshape(pages, page_len), axis=1).reshape(-1)[:numel].reshape(outputs, inputs)
+    return weights_, pack_bits(coordinates, bits), levels
+
+
+# pages of 512, as every archive cuts them; and of 2 to 1,024, where a wave's step and a lane's
+# eight lie across pages, with rows that end inside a step and inside a lane's eight
+PAGE_CASES = [(inputs, outputs, 512) for inputs, outputs in MATRIX_CASES] + [
+    (66, 130, 8), (100, 70, 16), (192, 1536, 64), (130, 6, 4), (64, 64, 2), (1536, 192, 1024), (640, 6, 8), (384, 6, 32),
+]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("kernel", ["linear", "linear16"])
+@pytest.mark.parametrize("bits", range(1, 9))
+def test_a_matrix_read_from_its_pages_is_the_float16_matrix(device, kernel: str, bits: int):
+    """y = x W^T + bias + residual with W read as pages, at every width from 1 to 8 bits: what the
+    kernel gives from the float16 of the same weights, to the bit, and NumPy's to float32 noise.
+    The stream begins past junk in its buffer and ends inside its last word, with no word after
+    it; the levels begin past junk in theirs."""
+    rng = np.random.default_rng(bits)
+    params = device.buffer(32)
+    none = device.buffer(16)
+    for inputs, outputs, page_len in PAGE_CASES:
+        w, stream, levels = _as_pages(rng, outputs, inputs, bits, page_len)
+        x = rng.standard_normal((16, inputs)).astype(np.float32)
+        bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+        residual = rng.standard_normal((16, outputs)).astype(np.float32)
+        x_b, w_b, from_float16, from_pages = [device.buffer(array.nbytes) for array in (x, w, residual, residual)]
+        bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
+        # the buffer holds the whole of the word the last coordinate lies in, and nothing after
+        pages_b = device.buffer(64 + -(-len(stream) // 4) * 4)
+        pages_b.write(np.full(64, 0xFF, np.uint8))
+        pages_b.write(np.frombuffer(stream, np.uint8), 64)
+        levels_b = device.buffer(32 + levels.nbytes)
+        levels_b.write(np.full(32, 0xFF, np.uint8))
+        levels_b.write(levels, 32)
+        for buffer, array in zip((x_b, w_b, bias_b), (x, w, bias)):
+            buffer.write(array)
+        for rows in (16, 9, 4, 1) if kernel == "linear16" else (1,):
+            params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+            from_float16.write(residual)
+            from_pages.write(residual)
+            push = {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 0, "per_row": 0}
+            device.begin()
+            device.dispatch(kernel, (params, x_b, w_b, from_float16, bias_b, none), push, x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS)
+            device.dispatch(
+                kernel + "_pages",
+                (params, x_b, pages_b, from_pages, bias_b, none, levels_b, None),
+                {**push, "bits": bits, "page_shift": page_len.bit_length() - 1, "idx_at": 64, "levels_at": 32},
+                x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
+            )
+            device.submit()
+            got = from_pages.read(np.empty((16, outputs), np.float32))
+            assert np.array_equal(got, from_float16.read(np.empty((16, outputs), np.float32))), (inputs, outputs, page_len, rows)
+            want = residual.copy()
+            want[:rows] = x[:rows] @ w.astype(np.float32).T + bias.astype(np.float32) + residual[:rows]
+            np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("rows, hidden, outputs, count, per_row", SELECT_CASES)
+def test_a_slot_s_pages_are_the_ones_its_slot_chose(device, rows: int, hidden: int, outputs: int, count: int, per_row: int):
+    """y[s] = x[s / per_row] W[chosen[s]]^T + bias + residual over pages: each slot reads the
+    expert it chose through the table that says where every expert's coordinates and levels begin.
+    The experts are of different widths and page sizes, and lie in one binding of coordinates and
+    one of levels with junk between them."""
+    rng = np.random.default_rng(1)
+    slots = rows * per_row
+    x = rng.standard_normal((rows, hidden)).astype(np.float32)
+    chosen = rng.integers(0, count, slots).astype(np.uint32)
+    bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+    residual = rng.standard_normal((slots, outputs)).astype(np.float32)
+    streams, tables, matrices = bytearray(b"\xFF" * 64), [], []
+    all_levels = bytearray(b"\xFF" * 32)
+    for index in range(count):
+        bits, page_len = 1 + index % 8, (512, 16, 8, 64, 4, 2, 1024, 32)[index % 8]
+        w, stream, levels = _as_pages(rng, outputs, hidden, bits, page_len)
+        streams += bytes(-len(streams) % 8)
+        all_levels += bytes(-len(all_levels) % 8)
+        tables += [len(streams), len(all_levels), bits, page_len.bit_length() - 1]
+        streams += stream
+        all_levels += levels.tobytes()
+        matrices.append(w)
+    matrices = np.stack(matrices)
+    x_b, y_b, chosen_b = [device.buffer(array.nbytes) for array in (x, residual, chosen)]
+    bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
+    pages_b, levels_b, table_b = device.buffer(-(-len(streams) // 4) * 4), device.buffer(len(all_levels)), device.buffer(16 * count)
+    for buffer, array in zip((x_b, y_b, bias_b, chosen_b), (x, residual, bias, chosen)):
+        buffer.write(array)
+    pages_b.write(np.frombuffer(bytes(streams), np.uint8))
+    levels_b.write(np.frombuffer(bytes(all_levels), np.uint8))
+    table_b.write(np.array(tables, np.uint32))
+    params = device.buffer(32)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    device.begin()
+    device.dispatch(
+        "linear_pages",
+        (params, x_b, pages_b, y_b, bias_b, chosen_b, levels_b, table_b),
+        {"inputs": hidden, "outputs": outputs, "x_stride": hidden, "y_stride": outputs, "flags": 3, "select": 1, "per_row": per_row, "bits": 0, "page_shift": 0, "idx_at": 0, "levels_at": 0},
+        x=(outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS,
+        y=slots,
+    )
+    device.submit()
+    want = np.einsum("rk,rok->ro", x.repeat(per_row, axis=0), matrices[chosen].astype(np.float32)) + bias.astype(np.float32) + residual
+    np.testing.assert_allclose(y_b.read(np.empty((slots, outputs), np.float32)), want, rtol=1e-4, atol=1e-5)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("bits, page_len", [(4, 512), (1, 8), (7, 64), (6, 2)])
+def test_an_embedding_is_read_from_its_pages(device, bits: int, page_len: int):
+    """The rows of an embedding that tokens name, read from its pages: what the kernel gives from
+    the float16 of the same rows, to the bit."""
+    rng = np.random.default_rng(3)
+    rows, hidden = 300, 66
+    w, stream, levels = _as_pages(rng, rows, hidden, bits, page_len)
+    ids = rng.integers(0, rows, 16).astype(np.uint32)
+    params, tokens = device.buffer(32), device.buffer(64)
+    tokens.write(ids)
+    w_b, pages_b, levels_b = device.buffer(w.nbytes), device.buffer(-(-len(stream) // 4) * 4), device.buffer(levels.nbytes)
+    from_float16, from_pages = device.buffer(4 * 16 * hidden), device.buffer(4 * 16 * hidden)
+    w_b.write(w)
+    pages_b.write(np.frombuffer(stream, np.uint8))
+    levels_b.write(levels)
+    device.begin()
+    device.dispatch("embed", (params, tokens, w_b, from_float16), {"hidden": hidden}, x=16)
+    device.dispatch(
+        "embed_pages", (params, tokens, pages_b, from_pages, None, None, levels_b),
+        {"hidden": hidden, "rows": rows, "bits": bits, "page_shift": page_len.bit_length() - 1, "idx_at": 0, "levels_at": 0},
+        x=16,
+    )
+    device.submit()
+    assert np.array_equal(from_pages.read(np.empty((16, hidden), np.uint32)), from_float16.read(np.empty((16, hidden), np.uint32)))
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
@@ -1466,7 +1733,7 @@ def test_generation_takes_what_it_is_asked_and_stops_where_it_should(device, tin
         with pytest.raises(ValueError, match="at least one token"):
             lm.generate([], 1)
     with pytest.raises(ValueError, match="residency"):
-        ShaderCausalLM.from_waeq(tiny_archives[TINY[0]].archive, device=device, residency="pages")
+        ShaderCausalLM.from_waeq(tiny_archives[TINY[0]].archive, device=device, residency="streaming")
 
 
 def _saying(reader: WaeqReader, **config) -> SimpleNamespace:

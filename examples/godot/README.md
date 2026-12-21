@@ -11,7 +11,7 @@ the device rounds as x86 does ([shader/README.md](../../shader/README.md)).
 
 ```gdscript
 var device := RenderingServer.create_local_rendering_device()
-var model := WaeqModel.open("res://model.waeq", device)        # or "equations", see below
+var model := WaeqModel.open("res://model.waeq", device)        # or "equations" or "pages", see below
 var ids: PackedInt32Array = model.tokenizer.encode("The capital of France is")
 model.set_sampling(0.7, 20, seed)                              # or leave it at 0 for the most likely token
 model.begin(ids)                                               # the prompt, all but its last token
@@ -51,9 +51,11 @@ takes a prompt as ids, `--ids 1,5,7`, where the archive's tokenizer is not one t
 prints the logits of every token of it with `--logits`. The tests run both scripts themselves
 (`PYTHONPATH=src python3 -m pytest tests/test_shader_godot.py`): the tokenizer headless, on cases
 they make for the models in a Hugging Face cache, and the model through the display, on a small
-archive in each of the three codecs, against what `waeq.shader` gives in Python: its logits, and
-the tokens that follow a prompt of two chunks, greedy and sampled. They skip where Godot is not
-installed, and the model's where it has no display.
+archive in each of the three codecs and a tiny mixture of experts, under `weights`, `equations`
+and `pages`, and an archive whose curves are records and one whose tensors of one dimension are
+coded in pages too, against what `waeq.shader` gives in Python: its logits, and the tokens that follow a
+prompt of two chunks, greedy and sampled. They skip where Godot is not installed, and the model's
+where it has no display.
 
 ## What it does
 
@@ -61,8 +63,11 @@ The model is of the families `waeq.shader` runs from Python, Llama, Mistral, Qwe
 SmolLM 2 and 3 and Phi-3, each as its config says it attends and turns
 ([shader/README.md](../../shader/README.md)), and Qwen3-MoE, Qwen2-MoE, GLM's `Glm4Moe` and
 Flint-1.1, whose layers route each token among experts beside an expert every token goes to, with
-the learned logit a head that Flint has in its softmax. A mixture of experts is held as float16
-weights alone: under `equations` it is refused at `open`, with the reason in the log.
+the learned logit a head that Flint has in its softmax. Under `weights` and `equations` a mixture
+is held side by side in float16, and under `equations` it is refused at `open`, with the reason in
+the log; under `pages` its experts stay where they lie in the archive, the levels of all their
+pages in one buffer a layer, and a slot reads the pages of the expert its token chose through a
+table that says where they begin.
 
 Qwen3.5 runs too, with its mixture: three layers of four keep a linear attention, which holds what
 it has read in a state of its own, a buffer a layer for its convolution and one for its delta
@@ -84,7 +89,14 @@ needs one of them waits for all three.
 
 Under `weights` (the default) every page equation is evaluated at load and a token reads float16.
 Under `equations` each layer's tensors are evaluated into scratch by every token before it uses
-them: a slower token, for a device that holds little more than the archive.
+them: a slower token, for a device that holds little more than the archive. Under `pages` nothing
+is expanded to float16 that a kernel can read without it: the levels of a page-coded tensor's
+pages are made once at load, and a step's matrix kernels read the tensor's coordinates straight
+from the archive and take each weight from its page's level, so the device holds the archive and
+the levels and a token reads fewer bytes than float16 would. Only a matrix is read from its pages.
+Expanded as under `weights` all the same: the entropy code, which has no levels to keep, and
+everything no matrix kernel reads, a norm's gain, a bias, a router's correction and a
+linear-attention layer's convolution, whatever an archive codes them in.
 
 | Qwen2.5-1.5B, an AMD Radeon 8060S | `weights` | `equations` |
 |---|---|---|
@@ -106,9 +118,12 @@ of its stream is 64 pages long and one thread's work, and the bit loop waits on 
   the sampling. It is `src/waeq/shader/model.py` in GDScript, and where the two differ it is
   because Godot binds whole buffers: the key and value caches are one a layer, a linear-attention
   layer's two states are one a layer each, plain float16
-  tensors are copied out of the archive into buffers of their own, and a layer's experts are
-  decoded side by side into two buffers of their own, the decoders being told the byte to write
-  at. A router's correction comes back off the device into float32, which is how the router
+  tensors are copied out of the archive into buffers of their own, and, under `weights` and
+  `equations`, a layer's experts are decoded side by side into two buffers of their own, the
+  decoders being told the byte to write at. Under `pages` the payload is bound whole and a kernel
+  reads a tensor's coordinates by the byte they begin at; a layer's experts keep one buffer of
+  levels between them and three small tables that say of each expert where its pages begin. A
+  router's correction comes back off the device into float32, which is how the router
   reads it. A matrix a family fuses is cut into its pieces by the `slice` shader, here as in
   Python.
 - `waeq/waeq_tokenizer.gd`: the byte-level BPE of Qwen, SmolLM, GPT-2 and Llama 3 from the

@@ -50,6 +50,7 @@ from waeq.codecs import decode_tensor
 from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
+from waeq.shader.decode import read_as_pages
 from waeq.shader.model import Delta, Experts, ShaderCausalLM, read_shape
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
@@ -152,20 +153,24 @@ def _encode(
     extra: dict[str, torch.Tensor] | None = None,
     make: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
     patch: dict | None = None,
+    codec: CodecConfig | None = None,
 ) -> Tiny:
     """A checkpoint of random float16 weights as transformers writes one, with its tensors renamed,
     remade or added to as a real checkpoint might, and an archive of it. `patch` rewrites the
-    config it is saved with, to make a checkpoint say what no family does."""
+    config it is saved with, to make a checkpoint say what no family does, and `codec` is how the
+    archive codes its pages where it is not the usual one."""
     torch.manual_seed(42)
     state = {name: tensor.half() for name, tensor in AutoModelForCausalLM.from_config(config).state_dict().items()}
     state = {rename(name) if rename else name: tensor for name, tensor in state.items()}
     state.update(extra or {})
     if make:
         state = make(state)
-    return _archived(directory, config, state, patch=patch)
+    return _archived(directory, config, state, patch=patch, codec=codec)
 
 
-def _archived(directory: Path, config: PretrainedConfig, state: dict[str, torch.Tensor], *, patch: dict | None = None) -> Tiny:
+def _archived(
+    directory: Path, config: PretrainedConfig, state: dict[str, torch.Tensor], *, patch: dict | None = None, codec: CodecConfig | None = None
+) -> Tiny:
     """A checkpoint of tensors as transformers writes one, and an archive of it: the config as it is
     saved with, rewritten by `patch` to make a checkpoint say what no family does."""
     state = {name: tensor.contiguous() for name, tensor in state.items()}
@@ -176,7 +181,9 @@ def _archived(directory: Path, config: PretrainedConfig, state: dict[str, torch.
         (source / "config.json").write_text(json.dumps({**json.loads((source / "config.json").read_text()), **patch}))
     save_file(state, source / "model.safetensors")
     archive = directory / "tiny.waeq"
-    encode_safetensors_model(source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=6, page_size=512), device="cpu")
+    encode_safetensors_model(
+        source, archive, codec or CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=6, page_size=512), device="cpu"
+    )
     decoded = {}
     with WaeqReader(archive) as reader:
         for name in reader.tensor_names:
@@ -277,6 +284,23 @@ def _unstacked(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 @pytest.fixture(scope="session")
 def families(tmp_path_factory) -> dict[str, Tiny]:
     return {name: _encode(tmp_path_factory.mktemp(f"tiny_{name}"), cls(**raw)) for name, (cls, raw) in FAMILIES.items()}
+
+
+@pytest.fixture(scope="session")
+def glm_with_its_small_tensors_coded(tmp_path_factory) -> Tiny:
+    """GLM's mixture where the archive codes its tensors of one dimension in pages too, as
+    `waeq encode --quantize-1d` keeps them: every norm's gain, every bias, and the correction its
+    router chooses by."""
+    tiny = _encode(
+        tmp_path_factory.mktemp("tiny_glm4_moe_coded"),
+        Glm4MoeConfig(**GLM),
+        make=_unstacked,
+        codec=CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=6, page_size=512, keep_1d_fp16=False),
+    )
+    with WaeqReader(tiny.archive) as reader:
+        for name in ("model.layers.0.input_layernorm.weight", "model.layers.1.mlp.gate.e_score_correction_bias", "model.layers.0.self_attn.q_proj.bias"):
+            assert name in tiny.state and reader.lookup_member(name)[0].codec != "passthrough", name
+    return tiny
 
 
 @pytest.fixture(scope="session")
@@ -518,7 +542,9 @@ def _flint_follows(state: dict[str, torch.Tensor], config: dict, ids: list[int],
     return out[len(ids) :]
 
 
-RESIDENCIES = ["weights", "equations"]
+RESIDENCIES = ["weights", "equations", "pages"]
+# a mixture is held in float16 or as pages: under `equations` every expert would be evaluated
+MIXTURE_RESIDENCIES = ["weights", "pages"]
 
 
 @requires_vulkan
@@ -605,22 +631,43 @@ def test_a_phi_checkpoint_fuses_its_projections(families):
 
 
 @requires_vulkan
+@pytest.mark.parametrize("residency", MIXTURE_RESIDENCIES)
 @pytest.mark.parametrize("name", list(MIXTURES))
-def test_a_mixture_of_experts_is_torch_with_its_decoded_weights(device, mixtures, references, name: str):
+def test_a_mixture_of_experts_is_torch_with_its_decoded_weights(device, mixtures, references, name: str, residency: str):
     """A layer that routes each token among experts: Qwen2's, with a shared expert under a gate;
     Qwen3's, with its queries and keys normalised; GLM's, with a sigmoid router, a scale, a
     half-turned head and a dense layer first, its experts in one group or two. A dense layer among
-    them where the family keeps one. Held in float16 weights, the one way a mixture is held here."""
+    them where the family keeps one. Held in float16 weights, or as pages, where a slot reads the
+    pages of the expert it chose and no other."""
     tiny = mixtures[name]
     logits, greedy = references[name]
-    with ShaderCausalLM.from_waeq(tiny.archive, device=device) as lm:
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency=residency) as lm:
         for prompt, want, tokens in zip(PROMPTS, logits, greedy):
             np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5, err_msg=f"{name}: a prompt of {len(prompt)}")
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"{name}: a prompt of {len(prompt)}"
 
 
 @requires_vulkan
-def test_flint_s_layers_are_as_its_modelling_file_says(device, flint):
+@pytest.mark.parametrize("residency", MIXTURE_RESIDENCIES)
+def test_small_tensors_coded_in_pages_are_read_as_the_float16_they_are_expanded_to(device, glm_with_its_small_tensors_coded, residency: str):
+    """Only a matrix is read from its pages. A norm's gain, a bias and a router's correction are
+    read as float16 wherever they are read, the last coming back off the device to be held in
+    float: where an archive codes them in pages they are expanded all the same, under `pages` as
+    under `weights`, and the experts a token goes to are torch's."""
+    tiny = glm_with_its_small_tensors_coded
+    logits, greedy = _reference(tiny)
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency=residency) as lm:
+        for name, tensor in lm._tensors.items():
+            # under pages a matrix and only a matrix is read from its pages; under the others none is
+            assert (tensor.pages is not None) == (residency == "pages" and read_as_pages(name, tensor.data)), name
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5, err_msg=f"glm4_moe, its small tensors coded: a prompt of {len(prompt)}")
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"glm4_moe, its small tensors coded: a prompt of {len(prompt)}"
+
+
+@requires_vulkan
+@pytest.mark.parametrize("residency", MIXTURE_RESIDENCIES)
+def test_flint_s_layers_are_as_its_modelling_file_says(device, flint, residency: str):
     """A twin of Flint-1.1: a sigmoid router whose chosen scores are shared out, a shared expert,
     a dense layer among the mixtures, a window on some layers and no rotation on the others, and a
     learned logit a head in the softmax. Held to a reference written from its modelling file in
@@ -629,18 +676,21 @@ def test_flint_s_layers_are_as_its_modelling_file_says(device, flint):
     greedy = [_flint_follows(flint.state, flint.config, prompt, NEW_TOKENS) for prompt in PROMPTS]
     with WaeqReader(flint.archive) as reader:
         assert read_shape(reader).experts[1] is None and all(e is not None for e in read_shape(reader).experts[2:])
-    with ShaderCausalLM.from_waeq(flint.archive, device=device) as lm:
+    with ShaderCausalLM.from_waeq(flint.archive, device=device, residency=residency) as lm:
         for prompt, want, tokens in zip(PROMPTS, logits, greedy):
             np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5, err_msg=f"flint: a prompt of {len(prompt)}")
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"flint: a prompt of {len(prompt)}"
 
 
 @requires_vulkan
-def test_a_mixture_is_held_as_float16_weights_alone(device, mixtures):
+def test_a_mixture_is_never_held_under_equations(device, mixtures):
     """Under `equations` every expert of a layer would be evaluated at every token, where a token
-    goes to a few of them: that is refused until only the chosen ones are."""
-    with pytest.raises(NotImplementedError, match="float16 weights alone"):
+    goes to a few of them: that is refused. Under `pages` nothing is evaluated, and what a token
+    reads is the pages of the experts it chose."""
+    with pytest.raises(NotImplementedError, match="float16 weights or as pages"):
         ShaderCausalLM.from_waeq(mixtures["qwen3_moe"].archive, device=device, residency="equations")
+    with ShaderCausalLM.from_waeq(mixtures["qwen3_moe"].archive, device=device, residency="pages") as lm:
+        assert all(held is None and pages is not None for held, pages in zip(lm._expert_weights, lm._expert_pages) if pages is not None or held is not None)
 
 
 def test_what_a_layer_s_experts_are_is_read(tmp_path_factory, families, mixtures):

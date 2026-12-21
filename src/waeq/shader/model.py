@@ -16,7 +16,10 @@ first kernel reads, so between two tokens the host only submits.
 Where the weights are is chosen at load. ``weights`` evaluates every page equation once, and a
 step reads float16. ``equations`` keeps each layer's tensors off the device, and a step evaluates
 that layer's equations into scratch before it uses them: a slower token for a model that takes
-little more room than the file it came in.
+little more room than the file it came in. ``pages`` keeps them as the archive keeps them: the
+levels of every page are made once, and the matrix kernels read the coordinates where they lie
+and a weight from its level, so the device holds the archive and the levels and a token reads
+fewer bytes than float16 would.
 """
 from __future__ import annotations
 
@@ -34,7 +37,19 @@ import torch
 
 from waeq.container import WaeqReader, extract_tokenizer_files
 from waeq.shader import rope
-from waeq.shader.decode import Code, Equations, PageData, of_basis, of_entry, weight_bytes
+from waeq.shader.decode import (
+    Code,
+    Equations,
+    PageData,
+    Pages,
+    levels_bytes,
+    of_basis,
+    of_entry,
+    pages_of,
+    read_as_pages,
+    readable_as_pages,
+    weight_bytes,
+)
 from waeq.shader.spirv import float_bits
 from waeq.shader.vk import Buffer, Device, open_device
 
@@ -44,7 +59,7 @@ ROWS = 16
 WAVE_OUTPUTS = 4
 PREFILL, SCORE, DECODE = 0, 1, 2
 
-RESIDENCIES = ("weights", "equations")
+RESIDENCIES = ("weights", "equations", "pages")
 
 # A cache for the model's `max_position_embeddings` and no more than this, unless asked for.
 DEFAULT_POSITIONS = 4096
@@ -144,13 +159,15 @@ class _Tensor:
 
     `resident` is where they always lie: plain float16 in the payload itself, or a buffer its
     equations were evaluated into at load. `scratch` is where a step evaluates them first, when
-    the archive is all the device keeps.
+    the archive is all the device keeps. `pages` is where the matrix kernels read it without its
+    ever being expanded, under ``pages``.
     """
 
     data: PageData
     code: Code | None = None
     resident: Buffer | tuple[Buffer, int] | None = None
     scratch: Buffer | None = None
+    pages: Pages | None = None
 
     def binding(self) -> Buffer | tuple[Buffer, int]:
         if self.scratch is not None:
@@ -158,6 +175,25 @@ class _Tensor:
         if self.resident is None:
             raise RuntimeError("a tensor that no step evaluates has nowhere to be read from")
         return self.resident
+
+
+@dataclass(frozen=True)
+class _ExpertPages:
+    """The experts of a layer as the matrix kernels read them under ``pages``: where their
+    coordinates are bound, the levels of all their pages side by side, and a table for each of
+    their three matrices that says of every expert where its pages begin.
+
+    A slot reads the pages of the expert it chose through the table, as under ``weights`` it
+    reads the float16 of the expert it chose out of one buffer.
+    """
+
+    coords: Buffer | tuple[Buffer, int]
+    levels: Buffer
+    tables: dict[str, Buffer]  # the end of a matrix's name (`gate_proj`) to its table
+
+    def as_pages(self) -> Pages:
+        """The same as one tensor's pages, for a kernel that takes each slot's from the table."""
+        return Pages(self.coords, 0, self.levels, 0, 0, 0)
 
 
 # A name under the tree a checkpoint keeps its layers in: everything before the first `layers.N.`,
@@ -530,13 +566,15 @@ class ShaderCausalLM:
         self.payload.write(payload)
         if residency == "equations" and any(e is not None for e in s.experts):
             raise NotImplementedError(
-                "a mixture of experts is held as float16 weights alone: under equations every expert of a layer "
+                "a mixture of experts is held as float16 weights or as pages, not as equations: under equations "
+                "every expert of a layer "
                 "would be evaluated at every token, where a token goes to a few of them"
             )
         self._tensors: dict[str, _Tensor] = {}
         self._corrections: dict[str, Buffer] = {}  # a router's correction, as float
         self._scratch: dict[tuple[str, int], Buffer] = {}
         self._expert_weights: list[tuple[Buffer, Buffer] | None] = []
+        self._expert_pages: list[_ExpertPages | None] = []
         # the linear-attention layers, and the place each one's states have, which the load needs
         # to tell what a layer is made of
         self._linear_at = [None] * s.layers
@@ -666,6 +704,7 @@ class ShaderCausalLM:
         names += [name for layer in range(self.shape.layers) for name in self._layer_tensors(layer)]
         by_entry: dict[tuple[str, int | None], _Tensor] = {}
         to_decode: list[_Tensor] = []
+        to_levels: list[_Tensor] = []
         for name in names:
             try:
                 # a tied head is kept under no name of its own: the tie says where
@@ -691,7 +730,11 @@ class ShaderCausalLM:
                 if tensor.data.codec == "entropy_levels":
                     tensor.code = self.equations.huffman_tables(tensor.data)
                 role = name.split(".", 2)[2] if name.startswith("layers.") else None
-                if residency == "weights" or role is None:
+                if residency == "pages" and read_as_pages(name, tensor.data):
+                    # read from its pages: only its levels are made, below
+                    to_levels.append(tensor)
+                elif residency != "equations" or role is None:
+                    # expanded once at load; under `pages`, what its kernels cannot read as pages
                     tensor.resident = self.device.buffer(weight_bytes(tensor.data))
                     to_decode.append(tensor)
                 else:
@@ -700,14 +743,23 @@ class ShaderCausalLM:
                     tensor.scratch = self._scratch.setdefault(key, self.device.buffer(key[1]))
             self._tensors[name] = tensor
         pieces: list[tuple[PageData, tuple[Buffer, int], Code | None]] = []
+        levels_of_experts: list[tuple[PageData, tuple[Buffer, int]]] = []
         for layer, experts in enumerate(self.shape.experts):
-            held = None if experts is None else self._hold_experts(layer, experts)
-            self._expert_weights.append(None if held is None else held[:2])
+            held = None if experts is None else self._hold_experts(layer, experts, residency)
+            self._expert_weights.append(None if held is None else held[0])
+            self._expert_pages.append(None if held is None else held[1])
             pieces += [] if held is None else held[2]
+            levels_of_experts += [] if held is None else held[3]
         self.device.begin()
         # Each decode writes a buffer of its own and reads the archive alone, so they all run
         # alongside each other: one after another, a model's entropy-coded tensors take seconds
         # in the one submit, which is long enough for a driver to take the GPU for hung.
+        for tensor in to_levels:
+            tensor.pages = pages_of(
+                self.equations, self.payload, tensor.data, self.equations.levels(self.payload, tensor.data, independent=True)
+            )
+        for data, out in levels_of_experts:
+            self.equations.levels(self.payload, data, out=out, independent=True)
         for tensor in to_decode:
             self.equations.decode(self.payload, tensor.data, out=tensor.resident, code=tensor.code, independent=True)
         for data, out, code in pieces:
@@ -718,22 +770,50 @@ class ShaderCausalLM:
         # halves as floats would take two of them for one number.
         for name, tensor in self._tensors.items():
             if name.endswith(".mlp.gate.e_score_correction_bias"):
-                buffer, at = tensor.binding()
+                # plain float16 where it lies in the payload, where an archive keeps it so; else a
+                # buffer it was decoded into, or a layer's scratch
+                held = tensor.binding()
+                buffer, at = held if isinstance(held, tuple) else (held, 0)
                 halves = np.empty(int(np.prod(tensor.data.shape)), np.float16)
                 buffer.read(halves, at)
                 exact = self.device.buffer(4 * halves.size)
                 exact.write(halves.astype(np.float32))
                 self._corrections[name] = exact
 
-    def _hold_experts(self, layer: int, experts: Experts) -> tuple[Buffer, Buffer, list[tuple[PageData, tuple[Buffer, int], Code | None]]]:
-        """The experts of a layer side by side in float16: their gates and ups in one buffer, an
-        expert's rows together, and their downs in another. Said with them is what evaluates each.
+    def _hold_experts(
+        self, layer: int, experts: Experts, residency: str
+    ) -> tuple[
+        tuple[Buffer, Buffer] | None,
+        _ExpertPages | None,
+        list[tuple[PageData, tuple[Buffer, int], Code | None]],
+        list[tuple[PageData, tuple[Buffer, int]]],
+    ]:
+        """The experts of a layer as the residency holds them.
+
+        Under ``weights`` and ``equations`` they are side by side in float16: their gates and ups
+        in one buffer, an expert's rows together, and their downs in another, with what evaluates
+        each. Under ``pages`` they stay where they lie, and what is made is the levels of their
+        pages, with the places to write them at. A layer whose experts are not all pages the
+        matrix kernels read (the entropy code has no levels to keep) is held in float16 under
+        either.
 
         One buffer a layer, and not one an expert: a model of Flint's size keeps 36,000 of them,
         more than a device has allocations for, and a kernel reads any of them by the one it chose.
         """
         s = self.shape
         count, width = experts.count, experts.intermediate
+        datas: dict[tuple[int, str], PageData] = {}
+        for index in range(count):
+            for part in ("gate", "up", "down"):
+                end = f"layers.{layer}.mlp.experts.{index}.{part}_proj.weight"
+                data = _pages_of(self.reader, self._names.get(end, end))
+                wanted = (s.hidden, width) if part == "down" else (width, s.hidden)
+                if tuple(int(n) for n in data.shape) != wanted:
+                    raise ValueError(f"the expert {index} of layer {layer} keeps its {part} as {tuple(data.shape)}, not {wanted}")
+                datas[(index, part)] = data
+        if residency == "pages" and all(readable_as_pages(data) for data in datas.values()):
+            pages, to_write = self._plan_expert_pages(datas)
+            return None, pages, [], to_write
         gate_up = self.device.buffer(count * 2 * width * s.hidden * 2)
         down = self.device.buffer(count * s.hidden * width * 2)
         for buffer in (gate_up, down):
@@ -743,17 +823,52 @@ class ShaderCausalLM:
                     f"{place} take {buffer.size / 2**30:.1f} GiB in float16, and this device binds "
                     f"{self.device.max_storage_range / 2**30:.2f} GiB of a buffer at once"
                 )
-        at, pieces = f"layers.{layer}", []
+        pieces: list[tuple[PageData, tuple[Buffer, int], Code | None]] = []
         for index in range(count):
             for part, target, row in (("gate", gate_up, index * 2 * width), ("up", gate_up, index * 2 * width + width), ("down", down, index * s.hidden)):
-                end = f"{at}.mlp.experts.{index}.{part}_proj.weight"
-                data = _pages_of(self.reader, self._names.get(end, end))
-                wanted = (s.hidden, width) if part == "down" else (width, s.hidden)
-                if tuple(int(n) for n in data.shape) != wanted:
-                    raise ValueError(f"the expert {index} of layer {layer} keeps its {part} as {tuple(data.shape)}, not {wanted}")
+                data = datas[(index, part)]
                 code = self.equations.huffman_tables(data) if data.codec == "entropy_levels" else None
-                pieces.append((data, (target, row * wanted[1] * 2), code))
-        return gate_up, down, pieces
+                pieces.append((data, (target, row * data.shape[1] * 2), code))
+        return (gate_up, down), None, pieces, []
+
+    def _plan_expert_pages(self, datas: dict[tuple[int, str], PageData]) -> tuple[_ExpertPages, list[tuple[PageData, tuple[Buffer, int]]]]:
+        """Where the matrix kernels read a layer's experts from under ``pages``, and where each
+        one's levels are to be written.
+
+        The coordinates stay in the payload, bound once from up to 256 bytes before the first of
+        the layer's arrays so that one binding reaches them all. The levels go side by side into
+        one buffer a layer, in the order of `datas`, and a table for each of the three matrices
+        says of every expert where its coordinates and its levels begin.
+        """
+        parts = ("gate", "up", "down")
+        first = min(min(data.arrays.values()) for data in datas.values())
+        last = max(max(at + data.sizes.get(name, 0) for name, at in data.arrays.items()) for data in datas.values())
+        base = first // 256 * 256
+        if last - base > self.device.max_storage_range:
+            raise ValueError(
+                f"a layer's experts take {last - base} bytes of the archive from its byte {base}, and a binding "
+                f"on this device reaches {self.device.max_storage_range}"
+            )
+        coords = (self.payload, base)
+        sizes = [levels_bytes(data) for data in datas.values()]
+        levels = self.device.buffer(sum(sizes))
+        tables = {part: self.device.buffer(16 * len(datas) // 3) for part in parts}
+        words: dict[str, list[int]] = {part: [] for part in parts}
+        to_write: list[tuple[PageData, tuple[Buffer, int]]] = []
+        at = 0
+        for (index, part), data, size in zip(datas, datas.values(), sizes):
+            to_write.append((data, (levels, at)))
+            page_len = int(data.meta["page_size"])
+            words[part] += [
+                self.equations.at(data, "packed_idx") - base,
+                at,
+                int(data.meta["bits"]),
+                page_len.bit_length() - 1,
+            ]
+            at += size
+        for part in parts:
+            tables[part].write(np.array(words[part], dtype="<u4"))
+        return _ExpertPages(coords, levels, tables), to_write
 
     # The batches
 
@@ -795,6 +910,8 @@ class ShaderCausalLM:
         slots: int | None = None,
         params: Buffer | None = None,
         alongside: bool = False,
+        pages: Pages | None = None,
+        table: Buffer | None = None,
     ) -> None:
         """One matrix over `x`: a tensor's by name, or an expert's out of `matrix`, where each row
         of `y` is a slot that chose its own. `select` is the words one expert's matrix takes, and
@@ -803,14 +920,36 @@ class ShaderCausalLM:
         rows, and is the one for a token. `params` is the block it takes its rows from: the
         counted one, where x has a row a slot and the rows are slots. `residual` adds what y
         holds already, which the kernel reads through y's own binding. `alongside` is for a matrix
-        that needs nothing the dispatch before it wrote, and is left to run alongside it."""
+        that needs nothing the dispatch before it wrote, and is left to run alongside it.
+
+        Under ``pages`` a tensor the kernel reads as pages needs no float16 (`matrix` is left
+        out): the kernel of the same name over pages takes its coordinates where they lie, by the
+        tensor's own `pages` or by `pages` given, and where each slot selects, `table` says of
+        every expert where its own begin."""
         flags = (1 if bias is not None else 0) | (2 if residual else 0)
         # a wave of 64 threads takes WAVE_OUTPUTS outputs, a token's kernel and a chunk's alike
         groups = (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
+        if pages is None and weight is not None and weight in self._tensors:
+            pages = self._tensors[weight].pages
+        push = {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": flags, "select": select, "per_row": per_row}
+        # a tensor read as pages binds its coordinates where the float16 would be, and its levels
+        # and a table of experts after the chosen
+        bound = [
+            self.params if params is None else params,
+            x,
+            pages.coords if pages is not None else (matrix if matrix is not None else self._binding(weight)),
+            y,
+            self._binding(bias) if bias else None,
+            self.chosen,
+        ]
+        if pages is not None:
+            kernel = kernel + "_pages"
+            bound += [pages.levels, table]
+            push |= pages.table()
         self.device.dispatch(
             kernel,
-            (self.params if params is None else params, x, matrix if matrix is not None else self._binding(weight), y, self._binding(bias) if bias else None, self.chosen),
-            {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": flags, "select": select, "per_row": per_row},
+            bound,
+            push,
             x=groups,
             y=1 if slots is None else slots,
             independent=alongside,
@@ -1069,7 +1208,8 @@ class ShaderCausalLM:
         each under its weight, beside the expert every token goes to, where the model has one."""
         s, d, at = self.shape, self.device, f"layers.{layer}"
         e = s.experts[layer]
-        gate_up, down = self._expert_weights[layer]
+        gate_up, down = self._expert_weights[layer] or (None, None)  # none of it under `pages`
+        pages = self._expert_pages[layer]
         slots = rows * e.taken
         counted = self._counted(slots)  # what runs over slots takes their number from its first buffer
         self._linear(kernel, self.normed, f"{at}.mlp.gate.weight", self.router, inputs=s.hidden, outputs=e.count)
@@ -1088,20 +1228,35 @@ class ShaderCausalLM:
             y=rows,
         )
         # a slot: its expert's gate and up, what they make, and its expert's down
-        self._linear(
-            "linear", self.normed, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
-            matrix=gate_up, select=e.intermediate * s.hidden, per_row=e.taken, slots=slots,
-        )
-        # the gate into the buffer the activation comes out by, the up into one beside it
-        for target, skip in ((self.expert_act, 0), (self.expert_up, e.intermediate)):
-            d.dispatch("slice", (counted, self.expert_feed, target), {"width": e.intermediate, "stride": 2 * e.intermediate, "skip": skip}, x=(e.intermediate + 63) // 64, y=slots)
+        if pages is not None:
+            # each read from the pages of the expert the slot chose: the gate into the buffer the
+            # activation comes out by, and the up into one beside it, with nothing to cut out after
+            for index, (out, part) in enumerate(((self.expert_act, "gate"), (self.expert_up, "up"))):
+                self._linear(
+                    "linear", self.normed, None, out, inputs=s.hidden, outputs=e.intermediate,
+                    pages=pages.as_pages(), table=pages.tables[part], select=1, per_row=e.taken, slots=slots, alongside=index > 0,
+                )
+        else:
+            self._linear(
+                "linear", self.normed, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
+                matrix=gate_up, select=e.intermediate * s.hidden, per_row=e.taken, slots=slots,
+            )
+            # the gate into the buffer the activation comes out by, the up into one beside it
+            for target, skip in ((self.expert_act, 0), (self.expert_up, e.intermediate)):
+                d.dispatch("slice", (counted, self.expert_feed, target), {"width": e.intermediate, "stride": 2 * e.intermediate, "skip": skip}, x=(e.intermediate + 63) // 64, y=slots)
         d.dispatch("swiglu", (counted, self.expert_up, self.expert_act), {"width": e.intermediate}, x=(e.intermediate + 63) // 64, y=slots)
         # each slot's activation is a row of x of its own, read by its own expert: so a row has
         # one slot, and the rows are the slots
-        self._linear(
-            "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
-            matrix=down, select=s.hidden * e.intermediate // 2, per_row=1, slots=slots, params=counted,
-        )
+        if pages is not None:
+            self._linear(
+                "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
+                pages=pages.as_pages(), table=pages.tables["down"], select=1, per_row=1, slots=slots, params=counted,
+            )
+        else:
+            self._linear(
+                "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
+                matrix=down, select=s.hidden * e.intermediate // 2, per_row=1, slots=slots, params=counted,
+            )
         # the expert every token goes to
         flags = 0
         shared = _shared(at, self._names) if e.shared else None
@@ -1136,7 +1291,18 @@ class ShaderCausalLM:
         s = self.shape
         d = self.device
         d.begin(slot)
-        d.dispatch("embed", (self.params, self.tokens, self._binding("embed_tokens.weight"), self.x), {"hidden": s.hidden}, x=rows)
+        embedding = self._tensors["embed_tokens.weight"]
+        if embedding.pages is not None:
+            # the rows the tokens name are read from the embedding's pages
+            pages = embedding.pages
+            d.dispatch(
+                "embed_pages",
+                (self.params, self.tokens, pages.coords, self.x, None, None, pages.levels),
+                {"hidden": s.hidden, "rows": int(embedding.data.shape[0]), **pages.table()},
+                x=rows,
+            )
+        else:
+            d.dispatch("embed", (self.params, self.tokens, embedding.binding(), self.x), {"hidden": s.hidden}, x=rows)
         kernel = "linear16" if wide else "linear"
         for layer in range(s.layers):
             self._layer(layer, kernel, rows)
@@ -1268,9 +1434,21 @@ class ShaderCausalLM:
 
     @property
     def weights_bytes(self) -> int:
-        """The bytes of float16 the device holds apart from the archive: little under ``equations``."""
+        """The bytes the device holds apart from the archive: the float16 of the tensors it
+        expanded, and under ``pages`` the levels of the rest, a page's `2**bits` in float16."""
         held = sum(t.resident.size for t in {id(t): t for t in self._tensors.values()}.values() if isinstance(t.resident, Buffer))
-        return held + sum(gate_up.size + down.size for gate_up, down in (w for w in self._expert_weights if w is not None))
+        levels = {
+            id(t.pages.levels): t.pages.levels
+            for t in self._tensors.values()
+            if t.pages is not None and isinstance(t.pages.levels, Buffer)
+        }
+        experts = [p for p in self._expert_pages if p is not None]
+        return (
+            held
+            + sum(buffer.size for buffer in levels.values())
+            + sum(gate_up.size + down.size for gate_up, down in (w for w in self._expert_weights if w is not None))
+            + sum(p.levels.size + sum(t.size for t in p.tables.values()) for p in experts)
+        )
 
     def close(self) -> None:
         self.reader.close()

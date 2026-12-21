@@ -8,12 +8,14 @@ nothing of Python or of the host.
 
 On Qwen2.5-1.5B-Instruct, on an AMD Radeon 8060S:
 
-| | `weights` | `equations` |
-|---|---|---|
-| float16 the device holds apart from the archive | 3.09 GB | 0.47 GB, the embedding |
-| PCHIP 6-bit, a 1.21 GB archive | 16 to 17 ms a token | 64 to 70 ms a token |
-| entropy-coded levels, 4-bit, a 0.78 GB archive | 16 to 17 ms a token | 1.1 s a token |
-| loading: payload uploaded, equations evaluated | 0.4 to 0.7 s | 0.5 to 3.6 s |
+| | `weights` | `pages` | `equations` |
+|---|---|---|---|
+| what the device holds apart from the archive | 3.09 GB of float16 | 96 MB at 4 bits and 386 MB at 6: the levels of every page | 0.47 GB, the embedding |
+| PCHIP 4-bit with 67-bit records, a 0.80 GB archive | 17.2 to 17.5 ms a token | 7.6 to 8.2 ms a token | 63 ms a token |
+| PCHIP 6-bit, a 1.21 GB archive | 16 to 17 ms a token | 10.5 ms a token | 64 to 70 ms a token |
+| entropy-coded levels, 4-bit, a 0.78 GB archive | 16 to 17 ms a token | as under `weights`: an entropy-coded page keeps no levels, so it is expanded | 1.1 s a token |
+| a prompt of 400 tokens | 617 to 620 ms | 582 to 583 ms | |
+| loading: payload uploaded, equations evaluated | 0.4 to 0.7 s | 0.3 s | 0.5 to 3.6 s |
 
 `weights` evaluates every page equation once at load and a token reads float16: 57 to 62 tokens a
 second, and a token sampled from the 40 most likely costs the same. A prompt goes in 16 rows at a
@@ -21,6 +23,18 @@ time, at 18 ms a chunk. `equations` keeps each layer's tensors off the device an
 into scratch by every token: a model that takes little more room than the file it came in, at 14
 to 16 tokens a second. The spread in a token's time is the device's clock state between runs,
 not a difference in the work.
+
+`pages` expands no matrix. The levels of every page are made once at load, and the matrix kernels
+read a tensor's coordinates where they lie in the archive and take each weight from its page's
+level: 122 tokens a second at 4 bits and 95 at 6, where `weights` does 57, for 96 MB and 386 MB
+held beside the archive where `weights` holds 3.09 GB. The logits of a prompt are `weights`' own
+to the bit, and so are the tokens that follow it, greedy and sampled. What it reads for a weight
+is the weight's coordinates and the page's share of its levels, 4.5 bits at 4 bits, 6 at 5, 8 at 6
+and 11 at 7, against float16's 16; at 8 bits in pages of 512 the two come to the float16 they
+would replace, so such a tensor is expanded as under `weights`; and so is everything no matrix
+kernel reads, a norm's gain, a bias and the like, whatever an archive codes it in. A prompt is
+hardly faster: a chunk of 16 rows takes 23 ms where `weights` takes 25, for a reason given under
+[what is slow](#what-is-slow-and-what-is-not-here).
 
 Against torch in float32 on the weights the device decoded, the logits of a prompt are within
 1e-4 of values as large as 22 on the PCHIP archive and within 4e-5 on the entropy-coded one,
@@ -54,6 +68,8 @@ rendering device, and gives the same tokens.
 
 `from_waeq(path, residency="weights", max_positions=None, verify_checksum=False)`: the caches
 hold the model's `max_position_embeddings` and at most 4096 positions unless asked for more.
+The residency is one of `weights`, `pages` and `equations`; `benchmarks/bench_shader` takes
+`--residency weights,pages,equations`.
 
 The layers are a family's: an RMSNorm, attention with grouped queries, and a gated MLP with
 silu. What differs from one model to the next is read from the archive's config and from the
@@ -101,7 +117,8 @@ a bias. A single tensor is
 An archive encoded with `--curve-record` ([`docs/curve-records.md`](../docs/curve-records.md))
 runs as it is: a `spline_quantile` page's curve is a 35-, 67- or 73-bit record in place of its
 float16 knots, and `decode_spline_quantile` computes the knots from it first, to the bit the
-Python decoders give, so nothing else in a step changes.
+Python decoders give, so nothing else in a step changes. Under `pages` the levels it makes from
+the record are what the step reads.
 
 A linear-attention layer keeps two states a layer, and they are what a prompt starts from empty:
 the convolution's last inputs, a channel's four, and the rule's, a head's matrix. `reset` empties
@@ -109,11 +126,14 @@ them and the cache needs no emptying, its positions saying what was never writte
 prefilled in every token but its last, which the decode step takes: a chunk that would reach that
 token is cut short of it, since the layer would otherwise read it twice.
 
-A mixture is held as float16 weights alone, never under `equations`: every expert of a layer
-would be evaluated at each token, where the token goes to a few. A layer's experts go side by side
-into two buffers, their gates and ups in one and their downs in the other, and must fit one
-binding each, 4 GiB on the Radeon here. A token reads only the experts it chose, by a matrix
-kernel that takes the expert from a slot's own choice.
+A mixture is never held under `equations`: every expert of a layer would be evaluated at each
+token, where the token goes to a few. Under `weights` a layer's experts go side by side in
+float16 into two buffers, their gates and ups in one and their downs in the other, and must fit
+one binding each, 4 GiB on the Radeon here. Under `pages` they stay where they lie: the levels
+of a layer's experts go side by side into one buffer, with a table for each of their three
+matrices that says of every expert where its coordinates and its levels begin. Either way a
+token reads only the experts it chose, by a matrix kernel that takes the expert from a slot's
+own choice.
 
 A decoder step is recorded once as a batch of dispatches and run again for every token: it reads
 its position from a small block of parameters that its last kernel advances, and writes the token
@@ -122,7 +142,7 @@ that needs nothing the one before it wrote goes alongside it, with no barrier be
 and the values beside the queries. Its last kernel is the sampler, one workgroup: where a `top_k`
 is set, the k-th largest logit is found in three passes over 2048 buckets, and a token is drawn
 from those at or above it, by their shares under the temperature. Under `equations` a step is 536
-dispatches for the 1.5B, under `weights` 340.
+dispatches for the 1.5B, under `weights` and `pages` 340.
 
 <details>
 <summary><h2>The page equations, to the bit</h2></summary>
@@ -272,6 +292,17 @@ passed until something larger ran.
 
 ## What is slow, and what is not here
 
+- **Under `pages` a token's matrices read 0.87 GB in about 7 ms at 4 bits**, their coordinates
+  and the levels of their pages, where float16 is 3.09 GB in about 14.7; and a prompt's chunks
+  are no faster to speak of. The token's kernel over pages takes its eight coordinates as
+  sixty-four bits of the stream at any width, and makes a pair's word from two halves of a level
+  word, in the page of the pair's first weight: a lane's step asks for three words where float16
+  asks for four, and what it gains is the bytes it does not read. The kernel for a chunk
+  multiplies every weight by sixteen rows of x and asks for those rows as it goes: it is bound by
+  its reads of x and by nothing in the weights, so reading a quarter of the weight bytes takes a
+  chunk from 25 ms to 23. A faster prompt is in that kernel's reads of x, and has not been tried.
+  The levels are made once at load by the decoders in a mode that writes a page's `2^bits` levels
+  and none of its weights.
 - **A token reads the 3.09 GB of float16 in 16 to 17 ms, its matrices at 183 to 226 GB/s where
   the memory streams at 228 to 235.** A plain streaming read needs 160 workgroups in flight or
   more to do that: 40 do 125. The kernel gives a wave of 64 threads four outputs, a lane reading
@@ -301,7 +332,10 @@ passed until something larger ran.
 - **The entropy decoder gives one thread to a segment of 64 pages.** A thread's bit loop waits on
   itself, a tensor of a few thousand pages is a few tens of threads, and a step under `equations`
   is 28 layers of that in sequence: 1.1 s a token. Alongside other tensors, as at load, it is
-  fast enough. A stream that said where each page starts would let a thread take a page.
+  fast enough. A stream that said where each page starts would let a thread take a page. Nor
+  can a matrix kernel read an entropy-coded tensor as pages, a segment being read from its
+  start a symbol at a time: under `pages` such a tensor is expanded as under `weights`, and on
+  the 1.5B at 4 bits that is the 3.09 GB again.
 - **llvmpipe holds a 128 MB buffer**, by its own limit: the tests run there, a real model does not.
 - **Godot has no rendering device in headless mode**, with the Vulkan driver named or without:
   the example needs a window server, and a test of its model opens a window for each of its runs.
@@ -330,8 +364,15 @@ The decoders are held to the Python decoders' bits, both matrix kernels to NumPy
 sixteen rows among them over the rows there are, the selecting one to an einsum over the expert
 each slot chose, the router to NumPy in six of its shapes and on
 ties, the mixture's sum in its three, the sampler on fixed logits to the shares it should draw,
-and the model to torch in float32 on six residency and codec combinations, with every prompt from
-one token to a chunk and a ragged tail. A buffer's bytes come back as they went in each kind of
+and the model to torch in float32 on nine residency and codec combinations, with every prompt from
+one token to a chunk and a ragged tail. A page's levels, read back, give its weights through the
+blob's own coordinates to the bit; the kernels over pages give what the float16 kernels give on
+the same weights, to the bit, at every width from 1 to 8 and over pages of 2 to 1,024 weights, a
+slot's pages read through a table of experts and an embedding's rows read from its own; and a
+model under `pages` gives the logits and the tokens it gives under `weights`, to the bit. An
+archive that codes its tensors of one dimension in pages too, as `--quantize-1d` keeps them, is
+opened under the three and is torch's, its gains and its biases expanded as under `weights`. A
+buffer's bytes come back as they went in each kind of
 buffer, past what the staging buffer holds at a time. Qwen3.5's kernels are each held to a
 reference in double:
 the convolution over a chunk and the state it leaves, the delta rule over a chunk and then a token
@@ -353,21 +394,24 @@ above were run through the display too, on the same archives, and gave the same 
 ## Layout
 
 ```
-glsl/                 the shaders: decode_* (a page codec's pages to weights, where they are told to), embed,
-                      linear (a token, and 16 rows as linear16; over slots where each reads the expert it chose),
+glsl/                 the shaders: decode_* (a page codec's pages to weights, where they are told to, or its
+                      pages' levels alone), embed (the rows the tokens name; as embed_pages, from a page-coded
+                      embedding), linear (a token, and 16 rows as linear16; over slots where each reads the expert
+                      it chose; as linear_pages and linear16_pages, over a tensor's coordinates and its levels),
                       rmsnorm (with a gain a family adds one to, where it has one), rope, attention (with a sink a
                       head where the model has one), gate (the sigmoid of a head's gate over attention's output),
                       swiglu, route (a mixture's router), moe_sum (what its experts made, under their weights),
                       conv (a linear attention's convolution, over what its state holds), delta (its gated delta
                       rule, a row at a time, over the state a head keeps), gnorm (the rule's output under its
                       norm and gate), slice (a piece of each of a buffer's rows into a buffer of its own),
-                      sample; waeq_float.glsl, what several share
+                      sample; waeq_float.glsl, what several share, and waeq_pages.glsl, what reads a matrix's pages
 host/waeq_vk.c        the compute host: buffers, pipelines, recorded batches a slot each, and what binds them
 build.sh              builds both into build/ (gitignored), as does the first use of either
 src/waeq/shader/
   vk.py               the host through ctypes: Device, Buffer, Pipeline
   build.py, spirv.py  the shaders by name, and their push constants read from the SPIR-V
-  decode.py           the page equations: PageData, Equations, a Code
+  decode.py           the page equations: PageData, Equations, a Code; the levels of a tensor's pages and
+                      where the matrix kernels read them from (Pages)
   rope.py             the rotary tables, pure functions of a config, transformers' to the bit
   model.py            Shape (what an archive's model is, its layers, their experts and its linear attention), the
                       chunks a prompt is prefilled in, ShaderCausalLM

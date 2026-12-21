@@ -3,21 +3,49 @@
 #include "waeq_float.glsl"
 
 // The rows of the embedding matrix that the tokens name, widened to the hidden state.
+//
+// With PAGES defined the embedding is read as the archive keeps it, a page-coded tensor's
+// coordinates and the levels of its pages (waeq_pages.glsl): a weight is its page's level at its
+// coordinate, and is the float16 the kernel below would have read, to the bit. `rows` is how
+// many rows the embedding has, which with `hidden` says how many weights it holds.
 
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;
 layout(std430, binding = 1) readonly buffer Tokens { uint ids[]; } tokens;
+#ifndef PAGES
 layout(std430, binding = 2) readonly buffer Embedding { uint words[]; } table;  // float16, a row `hidden` wide
+#endif
 layout(std430, binding = 3) buffer Hidden { float values[]; } x;
+#ifdef PAGES
+#include "waeq_pages.glsl"
+#endif
 
 layout(push_constant) uniform Push {
     uint hidden;
+#ifdef PAGES
+    uint rows;         // the rows of the embedding
+    uint bits;         // bits a coordinate
+    uint page_shift;   // log2 of the weights a page holds
+    uint idx_at;       // byte of the embedding's first coordinate in what is bound
+    uint levels_at;    // byte of its first page's levels in what is bound
+#endif
 };
 
 void main() {
     uint m = gl_WorkGroupID.x;
     uint row = tokens.ids[m];
-    for (uint i = gl_LocalInvocationIndex; i < hidden; i += 64u)
+#ifdef PAGES
+    set_pages(bits, page_shift, idx_at, levels_at, rows * hidden);
+#endif
+    for (uint i = gl_LocalInvocationIndex; i < hidden; i += 64u) {
+#ifdef PAGES
+        // the weight's place in the embedding, among the pages cut from it in order
+        uint f = row * hidden + i;
+        uvec2 held = stream(f);
+        x.values[m * hidden + i] = half_of(level_half(f >> p_shift, take(held)), 0u);
+#else
         x.values[m * hidden + i] = half_of(table.words[row * (hidden / 2u) + (i >> 1u)], i & 1u);
+#endif
+    }
 }

@@ -10,9 +10,11 @@ extends RefCounted
 ## or by none. Nothing else is needed, no GDExtension, and it runs wherever Godot exports to.
 ##
 ## A layer may route each token among experts, beside an expert every token goes to where the
-## model has one: the router is Qwen2's, Qwen3's, GLM's or Flint's, read from the config, and the
-## experts are held side by side in float16, the one way a mixture is held here. Flint's learned
-## logit a head is in the softmax where the model keeps one.
+## model has one: the router is Qwen2's, Qwen3's, GLM's or Flint's, read from the config. Under
+## weights and equations the experts are held side by side in float16; under pages they stay
+## where they lie in the archive, a slot reading the pages of the expert its token chose through
+## a table (see "pages" below). Flint's learned logit a head is in the softmax where the model
+## keeps one.
 ##
 ## Qwen3.5 keeps three layers in four from attending over a cache at all: a linear attention,
 ## which holds what it has read in a state of its own, by a gated delta rule, in a buffer a layer
@@ -36,9 +38,17 @@ extends RefCounted
 ##
 ## Under "weights" every page equation is evaluated at load and a token reads float16. Under
 ## "equations" each layer's tensors are evaluated into scratch by every token before it uses them:
-## a slower token, for a device that holds little more than the archive. A mixture of experts is
-## held as float16 weights alone: under equations every expert of a layer would be evaluated at
-## every token, where a token goes to a few of them.
+## a slower token, for a device that holds little more than the archive. Under "pages" nothing is
+## expanded to float16 that a kernel can read without it: the levels of a page-coded tensor's
+## pages are made once at load, and a step's matrix kernels read the tensor's coordinates straight
+## from the archive and take each weight from its page's level. A level is the float16 the decode
+## would have written where a coordinate names it, so what is multiplied is what was. The device
+## holds the archive and the levels and little else, and a token reads fewer bytes than float16
+## would. What the kernels cannot read this way is expanded as under weights all the same: the
+## entropy code has no levels to keep, and a linear-attention layer's convolution is read by its
+## own kernel. A mixture of experts runs under pages: a layer's experts stay where they lie in the
+## archive, the levels of all their pages go side by side into one buffer, and a slot reads the
+## pages of the expert it chose through a table that says where they begin.
 ##
 ## A dispatch in Godot is not ordered after the one before it unless a barrier is put between
 ## them: ten of them in one list, each doubling what the one before wrote, end at twice the
@@ -51,7 +61,12 @@ const ROWS := 16
 const WAVE_OUTPUTS := 4
 const GENERATED := "res://waeq/generated"
 const DEFAULT_POSITIONS := 4096
-const RESIDENCIES := ["weights", "equations"]
+const RESIDENCIES := ["weights", "equations", "pages"]
+## What the matrix kernels and the embedding kernel read as a matrix, by the ends of the names
+## of the tensors they read through them. Everything else a model keeps is read as the float16
+## it is expanded to, whatever an archive codes it in: a norm's gain, a bias, a router's
+## correction, and a linear-attention layer's convolution, decay and step.
+const PAGE_READ := ["_proj.weight", ".mlp.gate.weight", ".mlp.shared_expert_gate.weight", "embed_tokens.weight", "lm_head.weight"]
 const FULL := "full_attention"
 const SLIDING := "sliding_attention"
 const LINEAR := "linear_attention"
@@ -73,7 +88,7 @@ class Step:
 var device: RenderingDevice
 var residency := "weights"
 var max_positions := 0
-var held_bytes := 0  ## the float16 the device holds apart from the archive
+var held_bytes := 0  ## what the device holds apart from the archive: float16 under weights and equations, the pages' levels under pages
 var steps_a_token := 0
 var shape: Dictionary = {}
 var tokenizer: WaeqTokenizer
@@ -87,7 +102,8 @@ var _shaders: Dictionary = {}  ## a shader's name -> its RID
 var _pipelines: Dictionary = {}
 var _dummy: RID
 var _payload: RID
-var _weights: Dictionary = {}  ## a model tensor's name -> the RID its float16 are read from
+var _weights: Dictionary = {}  ## a model tensor's name -> the RID its float16 are read from, or its pages' levels are under pages
+var _levels_of: Dictionary = {}  ## a tensor read as its pages -> [the buffer its levels lie in, bits a coordinate, log2 of a page's weights, the byte its coordinates begin at in the payload]
 var _axis: Dictionary = {}  ## a width in bits -> the RID of the levels' places on u
 var _owned: Array[RID] = []  ## every buffer to free on close
 var _sets: Array[RID] = []  ## every uniform set, freed before the buffers it binds
@@ -128,6 +144,7 @@ var _no_sink: RID  ## no logit attending to nothing: zeros, one a head
 var _no_correction: RID  ## no bias to choose experts by: zeros, one an expert
 var _ropes: Array[RID] = []  ## a table a kind of layer turns by
 var _expert_weights: Array = []  ## a layer -> [the gates and ups of its experts, their downs], or []
+var _expert_pages: Array = []  ## a layer's experts as pages -> {"levels": the buffer they lie in, "tables": gate/up/down -> where each expert's pages begin}, or {}
 var _corrections: Dictionary = {}  ## a router's correction, as float
 var _counts: Dictionary = {}  ## a number of slots -> a parameters block whose rows say it
 var _chosen: RID
@@ -146,8 +163,12 @@ var _sampling := ""
 
 
 static func open(path: String, device: RenderingDevice, residency := "weights", max_positions := 0) -> WaeqModel:
-	## An archive on a device. `max_positions` is how many the key and value caches hold: the
-	## model's own `max_position_embeddings` and at most 4096 unless given.
+	## An archive on a device, its tensors held as `residency` says: "weights", "equations" or
+	## "pages". `max_positions` is how many the key and value caches hold: the model's own
+	## `max_position_embeddings` and at most 4096 unless given.
+	if not RESIDENCIES.has(residency):
+		push_error("residency is one of %s, not %s" % [" or ".join(RESIDENCIES), residency])
+		return null
 	var model := WaeqModel.new()
 	model.device = device
 	model.residency = residency
@@ -155,7 +176,7 @@ static func open(path: String, device: RenderingDevice, residency := "weights", 
 	if model.shape.is_empty():
 		return null
 	if residency == "equations" and model._routes():
-		push_error("a mixture of experts is held as float16 weights alone: under equations every expert of a layer would be evaluated at every token, where a token goes to a few of them")
+		push_error("a mixture of experts is held as float16 weights or as pages, not as equations: under equations every expert of a layer would be evaluated at every token, where a token goes to a few of them")
 		return null
 	model.max_positions = maxi(
 		1,
@@ -254,6 +275,11 @@ func _read(path: String) -> void:
 	var payload_start := (16 + manifest_bytes + 7) / 8 * 8
 	file.seek(payload_start)
 	_payload_bytes = file.get_buffer(int(_manifest["payload_bytes"]))
+	# a page codec pads its stream to a byte and no further, and a kernel reads the last
+	# coordinate word of a tensor whole: a word cut by the end of its buffer comes back as nothing
+	# on some devices (llvmpipe), so the payload is padded to a whole word of it
+	@warning_ignore("integer_division")
+	_payload_bytes.resize((_payload_bytes.size() + 7) / 8 * 8)
 	for entry in _manifest["entries"]:
 		_entries[entry["name"]] = entry
 		if entry["kind"] == "trajectory":
@@ -661,6 +687,45 @@ static func _at(pages: Dictionary, array: String) -> int:
 	return int(pages["arrays"][array]["offset"])
 
 
+## Whether the matrix kernels read a tensor as the pages the archive keeps it in: a matrix they
+## read, or the embedding (by the ends of their names, PAGE_READ), in a page codec whose pages
+## keep levels of their own (a curve through knots, or a Chebyshev one; the entropy code has
+## none), cut into pages of a power of two weights, so the page of a weight is the top bits of
+## its place in the tensor; and whose levels take less room than its coordinates, since a kernel
+## reads both for every weight: in pages of 512 that is so up to 7 bits, and at 8 bits the two
+## together are the float16 they would replace.
+static func _readable_as_pages(name: String, pages: Dictionary) -> bool:
+	# a linear attention's matrices are named another way (in_proj_qkv.weight and the like)
+	var read := name.ends_with(".weight") and name.contains(".in_proj_")
+	for end in PAGE_READ:
+		read = read or name.ends_with(end)
+	if not read:
+		return false
+	var codec: String = pages["codec"]
+	if codec != "spline_quantile" and codec != "quantile_curve":
+		return false
+	var page_len := int(pages["meta"]["page_size"])
+	var bits := int(pages["meta"]["bits"])
+	return page_len >= 2 and page_len & (page_len - 1) == 0 and (1 << (bits + 1)) * 8 < page_len * bits
+
+
+## The bytes a tensor's pages' levels take on the device: `2**bits` in float16 for each of its
+## pages, padded for what follows, as the pages' lengths are padded in the archive.
+static func _levels_bytes(pages: Dictionary) -> int:
+	var bytes := int(pages["meta"]["num_pages"]) * (1 << int(pages["meta"]["bits"])) * 2
+	@warning_ignore("integer_division")
+	return (bytes + 7) / 8 * 8
+
+
+## log2 of a page's weights, the page being a power of two: the page of a weight is the top bits
+## of its place in the tensor.
+static func _shift_of(page_len: int) -> int:
+	var shift := 0
+	while (1 << shift) < page_len:
+		shift += 1
+	return shift
+
+
 ## The bits of a float, as a push constant takes them.
 static func _bits(value: float) -> int:
 	var bytes := PackedByteArray()
@@ -679,7 +744,8 @@ func _build() -> void:
 	_dummy = _buffer(PackedByteArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
 	_payload = _buffer(_payload_bytes)
 	for name in ["decode_passthrough", "decode_spline_quantile", "decode_quantile_curve", "decode_entropy_levels",
-			"embed", "slice", "linear", "linear16", "rmsnorm", "rope", "attention", "gate", "swiglu", "route", "moe_sum", "conv", "delta", "gnorm", "sample"]:
+			"embed", "embed_pages", "slice", "linear", "linear16", "linear_pages", "linear16_pages",
+			"rmsnorm", "rope", "attention", "gate", "swiglu", "route", "moe_sum", "conv", "delta", "gnorm", "sample"]:
 		var spirv := RDShaderSPIRV.new()
 		spirv.bytecode_compute = FileAccess.get_file_as_bytes("%s/spirv/%s.spv" % [GENERATED, name])
 		var shader := device.shader_create_from_spirv(spirv, name)
@@ -815,7 +881,7 @@ func _load_tensors() -> void:
 	var names: Array[String] = ["embed_tokens.weight", shape["norm"], "lm_head.weight", "lm_head.bias"]
 	for layer in range(int(shape["layers"])):
 		names.append_array(_layer_tensors(layer))
-	var by_entry := {}
+	var by_entry := {}  ## an entry -> the first model tensor read from it, for a tied head
 	var to_decode: Array[Step] = []
 	for name in names:
 		var kept: String = _names.get(name, name)  # a tied head is kept under no name of its own
@@ -830,7 +896,10 @@ func _load_tensors() -> void:
 			return
 		var key := "%s#%d" % [found[0]["name"], found[1]]
 		if by_entry.has(key):
-			_weights[name] = by_entry[key]  # tied: read the embedding's buffer, not a second one
+			var first: String = by_entry[key]
+			_weights[name] = _weights[first]  # tied: read the embedding's buffer, not a second one
+			if _levels_of.has(first):
+				_levels_of[name] = _levels_of[first]
 			continue
 		var pages := _pages(kept)
 		var numel := _numel(pages)
@@ -846,7 +915,20 @@ func _load_tensors() -> void:
 			@warning_ignore("integer_division")
 			var bytes := (2 * numel + 7) / 8 * 8
 			var evaluate := residency == "equations" and name.begins_with("layers.")
-			if not evaluate:
+			if residency == "pages" and _readable_as_pages(name, pages):
+				# read from its pages: only the levels of them are made, once, and the tensor is
+				# never expanded. A level is the float16 the decode would write where a coordinate
+				# names it, so a kernel that takes a weight from here multiplies what it would
+				# have read
+				var room := _levels_bytes(pages)
+				held_bytes += room
+				_weights[name] = _buffer(_zeros(room))
+				var levels_step := _levels_step(pages, _weights[name], 0)
+				if levels_step == null:
+					return  # refused, and the log says why
+				to_decode.append(levels_step)
+				_levels_of[name] = [_weights[name], int(pages["meta"]["bits"]), _shift_of(int(pages["meta"]["page_size"])), _at(pages, "packed_idx")]
+			elif not evaluate:
 				held_bytes += bytes
 				_weights[name] = _buffer(_zeros(bytes))
 				var step := _decode_step(pages, _weights[name], 0)
@@ -863,7 +945,7 @@ func _load_tensors() -> void:
 				if scratch_step == null:
 					return  # refused, and the log says why
 				_scratch_steps[role]["layers"][name.split(".")[1]] = scratch_step
-		by_entry[key] = _weights[name]
+		by_entry[key] = name
 	_hold_experts(to_decode)
 	for step in to_decode:
 		step.ordered = false
@@ -881,13 +963,18 @@ func _load_tensors() -> void:
 			_corrections[name] = _buffer(exact.to_byte_array())
 
 
-## The experts of each layer side by side in float16: their gates and ups in one buffer, an
-## expert's gate over its up, and their downs in another. The decodes go among `to_decode`, each
-## told the byte it writes at.
+## The experts of each layer. Under "pages", where every expert of a layer is a page-coded tensor
+## the matrix kernels read, they stay where they lie in the archive: one buffer a layer holds the
+## levels of all their pages, each tensor's on a multiple of 8 bytes as its own length pads it,
+## and three tables a layer (gate, up, down) say of every expert where its coordinates begin in
+## the payload, where its levels begin in the buffer, and how wide its pages are. Otherwise they
+## are side by side in float16: their gates and ups in one buffer, an expert's gate over its up,
+## and their downs in another. The decodes go among `to_decode`, each told the byte it writes at.
 func _hold_experts(to_decode: Array[Step]) -> void:
 	var hidden := int(shape["hidden"])
 	for layer in range(int(shape["layers"])):
 		_expert_weights.append([])
+		_expert_pages.append({})
 	for layer in range(int(shape["layers"])):
 		var mixture: Dictionary = shape["experts"][layer]
 		if mixture.is_empty():
@@ -895,6 +982,43 @@ func _hold_experts(to_decode: Array[Step]) -> void:
 		var at := "layers.%d." % layer
 		var count := int(mixture["count"])
 		var width := int(mixture["intermediate"])
+		if residency == "pages":
+			var datas: Array = []  # [a tensor's name, its pages, which of the three matrices]
+			var every := true
+			for index in range(count):
+				for part in ["gate", "up", "down"]:
+					var end := "%smlp.experts.%d.%s_proj.weight" % [at, index, part]
+					var pages := _pages(_names[end])
+					datas.append([end, pages, part])
+					every = every and _readable_as_pages(end, pages)
+			if every:
+				var total := 0
+				for entry in datas:
+					total += _levels_bytes(entry[1])
+				var levels := _buffer(_zeros(total))
+				held_bytes += total + 16 * datas.size()
+				var words := {}  # which of the three matrices -> the four words of its table an expert
+				var at_byte := 0
+				for entry in datas:
+					var pages: Dictionary = entry[1]
+					var step := _levels_step(pages, levels, at_byte)
+					if step == null:
+						return  # refused, and the log says why
+					to_decode.append(step)
+					# where the kernel reads each expert's pages from: the byte its coordinates
+					# begin at in the payload, the byte its levels begin at in the buffer, and
+					# how wide its pages are
+					var part: String = entry[2]
+					var table_words: Array = words.get(part, [])
+					table_words.append_array([_at(pages, "packed_idx"), at_byte,
+							int(pages["meta"]["bits"]), _shift_of(int(pages["meta"]["page_size"]))])
+					words[part] = table_words
+					at_byte += _levels_bytes(pages)
+				var tables := {}
+				for part in words:
+					tables[part] = _buffer(_words(words[part]))
+				_expert_pages[layer] = {"levels": levels, "tables": tables}
+				continue
 		var gate_up := count * 2 * width * hidden * 2
 		var down := count * hidden * width * 2
 		held_bytes += gate_up + down
@@ -988,34 +1112,71 @@ func _decode_step(pages: Dictionary, out: RID, out_at: int) -> Step:
 	var bits := int(meta["bits"])
 	var axis: RID = _axis[bits]
 	if codec == "spline_quantile":
-		# A page's knot values are float16 as they lie, or, where the blob keeps a page curve
-		# record in y_knots' place, decoded from it by the kernel: the record's width and the
-		# count of curves say how its fields lie, so the rest of the kernel reads knots as ever.
-		var recorded: bool = meta.has("curve_record")
-		var curve_bits := 0
-		if recorded:
-			var curves := int(pages["arrays"]["curve_templates"]["shape"][0])
-			while (1 << curve_bits) < curves:
-				curve_bits += 1
-		var rec_bits := int(meta["curve_record"]) if recorded else 0
-		var words: Array = [num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
-				_at(pages, "x_knots"), 0 if recorded else _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at]
-		@warning_ignore("integer_division")
-		words.append_array([
-			_at(pages, "knot_records") if recorded else 0, rec_bits,
-			_at(pages, "curve_templates") if recorded else 0, _at(pages, "curve_steps") if recorded else 0,
-			curve_bits, (rec_bits - 25 - curve_bits) / 6,
-		])
+		var words := _spline_words(pages, out_at)
+		words.append(0)  # the weights written, not the levels alone
 		return _step("decode_spline_quantile", [_payload, out, axis], words, num_pages)
 	if codec == "quantile_curve":
 		var slots := num_pages * page_len
+		@warning_ignore("integer_division")
 		return _step(
 			"decode_quantile_curve",
 			[_payload, out, axis],
-			[(slots + 1) / 2, slots, page_len, bits, int(meta["degree"]) + 1, _at(pages, "coeffs"), _at(pages, "packed_idx"), out_at],
+			[(slots + 1) / 2, slots, page_len, bits, int(meta["degree"]) + 1, _at(pages, "coeffs"), _at(pages, "packed_idx"), out_at, 0],
 			(slots + 127) / 128
 		)
 	push_error("the shaders do not read pages of %s" % codec)
+	return null
+
+
+## The words a spline decoder takes, out to the byte it writes at: where its knot values lie, or,
+## where the blob keeps a page curve record in y_knots' place, where the records, the curve
+## templates and their step exponents lie and how wide a record's fields are, so the kernel reads
+## knots as ever either way.
+func _spline_words(pages: Dictionary, out_at: int) -> Array:
+	var meta: Dictionary = pages["meta"]
+	var page_len := int(meta["page_size"])
+	var num_pages := int(meta["num_pages"])
+	var bits := int(meta["bits"])
+	var recorded: bool = meta.has("curve_record")
+	var rec_bits := int(meta["curve_record"]) if recorded else 0
+	var curve_bits := _shift_of(int(pages["arrays"]["curve_templates"]["shape"][0])) if recorded else 0
+	var words: Array = [num_pages * page_len, page_len, num_pages, bits, int(meta["num_knots"]), 1 << bits,
+			_at(pages, "x_knots"), 0 if recorded else _at(pages, "y_knots"), _at(pages, "packed_idx"), out_at]
+	@warning_ignore("integer_division")
+	words.append_array([
+		_at(pages, "knot_records") if recorded else 0, rec_bits,
+		_at(pages, "curve_templates") if recorded else 0, _at(pages, "curve_steps") if recorded else 0,
+		curve_bits, (rec_bits - 25 - curve_bits) / 6,
+	])
+	return words
+
+
+## The dispatch that writes a page-coded tensor's levels alone, float16 two to a word, from the
+## byte `out_at`: a level is the float16 the decode would write where a coordinate names it, so
+## a kernel that takes a weight from its page's level multiplies what the decode would have
+## written. One workgroup a page, in either kernel.
+func _levels_step(pages: Dictionary, out: RID, out_at: int) -> Step:
+	var meta: Dictionary = pages["meta"]
+	var bits := int(meta["bits"])
+	var axis: RID = _axis[bits]
+	var codec: String = pages["codec"]
+	if codec == "spline_quantile":
+		var words := _spline_words(pages, out_at)
+		words.append(1)
+		return _step("decode_spline_quantile", [_payload, out, axis], words, int(meta["num_pages"]))
+	if codec == "quantile_curve":
+		# a workgroup a page here, where writing the weights is a workgroup 128 slots of them
+		var page_len := int(meta["page_size"])
+		var num_pages := int(meta["num_pages"])
+		var slots := num_pages * page_len
+		@warning_ignore("integer_division")
+		return _step(
+			"decode_quantile_curve",
+			[_payload, out, axis],
+			[(slots + 1) / 2, slots, page_len, bits, int(meta["degree"]) + 1, _at(pages, "coeffs"), _at(pages, "packed_idx"), out_at, 1],
+			num_pages
+		)
+	push_error("the page decoders write no levels for %s" % codec)
 	return null
 
 
@@ -1094,7 +1255,14 @@ func _step(shader: String, buffers: Array, words: Array, groups_x := 1, groups_y
 func _record(wide: bool, head: bool, rows := ROWS) -> Array[Step]:
 	var steps: Array[Step] = []
 	var hidden := int(shape["hidden"])
-	steps.append(_step("embed", [_params, _tokens, _weights["embed_tokens.weight"], _x], [hidden], rows))
+	var embedding: Array = _levels_of.get("embed_tokens.weight", [])
+	if embedding.is_empty():
+		steps.append(_step("embed", [_params, _tokens, _weights["embed_tokens.weight"], _x], [hidden], rows))
+	else:
+		# the rows the tokens name are read from the embedding's pages: bindings 4 and 5 are
+		# nothing the kernel takes, bound to a buffer of no use as every binding of a set must be
+		steps.append(_step("embed_pages", [_params, _tokens, _payload, _x, null, null, embedding[0]],
+				[hidden, int(_pages(_names["embed_tokens.weight"])["shape"][0]), embedding[1], embedding[2], embedding[3], 0], rows))
 	var kernel := "linear16" if wide else "linear"
 	for layer in range(int(shape["layers"])):
 		_layer(steps, layer, kernel, rows)
@@ -1122,6 +1290,11 @@ func _slice(params: RID, source: RID, target: RID, width: int, stride: int, skip
 
 
 func _linear(kernel: String, x: RID, weight: String, y: RID, inputs: int, outputs: int, bias: String, residual: bool = false) -> Step:
+	var held: Array = _levels_of.get(weight, [])
+	if not held.is_empty():
+		# the tensor is read from its pages: its coordinates bound where they lie in the payload,
+		# its levels in a buffer of their own
+		return _pages_matrix(kernel, _params, x, y, inputs, outputs, bias, residual, held[0], 0, held[1], held[2], held[3], RID(), 0, 0, 1)
 	return _matrix(kernel, _params, x, _weights[weight], y, inputs, outputs, bias, residual, 0, 0, 1)
 
 
@@ -1150,6 +1323,35 @@ func _matrix(
 		(outputs + WAVE_OUTPUTS - 1) / WAVE_OUTPUTS,
 		groups
 	)
+
+
+## One matrix over `x` read from its pages, `linear_pages` or `linear16_pages`: the tensor's
+## coordinates bound where they lie in the payload, at the byte `idx_at`, and a weight the level
+## its page keeps, the levels in `levels` from the byte `levels_at`. Where `table` is a real
+## buffer, each row of `y` is a slot that reads the pages of the expert it chose out of it
+## instead, `select` saying only that one is bound, and the push's own page words are not read.
+func _pages_matrix(
+	kernel: String, params: RID, x: RID, y: RID, inputs: int, outputs: int, bias: String, residual: bool,
+	levels: RID, levels_at: int, bits: int, page_shift: int, idx_at: int, table: RID, select: int, per_row: int, groups: int
+) -> Step:
+	var flags := (1 if bias != "" else 0) | (2 if residual else 0)
+	return _step(
+		kernel + "_pages",
+		[params, x, _payload, y, _w(bias), _chosen, levels, table],
+		[inputs, outputs, inputs, outputs, flags, select, per_row, bits, page_shift, idx_at, levels_at],
+		# a wave of 64 threads takes WAVE_OUTPUTS outputs, a token's kernel and a chunk's alike
+		(outputs + WAVE_OUTPUTS - 1) / WAVE_OUTPUTS,
+		groups
+	)
+
+
+## One matrix of a layer's experts over `x`, each row of `y` a slot that reads the pages of the
+## expert it chose through `table`: the layer's levels are bound beside the payload, and the
+## push's own page words say nothing, the kernel taking every slot's from the table.
+func _slots_matrix(
+	kernel: String, params: RID, x: RID, y: RID, inputs: int, outputs: int, per_row: int, groups: int, table: RID, levels: RID
+) -> Step:
+	return _pages_matrix(kernel, params, x, y, inputs, outputs, "", false, levels, 0, 0, 0, 0, table, 1, per_row, groups)
 
 
 ## A block of parameters whose second word says `slots` rows, for a kernel that takes the number
@@ -1332,13 +1534,23 @@ func _mixture(steps: Array[Step], layer: int, kernel: String, rows: int) -> void
 		rows
 	))
 	# a slot: its expert's gate and up, what they make, and its expert's down
-	steps.append(_matrix("linear", _params, _normed, _expert_weights[layer][0], _expert_feed, hidden, 2 * width, "", false, width * hidden, taken, slots))
-	steps.append(_slice(counted, _expert_feed, _expert_act, width, 2 * width, 0, slots))
-	steps.append(_slice(counted, _expert_feed, _expert_up, width, 2 * width, width, slots))
-	steps.append(_step("swiglu", [counted, _expert_up, _expert_act], [width], (width + 63) / 64, slots))
-	# each slot's activation is a row of x of its own, read by its own expert: a row has one slot
-	@warning_ignore("integer_division")
-	steps.append(_matrix("linear", counted, _expert_act, _expert_weights[layer][1], _expert_out, width, hidden, "", false, hidden * width / 2, 1, slots))
+	var pages: Dictionary = _expert_pages[layer]
+	if not pages.is_empty():
+		# each read from the pages of the expert the slot chose: the gate into the buffer the
+		# activation comes out by, and the up into one beside it, with nothing to cut out after
+		steps.append(_slots_matrix("linear", _params, _normed, _expert_act, hidden, width, taken, slots, pages["tables"]["gate"], pages["levels"]))
+		steps.append(_alongside(_slots_matrix("linear", _params, _normed, _expert_up, hidden, width, taken, slots, pages["tables"]["up"], pages["levels"])))
+		steps.append(_step("swiglu", [counted, _expert_up, _expert_act], [width], (width + 63) / 64, slots))
+		# each slot's activation is a row of x of its own, read by its own expert: a row has one slot
+		steps.append(_slots_matrix("linear", counted, _expert_act, _expert_out, width, hidden, 1, slots, pages["tables"]["down"], pages["levels"]))
+	else:
+		steps.append(_matrix("linear", _params, _normed, _expert_weights[layer][0], _expert_feed, hidden, 2 * width, "", false, width * hidden, taken, slots))
+		steps.append(_slice(counted, _expert_feed, _expert_act, width, 2 * width, 0, slots))
+		steps.append(_slice(counted, _expert_feed, _expert_up, width, 2 * width, width, slots))
+		steps.append(_step("swiglu", [counted, _expert_up, _expert_act], [width], (width + 63) / 64, slots))
+		# each slot's activation is a row of x of its own, read by its own expert: a row has one slot
+		@warning_ignore("integer_division")
+		steps.append(_matrix("linear", counted, _expert_act, _expert_weights[layer][1], _expert_out, width, hidden, "", false, hidden * width / 2, 1, slots))
 	# the expert every token goes to
 	var summed := 0
 	var shared := int(mixture["shared"])
