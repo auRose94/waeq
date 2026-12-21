@@ -1129,3 +1129,33 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
         monkeypatch.undo()
         lm.device.submit()
         assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("bits", [4, 6], ids=["four-bits", "six-bits"])
+def test_under_stream_a_pass_reads_pages_of_four_bits_and_512_through_the_kernel_built_for_them(device, tmp_path, monkeypatch, bits: int) -> None:
+    """Under `stream`, a token's kernels are given a tensor's pages of four bits and 512 weights, and
+    a pass's experts where every one of them has such pages, through the kernel built for them, and
+    pages of another width through the general one. What was dispatched says which, and the tokens
+    are torch's greedy ones either way."""
+    tiny = _encode(
+        tmp_path / str(bits),
+        Glm4MoeConfig(**{**GLM, "n_routed_experts": 8}),
+        make=_unstacked,
+        codec=CodecConfig(codec="hybrid", hybrid_sub_codec="spline_quantile", bits=bits, page_size=512),
+    )
+    _, greedy = _reference(tiny)
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream", kept=2) as lm:
+        seen: set[tuple[str, int]] = set()  # a matrix kernel over pages, and whether each slot selects
+        dispatch = lm.device.dispatch
+
+        def watching(kernel, buffers=(), push=None, **what) -> None:
+            name = kernel if isinstance(kernel, str) else kernel.name
+            if name.startswith("linear_pages"):
+                seen.add((name, int(push.get("select", 0))))
+            dispatch(kernel, buffers, push, **what)
+
+        monkeypatch.setattr(lm.device, "dispatch", watching)
+        assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
+        built = "linear_pages4" if bits == 4 else "linear_pages"
+        assert seen == {(built, 0), (built, 1)}, seen

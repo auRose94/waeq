@@ -830,6 +830,7 @@ class ShaderCausalLM:
         self._cut_layer = 0
         self._cut_placed: dict[int, tuple] = {}
         self._cut_count = 0
+        self._cut_narrow: dict[int, bool] = {}  # a block's experts of this cut, by identity: all of them pages of four bits and 512
         self._expert_said: dict[tuple[int, int], tuple] = {}  # an expert's matrices, made once for each a cut chooses
         self._workers = 0
         self._room_bytes = self._rooms = self._level_bytes = self._parts_bytes = self._own = 0
@@ -1354,13 +1355,16 @@ class ShaderCausalLM:
         room = self._room_bytes
         said = {part: np.zeros((self._cut_count, 4), "<u4") for part in PARTS}
         lies = np.zeros(self._cut_count, bool)
+        narrow = True  # whether every expert the pass reads from the block has pages of four bits and 512
         for expert, (its, index, where, was_read, parts) in placed_.items():
             if its is not block or not here(was_read):
                 continue
             lies[expert] = True
+            narrow = narrow and all(bits == 4 and shift == 9 for _data, _packed, bits, shift in parts)
             for matrix, (part, (_data, packed, bits, shift)) in enumerate(zip(PARTS, parts)):
                 # the coordinates from the block's start, as the table is read against it
                 said[part][expert] = (index * room + where[part] + packed, index * self._parts_bytes + matrix * self._level_bytes, bits, shift)
+        self._cut_narrow[id(block)] = narrow
         for part, table in block.tables.items():
             said[part][~lies, 2] = np.uint32(1) << np.uint32(31)
             table.write(said[part].reshape(-1))
@@ -1494,6 +1498,7 @@ class ShaderCausalLM:
         alongside: bool = False,
         pages: Pages | None = None,
         table: Buffer | None = None,
+        narrow: bool = False,
     ) -> None:
         """One matrix over `x`: a tensor's by name, or an expert's out of `matrix`, where each row
         of `y` is a slot that chose its own. `select` is the words one expert's matrix takes, and
@@ -1507,7 +1512,10 @@ class ShaderCausalLM:
         Under ``pages`` a tensor the kernel reads as pages needs no float16 (`matrix` is left
         out): the kernel of the same name over pages takes its coordinates where they lie, by the
         tensor's own `pages` or by `pages` given, and where each slot selects, `table` says of
-        every expert where its own begin."""
+        every expert where its own begin. Pages of four bits a coordinate and 512 weights go to
+        the kernel built for them, where the two are constants: a tensor's from what its `pages`
+        say, and, where each slot selects and `pages` says nothing, where `narrow` says so of
+        them all."""
         flags = (1 if bias is not None else 0) | (2 if residual else 0)
         # a wave of 64 threads takes WAVE_OUTPUTS outputs, a token's kernel and a chunk's alike
         groups = (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
@@ -1525,7 +1533,9 @@ class ShaderCausalLM:
             self.chosen,
         ]
         if pages is not None:
-            kernel = kernel + "_pages"
+            # only a token's kernel is built for four bits and 512; the chunk's reads them as it finds them
+            narrow = kernel == "linear" and (narrow or (pages.bits, pages.page_shift) == (4, 9))
+            kernel = kernel + ("_pages4" if narrow else "_pages")
             bound += [pages.levels, table]
             push |= pages.table()
         self.device.dispatch(
@@ -1906,6 +1916,7 @@ class ShaderCausalLM:
                     self._linear(
                         "linear", inp, None, target, inputs=s.hidden, outputs=e.intermediate,
                         pages=group.as_pages(), table=group.tables[part], select=1, per_row=e.taken, slots=slots, alongside=index > 0,
+                        narrow=self._cut_narrow.get(id(group), False),
                     )
 
         def lowered(blocks: list) -> None:
@@ -1915,6 +1926,7 @@ class ShaderCausalLM:
                 self._linear(
                     "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
                     pages=group.as_pages(), table=group.tables["down"], select=1, per_row=1, slots=slots, params=counted,
+                    narrow=self._cut_narrow.get(id(group), False),
                 )
 
         # the expert every token goes to, which needs nothing of the cut's own, and the flags moe_sum
