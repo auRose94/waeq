@@ -51,32 +51,23 @@ class SparseAttention:
         layer: int,
         positions: int,
         *,
-        hidden: int,
-        heads: int,
-        q_lora_rank: int,
-        kv_lora_rank: int,
-        qk_head_dim: int,
-        v_head_dim: int,
-        index_heads: int,
-        index_head_dim: int,
-        index_topk: int,
-        index_kpool: int,
-        select_tail: bool = True,
+        latent,  # the model's Latent: the layer's dimensions, read before a device is touched
         eps: float = 1e-5,
-        index_eps: float = 1e-6,
+        index_eps: float = 1e-6,  # the indexer's LayerNorm keeps its own, as transformers' does
         rows: int = ROWS,
     ) -> None:
-        if index_topk % index_kpool:
-            raise ValueError(f"index_topk ({index_topk}) must be a multiple of index_kpool ({index_kpool})")
+        if latent.index_topk % latent.pool:
+            raise ValueError(f"index_topk ({latent.index_topk}) must be a multiple of index_kpool ({latent.pool})")
         self.host = host
         self.layer = layer
         self.positions = int(positions)
-        self.hidden, self.heads = int(hidden), int(heads)
-        self.q_lora_rank, self.kv_lora_rank = int(q_lora_rank), int(kv_lora_rank)
-        self.qk_head_dim, self.v_head_dim = int(qk_head_dim), int(v_head_dim)
-        self.index_heads, self.index_dim = int(index_heads), int(index_head_dim)
-        self.index_topk, self.index_kpool = int(index_topk), int(index_kpool)
-        self.select_tail = bool(select_tail)
+        self.hidden = int(host.shape.hidden)  # the one dimension the Latent does not carry
+        self.heads = int(latent.heads)
+        self.q_lora_rank, self.kv_lora_rank = int(latent.q_rank), int(latent.kv_rank)
+        self.qk_head_dim, self.v_head_dim = int(latent.qk_dim), int(latent.v_dim)
+        self.index_heads, self.index_dim = int(latent.index_heads), int(latent.index_dim)
+        self.index_topk, self.index_kpool = int(latent.index_topk), int(latent.pool)
+        self.select_tail = bool(latent.tail)
         self.rows = int(rows)
         self.eps_bits = float_bits(np.float32(eps))
         self.index_eps_bits = float_bits(np.float32(index_eps))
@@ -231,8 +222,9 @@ class SparseAttention:
             x=self.heads,
             y=self.rows,
         )
-        # the count advances last, a dispatch of its own: the attention's workgroups read it
-        # while they gather, and one that wrote it would race them
-        d.dispatch("dsa_advance", (p, s.state), {}, x=1)
+        # the chunk's own keys and values into the cache, at the count the kernel reads, and the
+        # count advanced after them: a dispatch of its own, for the attention's workgroups were
+        # still reading the count while they gathered, and one that wrote it would race them
+        d.dispatch("dsa_advance", (p, s.kv_new, s.cache_kv, s.state), {"kv_width": self.kv_width}, x=1)
         host.matmul(kernel, s.attn, f"{at}.o_proj.weight", host.out, inputs=self.qk_width, outputs=self.hidden, rows=rows)
         self.count = count + rows

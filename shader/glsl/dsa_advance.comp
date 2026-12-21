@@ -1,15 +1,32 @@
 #version 450
 
-// The cache's count of positions, advanced by the rows a step took. It stands alone as its own
-// dispatch, after the attention, because the attention's workgroups read the count while they
-// gather: a workgroup that wrote it would race the ones still reading, and a device is free to
-// interleave them.
+// A step's rows into the cache, and the cache's count of positions, advanced by them. The
+// attention gathered this chunk's own keys and values from where their matrix left them; they
+// are what the next step reads as older positions, so they go where the cache keeps them, at
+// the count, and the count moves after them. It stands alone as its own dispatch, after the
+// attention, because the attention's workgroups read the count while they gather: a workgroup
+// that wrote it would race the ones still reading, and a device is free to interleave them.
+//
+// One workgroup does the whole of it, so a barrier orders its threads: every address is taken
+// from the count as it was read, and the count is written after the barrier, when every read
+// has happened.
 
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
-layout(std430, binding = 1) buffer State { uint values[]; } state;  // [0] the cache's count of positions
+layout(std430, binding = 1) readonly buffer NewKV { float values[]; } new_kv;  // [row][kv_width], where the matrix left them
+layout(std430, binding = 2) buffer Cache { float values[]; } cache;  // [position][kv_width], bound at this layer's
+layout(std430, binding = 3) buffer State { uint values[]; } state;  // [0] the cache's count of positions
+
+layout(push_constant) uniform Push {
+    uint kv_width;  // floats from one position of the cache to the next
+};
 
 void main() {
-    if (gl_LocalInvocationIndex == 0u) state.values[0] += params.values[1];
+    uint tid = gl_LocalInvocationIndex;
+    uint count = state.values[0];
+    uint rows = params.values[1];
+    for (uint i = tid; i < rows * kv_width; i += 64u) cache.values[count * kv_width + i] = new_kv.values[i];
+    barrier();
+    if (tid == 0u) state.values[0] = count + rows;
 }
