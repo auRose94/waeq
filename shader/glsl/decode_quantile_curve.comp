@@ -7,6 +7,11 @@
 // in single precision with nothing contracted (`precise`), and the float16 conversions are
 // waeq_float.glsl's, so the weights are the Python decoder's to the bit. The levels' positions
 // on the u axis come from the host, as the float32 values torch's linspace gave the encoder.
+//
+// With `levels_only` one workgroup takes a page and writes its levels, float16 two to a word,
+// `2^bits / 2` words a page from the byte `out_at`, and none of its weights: the matrix kernels
+// of residency `pages` (linear.comp) read the coordinates from the archive and a weight from
+// these, so what they multiply is the weight the loop below would have written, to the bit.
 
 #include "waeq_float.glsl"
 
@@ -28,11 +33,13 @@ layout(push_constant) uniform Push {
     uint coeffs_at;   // byte of the first page's coefficients, float16 `count` a page
     uint idx_at;      // byte of the first packed coordinate
     uint out_at;      // byte of the first weight's word in the output
+    uint levels_only;  // 1 to write the pages' levels alone, one workgroup a page: none of their weights written
 };
 
 const uint SLOTS = 128u;  // a workgroup's slots, which is 64 threads taking two each
+const uint MAX_LEVELS = 256u;
 
-shared uint s_half[SLOTS];
+shared uint s_half[MAX_LEVELS];
 
 float coefficient(uint page, uint k) {
     uint half_index = (coeffs_at >> 1) + page * count + k;
@@ -67,6 +74,16 @@ precise float chebyshev(uint page, float x) {
 void main() {
     uint first = gl_WorkGroupID.x * SLOTS;
     uint tid = gl_LocalInvocationIndex;
+    if (levels_only != 0u) {
+        // a page's levels, a workgroup to a page, where its weights would have gone
+        uint page = gl_WorkGroupID.x;
+        for (uint level = tid; level < (1u << bits); level += 64u)
+            s_half[level] = f32_to_f16_bits(chebyshev(page, u_axis.values[level]));
+        barrier();
+        for (uint w = tid; w < (1u << bits) / 2u; w += 64u)
+            out_weights.words[(out_at >> 2u) + page * ((1u << bits) / 2u) + w] = s_half[2u * w] | (s_half[2u * w + 1u] << 16u);
+        return;
+    }
     for (uint j = tid; j < SLOTS; j += 64u) {
         uint slot = first + j;
         if (slot < slots) {

@@ -35,13 +35,30 @@
 //
 // Where `select` is not 0, the matrix is one expert's out of many kept side by side, and each
 // row of y is a slot: it reads the expert its slot chose, and the row of x its slot belongs to.
+//
+// With PAGES defined, W is not a float16 matrix but the pages the archive keeps it in, read
+// where they lie (waeq_pages.glsl): a tensor's coordinates bound at binding 2 and its levels at
+// binding 6, and where it selects, a table at binding 7 that says of each expert where its
+// coordinates begin, where its levels begin, its width and its page size, four words an expert.
+// A lane asks for its eight coordinates as it asks for eight weights, and makes each pair's word
+// from the levels of its page: what is multiplied is the word it would have read. The steps of a
+// row that fill no whole group of AHEAD are taken one at a time, and a step the row does not have
+// is not read at all: a coordinate of zero is a page's lowest level and not a zero weight.
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows of x
 layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
+#ifndef PAGES
 layout(std430, binding = 2) readonly buffer Matrix { uint words[]; } w;  // float16, two to a word, a row `inputs` wide
+#endif
 layout(std430, binding = 3) buffer Output { float values[]; } y;
 layout(std430, binding = 4) readonly buffer Bias { uint words[]; } bias;  // float16, one an output, in a buffer that is a whole number of words
 layout(std430, binding = 5) readonly buffer Chosen { uint values[]; } chosen;  // [a slot] the expert whose matrix it reads
+#ifdef PAGES
+#include "waeq_pages.glsl"
+// Where each expert's pages are, four words an expert: the byte of its first coordinate, the byte
+// of its first page's levels, its bits a coordinate, and its log2 of the weights a page holds.
+layout(std430, binding = 7) readonly buffer Tables { uint words[]; } tables;
+#endif
 
 layout(push_constant) uniform Push {
     uint inputs;   // K: a row of W
@@ -51,11 +68,29 @@ layout(push_constant) uniform Push {
     uint flags;  // 1: add the bias; 2: add the residual, which is what y holds already
     uint select;  // an expert's matrix in words, where each slot reads the one it chose; 0 for none
     uint per_row;  // the slots a row of x has when it selects
+#ifdef PAGES
+    uint bits;        // bits a coordinate
+    uint page_shift;  // log2 of the weights a page holds
+    uint idx_at;      // byte of the tensor's first coordinate in what is bound
+    uint levels_at;   // byte of the tensor's first page's levels in what is bound
+#endif
 };
 
 float bias_at(uint n) {
     return half_of(bias.words[n >> 1u], n & 1u);
 }
+
+#ifdef PAGES
+// The pages a row of y reads: a slot reads its expert's, each the one it chose; else the tensor's.
+void read_pages(uint m) {
+    if (select != 0u) {
+        uint at = 4u * chosen.values[m];
+        set_pages(tables.words[at + 2u], tables.words[at + 3u], tables.words[at], tables.words[at + 1u], outputs * inputs);
+    } else {
+        set_pages(bits, page_shift, idx_at, levels_at, outputs * inputs);
+    }
+}
+#endif
 
 #if M_TILE == 16
 layout(local_size_x = 64) in;
@@ -89,6 +124,29 @@ float pair_row(uint word, uint x0, uint k) {
         acc[4u * (g) + rr] = total; \
     }
 
+#ifdef PAGES
+// One step of a row over pages: the eight weights of `held`'s coordinates from the step at `f`
+// in the tensor, against the sixteen rows of x, asked for as the float16 kernel asks for them.
+// `again` says whether a step follows, whose first four rows of x are asked for where a place
+// is free: no further than the row goes.
+#define PAGE_STEP(held, f, k, again) \
+    { \
+        vec2 wv[V / 2u]; \
+        for (uint p = 0u; p < V / 2u; p++) { \
+            uint c0 = take(held); \
+            wv[p] = unpackHalf2x16(pair_word(((f) + 2u * p) >> p_shift, c0, take(held))); \
+        } \
+        ASK(xb, 4u, k) \
+        USE(xa, 0u) \
+        ASK(xa, 8u, k) \
+        USE(xb, 1u) \
+        ASK(xb, 12u, k) \
+        USE(xa, 2u) \
+        if (again) ASK(xa, 0u, (k) + STEP) \
+        USE(xb, 3u) \
+    }
+#endif
+
 void main() {
     uint tid = gl_LocalInvocationIndex;
     uint r = tid / LANES;
@@ -103,6 +161,29 @@ void main() {
         // the steps the row fills whole. Four rows of x are in each of two places, and a place is
         // asked for again as soon as what it holds is used
         uint steps = inputs / STEP;
+#ifdef PAGES
+        read_pages(gl_WorkGroupID.y);
+        uint row = n * inputs;  // where the row begins among the tensor's weights
+        uint full = steps / AHEAD * AHEAD;
+        float xa[4][V];
+        float xb[4][V];
+        for (uint s = 0u; s < full; s += AHEAD) {
+            uvec2 held[AHEAD];
+            for (uint i = 0u; i < AHEAD; i++) held[i] = stream(row + (s + i) * STEP + l * V);
+            ASK(xa, 0u, s * STEP + l * V)
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint k = (s + i) * STEP + l * V;
+                PAGE_STEP(held[i], row + k, k, s + i + 1u < steps)
+            }
+        }
+        // the last whole steps, fewer than AHEAD of them: one at a time
+        for (uint s = full; s < steps; s++) {
+            uint k = s * STEP + l * V;
+            uvec2 held = stream(row + k);
+            ASK(xa, 0u, k)
+            PAGE_STEP(held, row + k, k, s + 1u < steps)
+        }
+#else
         float xa[4][V];
         float xb[4][V];
         for (uint s = 0u; s < steps; s += AHEAD) {
@@ -128,9 +209,17 @@ void main() {
                 USE(xb, 3u)
             }
         }
+#endif
         // the last weights of a row, fewer than a lane's eight: a word a lane a step
         for (uint k = steps * STEP + 2u * l; k < inputs; k += 2u * LANES) {
+#ifdef PAGES
+            // a pair of weights of one page, where they lie: no row is odd wide
+            uvec2 held = stream(row + k);
+            uint c0 = take(held);
+            uint word = pair_word((row + k) >> p_shift, c0, take(held));
+#else
             uint word = w.words[at + (k >> 1u)];
+#endif
             for (uint m = 0u; m < M_TILE; m++) {
                 acc[m] += pair_row(word, min(m, last) * x_stride, k);
             }
@@ -167,6 +256,17 @@ float pair(uint word, uint x0, uint k) {
     return dot(unpackHalf2x16(word), vec2(x.values[x0 + k], x.values[x0 + k + 1u]));
 }
 
+#ifdef PAGES
+// A lane's eight weights over pages, four pairs added as the float16 kernel adds its four: from
+// the coordinates in `held`, the step at `f` in the tensor.
+void add_pairs(inout float acc, inout uvec2 held, uint f, uint x0, uint k) {
+    for (uint p = 0u; p < V / 2u; p++) {
+        uint c0 = take(held);
+        acc += pair(pair_word((f + 2u * p) >> p_shift, c0, take(held)), x0, k + 2u * p);
+    }
+}
+#endif
+
 void main() {
     uint tid = gl_LocalInvocationIndex;
     uint r = tid / LANES;   // the output, among the wave's WAVE_OUTPUTS
@@ -184,6 +284,25 @@ void main() {
         // shorter than AHEAD steps is asked for no further than it goes, and what is not read
         // counts for nothing: its weights are zeros, and its inputs are the last eight the row has
         uint steps = inputs / STEP;
+#ifdef PAGES
+        read_pages(m);
+        uint row = n * inputs;  // where the row begins among the tensor's weights
+        uint full = steps / AHEAD * AHEAD;
+        for (uint s = 0u; s < full; s += AHEAD) {
+            uvec2 held[AHEAD];
+            for (uint i = 0u; i < AHEAD; i++) held[i] = stream(row + (s + i) * STEP + l * V);
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint k = (s + i) * STEP + l * V;
+                add_pairs(acc, held[i], row + k, x0, k);
+            }
+        }
+        // the last whole steps, fewer than AHEAD of them: one at a time
+        for (uint s = full; s < steps; s++) {
+            uint k = s * STEP + l * V;
+            uvec2 held = stream(row + k);
+            add_pairs(acc, held, row + k, x0, k);
+        }
+#else
         for (uint s = 0u; s < steps; s += AHEAD) {
             uint held[AHEAD][V / 2u];
             for (uint i = 0u; i < AHEAD; i++) {
@@ -198,9 +317,17 @@ void main() {
                 acc += pair(held[i][3u], x0, k + 6u);
             }
         }
+#endif
         // the last weights of a row, fewer than a lane's eight: a word a lane a step
         for (uint k = steps * STEP + 2u * l; k < inputs; k += 2u * LANES) {
+#ifdef PAGES
+            // a pair of weights of one page, where they lie: no row is odd wide
+            uvec2 held = stream(row + k);
+            uint c0 = take(held);
+            acc += pair(pair_word((row + k) >> p_shift, c0, take(held)), x0, k);
+#else
             acc += pair(w.words[at + (k >> 1u)], x0, k);
+#endif
         }
     }
     part[tid] = acc;

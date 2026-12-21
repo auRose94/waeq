@@ -19,6 +19,11 @@
 // exact_div and float16 is converted by hand (waeq_float.glsl), so the weights are the Python
 // decoder's to the bit on any conforming device. The levels' positions on the u axis come from
 // the host, as the float32 values torch's linspace gave the encoder.
+//
+// With `levels_only` the page's levels are what is written, float16 two to a word, `levels / 2`
+// words a page from the byte `out_at`, and none of its weights: the matrix kernels of residency
+// `pages` (linear.comp) read the coordinates from the archive and a weight from these, so what
+// they multiply is the weight the last loop here would have written, to the bit.
 
 #include "waeq_float.glsl"
 
@@ -48,6 +53,7 @@ layout(push_constant) uniform Push {
     uint steps_at;    // byte of the first step exponent, uint8, six of them
     uint curve_bits;  // bits of a record's curve index
     uint inner_bits;  // bits of a record's inner residual
+    uint levels_only;  // 1 to write the page's levels alone: the weights a level each, none written
 };
 
 const uint MAX_KNOTS = 16u;
@@ -226,6 +232,14 @@ void main() {
         s_level[level] = value;
     }
     barrier();
+
+    if (levels_only != 0u) {
+        // the levels as float16, two to a word, where the weights would have gone
+        for (uint w = tid; w < levels / 2u; w += 64u)
+            out_weights.words[(out_at >> 2u) + page * (levels / 2u) + w] =
+                f32_to_f16_bits(s_level[2u * w]) | (f32_to_f16_bits(s_level[2u * w + 1u]) << 16u);
+        return;
+    }
 
     for (uint j = tid; j < page_len; j += 64u) {
         uint slot = page * page_len + j;

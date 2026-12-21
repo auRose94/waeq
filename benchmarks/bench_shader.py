@@ -2,14 +2,15 @@
 """The compute shaders on a real archive: what a device makes of a .waeq, and how fast.
 
     PYTHONPATH=src python3 -m benchmarks.bench_shader ARCHIVE [--device N|NAME]
-                            [--residency weights,equations] [--prompt TEXT] [--tokens N]
+                            [--residency weights,pages,equations] [--prompt TEXT] [--tokens N]
                             [--temperature T] [--top-k K] [--seed S] [--reference]
 
 Under each residency it reports how long the archive takes to load (its payload uploaded, and
-its page equations evaluated as far as they are at load), the float16 the device holds apart
-from the archive, the prompt's prefill, and the tokens a second of greedy or sampled
-generation. `weights` evaluates every equation once; `equations` keeps each layer's weights
-off the device and evaluates them anew for every token.
+its page equations evaluated as far as they are at load), what the device holds apart from the
+archive, the prompt's prefill, and the tokens a second of greedy or sampled generation.
+`weights` evaluates every equation once; `equations` keeps each layer's weights off the device
+and evaluates them anew for every token; `pages` expands nothing, the matrix kernels reading
+each tensor's coordinates and the levels of its pages, made once at load.
 
 With --reference, torch runs the weights the device decoded, in float32: the logits of the
 prompt are compared with the device's, and so is the greedy continuation. That needs the
@@ -59,7 +60,14 @@ def _device_weights(lm: ShaderCausalLM, torch_names: set[str] | None = None) -> 
         numel = 1
         for d in tensor.data.shape:
             numel *= int(d)
-        if isinstance(tensor.resident, Buffer):
+        if tensor.pages is not None:
+            # read as pages: expanded here for the reference alone. The batch goes in the last
+            # slot, and it is the last thing asked of the model: the decoders record into the batch
+            # being recorded, and this one runs at once
+            lm.device.begin(7)
+            array = read_weights(lm.equations.decode(lm.payload, tensor.data), tensor.data)
+            lm.device.submit()
+        elif isinstance(tensor.resident, Buffer):
             array = read_weights(tensor.resident, tensor.data)
         else:
             words = np.empty((numel + 1) // 2, np.uint32)
@@ -143,7 +151,7 @@ def main() -> None:
                 routed = [e for e in s.experts if e is not None]
                 experts = f", {len(routed)} layers of {routed[0].count} experts, {routed[0].taken} a token" if routed else ""
                 print(f"{lm}: {s.heads} heads over {s.kv_heads}, head {s.head_dim}, intermediate {s.intermediate}{experts}")
-                print(f"  loaded in {load:.2f} s: archive {lm.payload.size / 1e6:.0f} MB, float16 held {lm.weights_bytes / 1e6:.0f} MB")
+                print(f"  loaded in {load:.2f} s: archive {lm.payload.size / 1e6:.0f} MB, held apart from it {lm.weights_bytes / 1e6:.0f} MB")
                 print(f"  a decode step is {lm.device.batch_length_in(2)} dispatches")
                 prefill, a_token = _prefill_and_decode(lm, ids, (max(args.tokens // 4, 1), args.tokens), **sampling)
                 print(

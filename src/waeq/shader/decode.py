@@ -1,11 +1,16 @@
 """The page equations on the GPU: what a page codec stored for a tensor, to a buffer of its
-float16 weights.
+float16 weights, or to its pages' levels alone.
 
 An archive's payload is uploaded once, and each array is found in it by the byte the manifest
 gives, so every tensor is decoded from where it lies. A device binds so much of a buffer at
 once, and an archive can be larger: a tensor past that reach is read from a binding that begins
 just before its first array. The weights are the Python decoders': the same arithmetic in the
 same precision, and the tests hold them to the bit.
+
+A page of a curve codec keeps its levels, and a weight is one of them: so a matrix kernel can
+read the coordinates from the archive and take each weight from the levels, made once at load
+(`Equations.levels`, `Pages`), and the tensor is never expanded. That is the residency `pages`
+of waeq.shader.model.
 """
 from __future__ import annotations
 
@@ -143,6 +148,82 @@ def weight_bytes(data: PageData) -> int:
     return _aligned8(((numel + 1) // 2) * WORD)
 
 
+# The page codecs the matrix kernels read as pages: a weight is its page's level at its
+# coordinate, and a page keeps its levels (a curve through knots, or a Chebyshev one). The entropy
+# code is not among them: its stream is read from a segment's start, a thread a segment.
+LEVELS_CODECS = ("spline_quantile", "quantile_curve")
+
+
+def levels_bytes(data: PageData) -> int:
+    """The bytes a tensor's levels take on the device: `2**bits` in float16 for each of its pages,
+    padded for what follows."""
+    return _aligned8(int(data.meta["num_pages"]) * (1 << int(data.meta["bits"])) * 2)
+
+
+def readable_as_pages(data: PageData) -> bool:
+    """Whether the matrix kernels read a tensor's pages where they lie: a page codec whose levels
+    a page keeps, cut into pages whose length is a power of two, so that the page of a weight is
+    the top bits of its place in the tensor; and a page whose levels take less room than its
+    coordinates, since both are read for every weight: in pages of 512 that is so up to 7 bits,
+    and at 8 bits the two together are the float16 they would replace."""
+    if data.codec not in LEVELS_CODECS:
+        return False
+    page_len, bits = int(data.meta["page_size"]), int(data.meta["bits"])
+    return page_len >= 2 and page_len & (page_len - 1) == 0 and (1 << (bits + 1)) * 8 < page_len * bits
+
+
+# What the matrix kernels and the embedding kernel read as a matrix, by the ends of the names of
+# the tensors they read through them. Everything else a model keeps is read as the float16 it is
+# expanded to, whatever an archive codes it in: a norm's gain, a bias, a router's correction, and
+# a linear-attention layer's convolution, decay and step. A linear attention's matrices are named
+# another way (in_proj_qkv.weight and the like), so they are said by what they contain.
+PAGE_READ = ("_proj.weight", ".mlp.gate.weight", ".mlp.shared_expert_gate.weight", "embed_tokens.weight", "lm_head.weight")
+PAGE_INSIDE = (".in_proj_",)
+
+
+def read_as_pages(name: str, data: PageData) -> bool:
+    """Whether a model tensor is read as its pages: a matrix a matrix kernel reads, or the
+    embedding, in a page codec they read. The rest is expanded as under `weights`, among it a
+    tensor of one dimension where an archive codes those in pages too."""
+    if not name.endswith(PAGE_READ) and not (name.endswith(".weight") and any(part in name for part in PAGE_INSIDE)):
+        return False
+    return readable_as_pages(data)
+
+
+@dataclass(frozen=True)
+class Pages:
+    """A page-coded tensor as the matrix kernels read it (`PAGES` in linear.comp and embed.comp):
+    the binding its coordinates are read through and the byte they begin at in it, the buffer its
+    levels lie in and the byte they begin at, its bits a coordinate, and log2 of its page length.
+
+    The coordinates are bound as the float16 of a matrix would be: the payload, or the payload
+    bound from up to 256 bytes before the tensor's first array where the tensor lies past what a
+    binding reaches.
+    """
+
+    coords: Buffer | tuple[Buffer, int]
+    idx_at: int
+    levels: Buffer | tuple[Buffer, int]
+    levels_at: int
+    bits: int
+    page_shift: int
+
+    def table(self) -> dict[str, int]:
+        """The push constants a matrix kernel takes beyond a float16 matrix's."""
+        return {"bits": self.bits, "page_shift": self.page_shift, "idx_at": self.idx_at, "levels_at": self.levels_at}
+
+
+def pages_of(equations: "Equations", payload: Buffer, data: PageData, levels: Buffer | tuple[Buffer, int]) -> Pages:
+    """Where a tensor's pages are read from: its coordinates where `equations.within_reach` binds
+    them, and the levels a `Equations.levels` wrote (`levels`, or the buffer and the byte in it)."""
+    bound, rebased = equations.within_reach(payload, data)
+    page_len = int(data.meta["page_size"])
+    at = 0
+    if isinstance(levels, tuple):
+        levels, at = levels
+    return Pages(bound, equations.at(rebased, "packed_idx"), levels, at, int(data.meta["bits"]), page_len.bit_length() - 1)
+
+
 def _numel(data: PageData) -> int:
     numel = 1
     for d in data.shape:
@@ -195,7 +276,7 @@ class Equations:
                 raise ValueError(f"a decode writes its weights from byte {at}, not on a word")
         else:
             at = 0
-        payload, data = self._within_reach(payload, data)
+        payload, data = self.within_reach(payload, data)
         if data.codec == "passthrough":
             self._passthrough(payload, data, out, at, independent)
         elif data.codec == "spline_quantile":
@@ -208,7 +289,35 @@ class Equations:
             raise ValueError(f"the shaders do not read pages of {data.codec!r}")
         return out
 
-    def _within_reach(self, payload: Buffer, data: PageData) -> tuple[Buffer | tuple[Buffer, int], PageData]:
+    def levels(
+        self, payload: Buffer, data: PageData, *, out: Buffer | tuple[Buffer, int] | None = None, independent: bool = False
+    ) -> Buffer:
+        """Record the dispatches that write `data`'s pages' levels as float16, two to a word, and
+        return the buffer they lie in.
+
+        `out` is a buffer of `levels_bytes` bytes, made here unless given, or a buffer and the byte
+        in it to write at, as `decode` takes one. A level is the float16 of the weight that names
+        it, what `decode` would write wherever a page's coordinate names it, so a matrix kernel
+        that takes a weight from here multiplies what it would have read from the expanded tensor.
+        Only the page codecs of `LEVELS_CODECS` keep levels to write.
+        """
+        if data.codec not in LEVELS_CODECS:
+            raise ValueError(f"the page decoders write no levels for {data.codec!r}")
+        if out is None:
+            out = self.device.buffer(levels_bytes(data))
+        at = 0
+        if isinstance(out, tuple):
+            out, at = out
+            if at % 4:
+                raise ValueError(f"the levels are written from byte {at}, not on a word")
+        payload, data = self.within_reach(payload, data)
+        if data.codec == "spline_quantile":
+            self._spline(payload, data, out, at, independent, levels_only=True)
+        else:
+            self._chebyshev(payload, data, out, at, independent, levels_only=True)
+        return out
+
+    def within_reach(self, payload: Buffer, data: PageData) -> tuple[Buffer | tuple[Buffer, int], PageData]:
         """The payload as a binding reaches the whole of a tensor, and the tensor's arrays as
         bytes into what is bound. Where the tensor lies beyond the reach, the binding begins
         256 bytes before its first array at most, and every array is taken from there."""
@@ -224,7 +333,7 @@ class Equations:
             )
         return (payload, base), replace(data, arrays={name: at - base for name, at in data.arrays.items()})
 
-    def _at(self, data: PageData, name: str) -> int:
+    def at(self, data: PageData, name: str) -> int:
         at = data.arrays[name]
         if at % 4:
             raise ValueError(f"the array {name!r} of a page codec lies at byte {at}, not on a word")
@@ -242,12 +351,12 @@ class Equations:
         self.device.dispatch(
             "decode_passthrough",
             (payload, out),
-            {"out_words": words, "at": self._at(data, "weights"), "out_at": at},
+            {"out_words": words, "at": self.at(data, "weights"), "out_at": at},
             x=(words + 63) // 64,
             independent=independent,
         )
 
-    def _spline(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool) -> None:
+    def _spline(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool, levels_only: bool = False) -> None:
         num_pages, page_len = self._pages(data)
         bits = int(data.meta["bits"])
         knots = int(data.meta["num_knots"])
@@ -259,7 +368,7 @@ class Equations:
             # the knot values come out of the records the blob keeps in y_knots' place
             knots_at = self._record(data, num_pages, knots)
         else:
-            knots_at = {"y_at": self._at(data, "y_knots"), "rec_at": 0, "rec_bits": 0, "tpl_at": 0, "steps_at": 0, "curve_bits": 0, "inner_bits": 0}
+            knots_at = {"y_at": self.at(data, "y_knots"), "rec_at": 0, "rec_bits": 0, "tpl_at": 0, "steps_at": 0, "curve_bits": 0, "inner_bits": 0}
         self.device.dispatch(
             "decode_spline_quantile",
             (payload, out, (self.axis, self.axis_at(bits))),
@@ -270,9 +379,10 @@ class Equations:
                 "bits": bits,
                 "knots": knots,
                 "levels": 1 << bits,
-                "x_at": self._at(data, "x_knots"),
-                "idx_at": self._at(data, "packed_idx"),
+                "x_at": self.at(data, "x_knots"),
+                "idx_at": self.at(data, "packed_idx"),
                 "out_at": at,
+                "levels_only": int(levels_only),
                 **knots_at,
             },
             x=num_pages,
@@ -311,15 +421,15 @@ class Equations:
             raise ValueError(f"knot_records of {data.sizes.get('knot_records', 0)} bytes holds fewer than the {want} the {num_pages} records of {rec_bits} bits take")
         return {
             "y_at": 0,  # never read where the knots come from the records
-            "rec_at": self._at(data, "knot_records"),
+            "rec_at": self.at(data, "knot_records"),
             "rec_bits": rec_bits,
-            "tpl_at": self._at(data, "curve_templates"),
-            "steps_at": self._at(data, "curve_steps"),
+            "tpl_at": self.at(data, "curve_templates"),
+            "steps_at": self.at(data, "curve_steps"),
             "curve_bits": curve_bits,
             "inner_bits": inner_bits,
         }
 
-    def _chebyshev(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool) -> None:
+    def _chebyshev(self, payload: Buffer, data: PageData, out: Buffer, at: int, independent: bool, levels_only: bool = False) -> None:
         num_pages, page_len = self._pages(data)
         bits = int(data.meta["bits"])
         slots = num_pages * page_len
@@ -332,11 +442,13 @@ class Equations:
                 "page_len": page_len,
                 "bits": bits,
                 "count": int(data.meta["degree"]) + 1,
-                "coeffs_at": self._at(data, "coeffs"),
-                "idx_at": self._at(data, "packed_idx"),
+                "coeffs_at": self.at(data, "coeffs"),
+                "idx_at": self.at(data, "packed_idx"),
                 "out_at": at,
+                "levels_only": int(levels_only),
             },
-            x=(slots + 127) // 128,
+            # a workgroup takes two weights' worth of slots, or a page when it writes its levels alone
+            x=num_pages if levels_only else (slots + 127) // 128,
             independent=independent,
         )
 
@@ -383,10 +495,10 @@ class Equations:
                 "page_len": page_len,
                 "pages_per_segment": per_segment,
                 "segments": segments,
-                "stream_at": self._at(data, "stream"),
-                "offsets_at": self._at(data, "segment_offsets"),
-                "scale_at": self._at(data, "scale"),
-                "centroids_at": self._at(data, "centroids"),
+                "stream_at": self.at(data, "stream"),
+                "offsets_at": self.at(data, "segment_offsets"),
+                "scale_at": self.at(data, "scale"),
+                "centroids_at": self.at(data, "centroids"),
                 "order_at": 192 * 4,
                 "max_length": code.max_length,
                 "out_at": at,

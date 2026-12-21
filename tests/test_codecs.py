@@ -24,6 +24,9 @@ from waeq.codecs.dct_block import (
 )
 from waeq.math_ops import compute_error_metrics, eval_spline_quantile_pages, unpack_bits
 from waeq.types import CodecConfig, EncodedBlob
+from waeq.container import WaeqReader
+from waeq.encoder import encode_safetensors_model
+from pathlib import Path
 
 
 @pytest.mark.parametrize(
@@ -483,6 +486,31 @@ def test_codec_config_records_the_end_options_only_when_used() -> None:
     assert used.to_dict()["ghost_knots"] == 1 and used.to_dict()["pin_ends"] is True
     assert CodecConfig.from_dict(used.to_dict()) == used
     assert CodecConfig.from_dict(CodecConfig().to_dict()) == CodecConfig()
+
+
+def test_a_tensor_is_kept_in_float16_by_its_size_where_asked(tmp_path: Path, tiny_hf_llama_factory) -> None:
+    """`keep_small_fp16`: a tensor of at most that many weights is stored as float16 like a norm or
+    a bias, whatever its shape, and a larger one is coded as the codec says. Left at 0 nothing
+    changes, and an archive that does not set it keeps the manifest it had."""
+    small, large = "model.layers.0.self_attn.q_proj.weight", "model.layers.0.mlp.gate_proj.weight"  # 64 x 64, and 128 x 64
+
+    def stored(keep: int) -> tuple[dict[str, str], dict]:
+        source = tiny_hf_llama_factory(tmp_path / f"source_{keep}", tied=True)
+        archive = tmp_path / f"{keep}.waeq"
+        encode_safetensors_model(
+            source, archive, CodecConfig(codec="spline_quantile", bits=4, page_size=512, keep_small_fp16=keep),
+            device="cpu", bundle_tokenizer=False,
+        )
+        with WaeqReader(archive) as reader:
+            codecs = {name: reader.lookup_member(name)[0].codec for name in (small, large)}
+            return codecs, reader.manifest.codec_config
+
+    codecs, config = stored(5000)
+    assert codecs == {small: "passthrough", large: "spline_quantile"}, codecs
+    assert config.keep_small_fp16 == 5000 and CodecConfig.from_dict(config.to_dict()) == config
+    codecs, config = stored(0)
+    assert codecs == {small: "spline_quantile", large: "spline_quantile"}, codecs
+    assert config.keep_small_fp16 == 0 and "keep_small_fp16" not in config.to_dict()
 
 
 # ---------------------------------------------------------------------------

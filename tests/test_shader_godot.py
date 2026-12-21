@@ -391,8 +391,8 @@ PROMPT = [1, 5, 7, 8, 9, 3, 12] * 3
 IDS = ",".join(map(str, PROMPT))
 
 
-def _encoded(directory: Path, codec: str, bits: int) -> Path:
-    """The tiny Llama in an archive, its pages coded as asked."""
+def _encoded(directory: Path, codec: str, bits: int, **options: object) -> Path:
+    """The tiny Llama in an archive, its pages coded as asked, and the rest of its coding too."""
     from conftest import build_tiny_hf_llama_checkpoint
     from waeq.encoder import encode_safetensors_model
     from waeq.types import CodecConfig
@@ -400,7 +400,7 @@ def _encoded(directory: Path, codec: str, bits: int) -> Path:
     source = build_tiny_hf_llama_checkpoint(directory / "source", tied=True)
     archive = directory / "tiny.waeq"
     encode_safetensors_model(
-        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec=codec, bits=bits, page_size=512), device="cpu"
+        source, archive, CodecConfig(codec="hybrid", hybrid_sub_codec=codec, bits=bits, page_size=512, **options), device="cpu"
     )
     return archive
 
@@ -437,12 +437,87 @@ def test_the_project_runs_a_model_as_python_does(tmp_path: Path, codec: str, bit
 
 
 @requires_godot
-def test_the_project_runs_a_model_whose_pages_keep_curve_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize("codec, bits", CODECS, ids=[codec for codec, _ in CODECS])
+def test_the_project_runs_a_model_under_pages_as_python_does(tmp_path: Path, codec: str, bits: int) -> None:
+    """The example's own script on the tiny Llama held as pages, against this runtime on the same
+    archive: nothing is expanded to float16 that the kernels can read without it, the levels of
+    the rest are made once at load, and a step's matrix kernels take each weight from its page's
+    level. The entropy-coded one has no levels to keep and falls back to expanded weights, and
+    must still be right. Both must hold the same bytes apart from the archive: under pages only
+    the levels, and the norms and the like, and no float16 matrix where pages are read."""
+    from waeq.shader.model import ShaderCausalLM
+
+    export_godot(PROJECT / "waeq" / "generated")
+    archive = _encoded(tmp_path, codec, bits)
+    with ShaderCausalLM.from_waeq(archive) as lm:
+        weights_held = lm.weights_bytes
+    with ShaderCausalLM.from_waeq(archive, residency="pages") as lm:
+        logits = lm.logits(PROMPT)
+        tokens = lm.generate(PROMPT, 12)
+        held = lm.weights_bytes
+    theirs, printed = _godot_model(archive, "--ids", IDS, "--logits", "--tokens", "12", "--residency", "pages")
+    assert theirs["vocab"] == logits.shape[1], printed
+    np.testing.assert_allclose(theirs["logits"], logits.ravel(), rtol=0, atol=1e-6, err_msg=printed)
+    assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed
+    assert theirs["held_bytes"] == held, printed
+    if codec != "entropy_levels":
+        # the levels of the pages, not the float16 of the tensors
+        assert held < weights_held, printed
+
+
+@requires_godot
+def test_the_project_runs_a_mixture_under_pages_as_python_does(tmp_path: Path) -> None:
+    """The example's own script on a tiny Qwen3-MoE held as pages, where a layer's experts stay
+    where they lie in the archive and a slot reads the pages of the expert its token chose
+    through a table, against this runtime on the same archive: the logits of a prompt, the tokens
+    that follow it, and the same bytes held apart from it."""
+    from test_shader_models import MOE, _encode, _unstacked
+    from transformers import Qwen3MoeConfig
+    from waeq.shader.model import ShaderCausalLM
+
+    export_godot(PROJECT / "waeq" / "generated")
+    tiny = _encode(tmp_path, Qwen3MoeConfig(**MOE), make=_unstacked)
+    with ShaderCausalLM.from_waeq(tiny.archive, residency="pages") as lm:
+        logits = lm.logits(PROMPT)
+        tokens = lm.generate(PROMPT, 12)
+        held = lm.weights_bytes
+    theirs, printed = _godot_model(tiny.archive, "--ids", IDS, "--logits", "--tokens", "12", "--residency", "pages")
+    assert theirs["vocab"] == logits.shape[1], printed
+    np.testing.assert_allclose(theirs["logits"], logits.ravel(), rtol=0, atol=1e-6, err_msg=printed)
+    assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed
+    assert theirs["held_bytes"] == held, printed
+
+
+@requires_godot
+def test_the_project_expands_what_no_matrix_kernel_reads(tmp_path: Path) -> None:
+    """The tiny Llama with its tensors of one dimension coded in pages too, as `--quantize-1d`
+    keeps them, held as pages against this runtime on the same archive. Only a matrix is read
+    from its pages: the gains of the norms are expanded to float16 all the same, as they are
+    under weights, and what the two give is the same, down to the bytes held."""
+    from waeq.shader.model import ShaderCausalLM
+
+    export_godot(PROJECT / "waeq" / "generated")
+    archive = _encoded(tmp_path, "spline_quantile", 6, keep_1d_fp16=False)
+    with ShaderCausalLM.from_waeq(archive, residency="pages") as lm:
+        logits = lm.logits(PROMPT)
+        tokens = lm.generate(PROMPT, 12)
+        held = lm.weights_bytes
+    theirs, printed = _godot_model(archive, "--ids", IDS, "--logits", "--tokens", "12", "--residency", "pages")
+    assert theirs["vocab"] == logits.shape[1], printed
+    np.testing.assert_allclose(theirs["logits"], logits.ravel(), rtol=0, atol=1e-6, err_msg=printed)
+    assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed
+    assert theirs["held_bytes"] == held, printed
+
+
+@requires_godot
+@pytest.mark.parametrize("residency", ["weights", "pages"])
+def test_the_project_runs_a_model_whose_pages_keep_curve_records(tmp_path: Path, residency: str) -> None:
     """The example's own script on the wide Llama encoded with a curve record configured, where
     every matrix of the hybrid trajectory is a spline_quantile blob past the size where the
     record pays, against this runtime on the same archive: the logits of a prompt, and the tokens
     that follow it. Both decoders read the same records through the same kernel, and are held to
-    give the same weights, to the bit."""
+    give the same weights, to the bit: under weights as they are expanded, and under pages as the
+    levels made from them once at load."""
     from test_shader import build_wide_hf_llama_checkpoint
     from waeq.container import WaeqReader
     from waeq.encoder import encode_safetensors_model
@@ -463,11 +538,10 @@ def test_the_project_runs_a_model_whose_pages_keep_curve_records(tmp_path: Path)
             and any("curve_record" in meta for meta in reader.lookup_member(name)[0].meta.get("sub_metas", ()))
         ]
     assert kept  # the archive does keep records
-    with ShaderCausalLM.from_waeq(out) as lm:
+    with ShaderCausalLM.from_waeq(out, residency=residency) as lm:
         logits = lm.logits(PROMPT)
         tokens = lm.generate(PROMPT, 8)
-    theirs, printed = _godot_model(out, "--ids", IDS, "--logits")
+    theirs, printed = _godot_model(out, "--ids", IDS, "--logits", "--tokens", "8", "--residency", residency)
     assert theirs["vocab"] == logits.shape[1], printed
     np.testing.assert_allclose(theirs["logits"], logits.ravel(), rtol=0, atol=1e-6, err_msg=printed)
-    theirs, printed = _godot_model(out, "--ids", IDS, "--tokens", "8")
     assert theirs["prompt_ids"] == PROMPT and theirs["ids"] == tokens, printed

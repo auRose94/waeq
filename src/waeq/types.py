@@ -57,6 +57,8 @@ class CodecConfig:
         lloyd_iters: Number of Lloyd-Max centroid refinement steps before curve fitting.
         keep_1d_fp16: Store 1D tensors (norms, biases) losslessly in fp16.
         keep_embeddings_fp16: Optionally keep token embeddings and lm_head in fp16.
+        keep_small_fp16: Store tensors of at most this many weights losslessly in fp16, as the
+            1D ones are, whatever their shape; 0 for none.
         compensate: How the level of each weight is chosen, from the input statistics of its
             layer (needs calibration data when encoding):
             - "none": round to the nearest level of its page (default).
@@ -115,6 +117,7 @@ class CodecConfig:
     calibration_seed: int = 0
     calibration_layers_per_pass: int = 0
     curve_record: int = 0
+    keep_small_fp16: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         config = {
@@ -158,6 +161,9 @@ class CodecConfig:
         if self.curve_record:
             # Left out at 0, so an archive that does not use it keeps the manifest it had.
             config["curve_record"] = self.curve_record
+        if self.keep_small_fp16:
+            # Left out at 0, so an archive that does not use it keeps the manifest it had.
+            config["keep_small_fp16"] = self.keep_small_fp16
         return config
 
     @classmethod
