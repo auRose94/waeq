@@ -1051,8 +1051,7 @@ def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_
         assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
 
 
-
-
+@requires_vulkan
 def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_are_read(device, tmp_path, monkeypatch) -> None:
     """Under `stream` with experts kept, a cut hands its reads to the pool and returns; the pass that
     goes on from it computes the experts that lie already, with the expert every token goes to, and
