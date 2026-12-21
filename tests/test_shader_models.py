@@ -1055,9 +1055,9 @@ def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_
 def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_are_read(device, tmp_path, monkeypatch) -> None:
     """Under `stream` with experts kept, a cut hands its reads to the pool and returns; the pass that
     goes on from it computes the experts that lie already, with the expert every token goes to, and
-    runs that batch while the reads are made, before anything waits for them; what was read is
-    computed in the batch that follows. A cut with nothing to read has the one batch, and the model
-    goes on from there, its tokens torch's greedy ones."""
+    queues that stretch without a wait, so the device runs it while the reads are made; what was
+    read is computed in the stretch after, queued the same way behind it. A cut with nothing to
+    read has the one, and the model goes on from there, its tokens torch's greedy ones."""
     import waeq.shader.model as module
 
     tiny = _encode(tmp_path, Glm4MoeConfig(**{**GLM, "n_routed_experts": 8}), make=_unstacked)
@@ -1079,9 +1079,9 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
             settle()
             seen.append(("settled", bool(lm._reading), lm._cut_groups))
 
-        def a_submit() -> None:
-            submit()
-            seen.append(("submit", bool(lm._reading), lm._cut_open))
+        def a_submit(wait: bool = True) -> None:
+            submit(wait)
+            seen.append(("submit", wait, bool(lm._reading), lm._cut_open))
 
         monkeypatch.setattr(lm, "_cut", a_cut)
         monkeypatch.setattr(lm, "_settled", a_settle)
@@ -1108,25 +1108,60 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
         monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [1, 5])
         lm._experts(layer, "linear", 1)
         assert seen == [
-            ("submit", False, False),  # the router's batch
+            ("submit", True, False, False),  # the router's batch, waited for: its choice is read
             ("cut", True, 1, True),  # a read is the pool's, and a block's experts lie already
-            ("submit", True, True),  # run beside the read: nothing has waited for it
+            ("submit", False, True, True),  # what lies already, queued: nothing has waited for the read
             ("settling", True, True),
             ("settled", False, [lm._kept_staged[layer]]),
+            ("submit", False, False, False),  # what was read, queued behind it
         ]
-        # and over one of which both lie already: the one batch, and nothing to follow the reads
+        # and over one of which both lie already: the one stretch, and nothing to follow the reads
         seen.clear()
         monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [5, 1])
-        lm._experts(layer, "linear", 1)
-        assert seen == [
-            ("submit", False, False),
-            ("cut", False, 1, True),
-            ("submit", False, True),
-            ("settling", False, True),
-            ("settled", False, []),
-        ]
-        monkeypatch.undo()
-        lm.device.submit()
+        try:
+            lm._experts(layer, "linear", 1)
+            assert seen == [
+                ("submit", True, False, False),
+                ("cut", False, 1, True),
+                ("submit", False, False, True),  # what lies already, queued, there being no read
+                ("settling", False, True),
+                ("settled", False, []),
+            ]
+        finally:
+            monkeypatch.undo()
+            lm.device.submit()  # the slot is left recording nothing, whatever came of the passes
+        assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
+
+    # with no expert kept: every expert of a cut is read into the step's own rooms, and the two
+    # stretches are queued the same way, the first holding the expert every token goes to alone
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream") as lm:
+        seen: list[tuple] = []
+        cut, settle, submit = lm._cut, lm._settled, lm.device.submit
+        monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [1, 5])
+
+        def a_cut(at: int, rows: int) -> None:
+            cut(at, rows)
+            seen.append(("cut", bool(lm._reading), lm._cut_groups))
+
+        def a_settle() -> None:
+            settle()
+            seen.append(("settled", lm._cut_groups))
+
+        def a_submit(wait: bool = True) -> None:
+            submit(wait)
+            seen.append(("submit", wait))
+
+        monkeypatch.setattr(lm, "_cut", a_cut)
+        monkeypatch.setattr(lm, "_settled", a_settle)
+        monkeypatch.setattr(lm.device, "submit", a_submit)
+        lm.device.begin(module.STREAM)
+        try:
+            lm._experts(layer, "linear", 1)
+            assert [name for name, *_ in seen] == ["submit", "cut", "submit", "settled", "submit"]
+            assert seen[1][1:] == (True, []) and seen[3][1:] == ([lm._staged],)  # a read, of nothing kept
+        finally:
+            monkeypatch.undo()
+            lm.device.submit()
         assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
 
 
