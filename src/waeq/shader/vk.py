@@ -82,6 +82,8 @@ def library() -> ctypes.CDLL:
         lib.wq_dispatch_independent.restype = c.c_int
         lib.wq_submit.argtypes = [c.c_void_p]
         lib.wq_submit.restype = c.c_int
+        lib.wq_submit_later.argtypes = [c.c_void_p]
+        lib.wq_submit_later.restype = c.c_int
         lib.wq_replay.argtypes = [c.c_void_p, c.c_int]
         lib.wq_replay.restype = c.c_int
         lib.wq_batch_length.argtypes = [c.c_void_p, c.c_int]
@@ -248,7 +250,10 @@ class Device:
 
     def begin(self, slot: int = 0) -> None:
         """Start a batch in slot ``slot`` (0 to 7): dispatches are recorded until ``submit`` and
-        not run before it. Any batch recorded in that slot before is dropped."""
+        not run before it. Any batch recorded in that slot before is dropped, what it queued on
+        the device waited for first. A batch being recorded in another slot refuses it; the slot
+        that is recording may be begun again, which drops what was recorded of it and not
+        submitted."""
         _checked(library().wq_begin(self._handle, slot), "begin")
 
     def dispatch(
@@ -285,9 +290,20 @@ class Device:
         record = library().wq_dispatch if not independent else library().wq_dispatch_independent
         _checked(record(self._handle, pipeline.id, ids, offsets, raw, len(raw), x, y, z), f"dispatch of {pipeline.name}")
 
-    def submit(self) -> None:
-        """End the batch, run it and wait for it. It stays recorded in its slot for ``replay``."""
-        _checked(library().wq_submit(self._handle), "submit")
+    def submit(self, wait: bool = True) -> None:
+        """End the batch, run it and wait for it. It stays recorded in its slot for ``replay``.
+
+        With ``wait=False`` the stretch recorded since the last submit is only queued, and the
+        host goes on: the device runs it while the next stretch of the same slot is recorded,
+        the stretches running in the order they were queued, one reading what the one before it
+        wrote. The device's idle hour is the host's to spend; a want of it is a submit that
+        waits, or a read or a write, which waits for everything queued, or a ``begin``, which
+        waits for its slot's own, or a ``replay``, which runs the slot's stretches in order and
+        waits."""
+        if wait:
+            _checked(library().wq_submit(self._handle), "submit")
+        else:
+            _checked(library().wq_submit_later(self._handle), "submit")
 
     def replay(self, slot: int = 0) -> None:
         """Run the batch recorded in ``slot`` again, as it was recorded, and wait for it."""

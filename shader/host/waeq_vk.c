@@ -1,8 +1,28 @@
 /* waeq_vk.c: the compute host of waeq's shaders. The interface is in waeq_vk.h.
  *
- * One queue, one command buffer for the batch, one for copies, one fence. Every submit waits,
- * so nothing in flight is ever touched: a buffer is freed, a descriptor pool reset and a
- * buffer written only when the queue is idle.
+ * One queue, one command buffer a stretch of a batch, one fence for the copies, and one timeline
+ * semaphore a queued stretch tells one more of when it has ended. An ordinary submit waits, so
+ * after it nothing is in flight: a buffer is freed, a descriptor pool reset and a buffer written
+ * only when the queue is idle. `wq_submit_later` queues a stretch and goes on, and a stretch
+ * queued waits on the counter for everything queued before it, so the device runs the stretches
+ * of a slot in the order they were queued and one reads what the one before it wrote. The rules
+ * that keep the rest of the host true while something is in flight, what each call waits for:
+ *   wq_submit     waits for everything queued on the device, its batch among it;
+ *   wq_read       waits for everything queued: it would read what a queued stretch is writing,
+ *                 and the copy through the staging buffer would race it;
+ *   wq_write      the same, word for word, whichever way the buffer lies;
+ *   wq_begin      waits for what its own slot queued, whose command buffers it resets, whose
+ *                 pools it empties and whose pins it lets go;
+ *   wq_replay     waits for what its slot queued, for a command buffer may be submitted again
+ *                 only when the device is done with it, then queues its stretches in order and
+ *                 waits for the last of them;
+ *   wq_flush      waits not at all: it makes bytes the host wrote the device's, which is right
+ *                 however the queue stands;
+ *   wq_free       waits not at all: the pins hold a buffer a queued stretch binds, as one a
+ *                 recorded batch binds, and the last pin only falls in wq_begin, which has
+ *                 waited for its slot by then.
+ * Where the device has no timeline semaphores, the host has none of this: every submit queues
+ * and waits as it did, and wq_submit_later is refused.
  */
 #include "waeq_vk.h"
 
@@ -21,10 +41,20 @@
 /* A submit that has not finished in this time is a shader that does not terminate. */
 #define WAIT_NS ((uint64_t)600 << 30)
 
-/* One recorded batch: its command buffer, the descriptor pools its dispatches were given, and
- * the buffers its dispatches bind, a dispatch a entry. */
+/* The command buffers a slot's batch may have queued at once and not waited for. A stretch more
+ * than the ring holds waits for the oldest, that its command buffer may be used again. */
+#define LANES 4
+
+/* One recorded batch: the stretches a submit has ended and the command buffers of the ring they
+ * were recorded into, `head` the first of the batch and `used` how many of the ring hold one;
+ * the descriptor pools its dispatches were given; and the buffers its dispatches bind, a
+ * dispatch a entry. `cur` is the lane being recorded into now, -1 once a submit ended what there
+ * was and before anything is recorded of the next stretch; `in_flight` is the counter's value
+ * the last stretch queued of this slot tells, 0 while none is queued. */
 typedef struct Slot {
-    VkCommandBuffer cmd;
+    VkCommandBuffer lanes[LANES];
+    int head, used, cur;
+    uint64_t in_flight;
     VkDescriptorPool *pools;
     int n_pools, cap_pools;
     uint32_t sets_left; /* free sets in the last pool */
@@ -59,6 +89,10 @@ struct WqVk {
     VkCommandPool pool;
     VkCommandBuffer xfer; /* a copy between the staging buffer and a buffer in device memory */
     VkFence fence;
+    VkSemaphore timeline; /* a queued stretch waits it at the counter and tells one more of it */
+    uint64_t at;          /* the counter's value: everything queued on the device has reached it */
+    uint64_t waited;      /* the most the host has asked the counter for, and got */
+    int timeline_ok;      /* the device has timeline semaphores, and a later submit wants one */
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipe_layout;
     Slot slots[SLOTS];
@@ -133,9 +167,14 @@ static const char *device_kind(VkPhysicalDeviceType type) {
 }
 
 static int make_instance(VkInstance *out) {
+    /* The instance says of itself a version, and the loader gives a device of it the calls that
+     * version's core holds: at 1.1, the counter's calls of a 1.2 core stay out of reach even
+     * where the extension that had them first was asked for, and the host crashed calling into
+     * nothing. An instance of a version no device knows is still made, and a device is still
+     * asked for no more than it has. */
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .pEngineName = "waeq",
-                             .apiVersion = VK_API_VERSION_1_1};
+                             .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     const char *layer = "VK_LAYER_KHRONOS_validation";
     const char *validate = getenv("WQ_VK_VALIDATE");
@@ -228,6 +267,7 @@ static void teardown(WqVk *v) {
         vkDestroyPipelineLayout(v->device, v->pipe_layout, NULL);
         vkDestroyDescriptorSetLayout(v->device, v->set_layout, NULL);
         vkDestroyFence(v->device, v->fence, NULL);
+        vkDestroySemaphore(v->device, v->timeline, NULL);
         vkDestroyCommandPool(v->device, v->pool, NULL);
         vkDestroyDevice(v->device, NULL);
     }
@@ -473,10 +513,25 @@ WqVk *wq_create(int index) {
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
+    /* A later submit asks the counter how far the device has come, and it is set when the device
+     * opens where the device has it: without it, every submit queues and waits as it did. An
+     * unknown feature the device does not know of comes back false, and none is asked of it.
+     * The extension goes with the feature, for the host's calls to ask the counter are the
+     * extension's to give on a device of Vulkan under 1.2, and where it was not asked for, the
+     * call behind them is nothing at all. */
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &timeline_features};
+    vkGetPhysicalDeviceFeatures2(v->physical, &features);
+    v->timeline_ok = timeline_features.timelineSemaphore;
+    const char *timeline_extension = "VK_KHR_timeline_semaphore";
     VkDeviceCreateInfo device = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = v->timeline_ok ? &features : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue,
+        .enabledExtensionCount = v->timeline_ok ? 1u : 0u,
+        .ppEnabledExtensionNames = v->timeline_ok ? &timeline_extension : NULL,
     };
     if (vkCreateDevice(v->physical, &device, NULL, &v->device) != VK_SUCCESS) {
         v->device = VK_NULL_HANDLE;
@@ -515,9 +570,9 @@ WqVk *wq_create(int index) {
     VkCommandBufferAllocateInfo alloc = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = SLOTS + 1,
+        .commandBufferCount = SLOTS * LANES + 1,
     };
-    VkCommandBuffer commands[SLOTS + 1];
+    VkCommandBuffer commands[SLOTS * LANES + 1];
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     OPEN(vkCreateDescriptorSetLayout(v->device, &set_layout, NULL, &v->set_layout));
     OPEN(vkCreatePipelineLayout(v->device, &pipe_layout, NULL, &v->pipe_layout));
@@ -526,9 +581,21 @@ WqVk *wq_create(int index) {
     OPEN(vkAllocateCommandBuffers(v->device, &alloc, commands));
     v->xfer = commands[0];
     for (int slot = 0; slot < SLOTS; slot++)
-        v->slots[slot].cmd = commands[slot + 1];
+        for (int lane = 0; lane < LANES; lane++)
+            v->slots[slot].lanes[lane] = commands[slot * LANES + lane + 1];
     v->recording = -1;
+    for (int slot = 0; slot < SLOTS; slot++)
+        v->slots[slot].cur = -1;
     OPEN(vkCreateFence(v->device, &fence, NULL, &v->fence));
+    if (v->timeline_ok) {
+        VkSemaphoreTypeCreateInfo kind = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0,
+        };
+        VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &kind};
+        OPEN(vkCreateSemaphore(v->device, &info, NULL, &v->timeline));
+    }
     /* The buffer at 0 is what a dispatch binds wherever its caller passes 0, so this is the
      * one buffer whose id is 0: whether it was made is asked of the table, not of the id. */
     make_buffer(v, DUMMY_BYTES, 0);
@@ -592,7 +659,9 @@ void wq_free(WqVk *v, uint32_t buffer) {
     if (!b)
         return;
     /* No batch runs without its buffers: one still recorded keeps this one, by name, until it
-     * is recorded over, and the other batches and the one being recorded are left as they are. */
+     * is recorded over, and the other batches and the one being recorded are left as they are.
+     * A stretch queued on the device binds it as a recorded batch does, and the last pin only
+     * falls in wq_begin, which has waited for its slot by then, so nothing waits here. */
     b->dead = 1;
     if (!b->pins)
         destroy_buffer(v, b);
@@ -634,6 +703,77 @@ static int run(WqVk *v, VkCommandBuffer commands) {
         set_error("a submit did not finish in ten minutes: a shader that does not terminate?");
         return 0;
     }
+    return 1;
+}
+
+/* Queue an ended command buffer of `slot` and go on. It waits on the counter for everything
+ * queued on the device before it and tells the counter one more when it has ended: whatever
+ * order the host queued in, the device runs the stretches in it, and one reads what the one
+ * before it wrote. Nothing waits here; the counter says how far the device has come. */
+static int queue(WqVk *v, Slot *slot, VkCommandBuffer commands) {
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    uint64_t wait = v->at, at = v->at + 1;
+    VkTimelineSemaphoreSubmitInfo times = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = wait ? 1u : 0u,
+        .pWaitSemaphoreValues = &wait,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &at,
+    };
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &times,
+        .waitSemaphoreCount = wait ? 1u : 0u,
+        .pWaitSemaphores = wait ? &v->timeline : NULL,
+        .pWaitDstStageMask = wait ? &stage : NULL,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &commands,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &v->timeline,
+    };
+    TRY(vkQueueSubmit(v->queue, 1, &submit, NULL));
+    v->at = at;
+    slot->in_flight = at;
+    return 1;
+}
+
+/* Wait until the device has ended everything queued of `slot`, whose command buffers may then be
+ * reset and begun again, whose pools may be emptied and whose pins let go. A value of the
+ * counter covers every stretch queued before it, so this is the slot's own wait and no more. */
+static int drain_slot(WqVk *v, Slot *slot) {
+    if (slot->in_flight <= v->waited)
+        return 1;
+    VkSemaphoreWaitInfo wait_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &v->timeline,
+        .pValues = &slot->in_flight,
+    };
+    VkResult waited = vkWaitSemaphores(v->device, &wait_info, WAIT_NS);
+    if (waited != VK_SUCCESS) {
+        set_error("a queued submit did not finish in ten minutes: a shader that does not terminate?");
+        return 0;
+    }
+    v->waited = slot->in_flight;
+    return 1;
+}
+
+/* Wait until the device has ended everything queued on it at all. */
+static int drain(WqVk *v) {
+    if (v->at <= v->waited)
+        return 1;
+    VkSemaphoreWaitInfo wait_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &v->timeline,
+        .pValues = &v->at,
+    };
+    VkResult waited = vkWaitSemaphores(v->device, &wait_info, WAIT_NS);
+    if (waited != VK_SUCCESS) {
+        set_error("a queued submit did not finish in ten minutes: a shader that does not terminate?");
+        return 0;
+    }
+    v->waited = v->at;
     return 1;
 }
 
@@ -683,6 +823,10 @@ int wq_write(WqVk *v, uint32_t buffer, uint64_t offset, const void *data, uint64
     Buf *b = range_of(v, buffer, offset, size);
     if (!b)
         return 0;
+    /* Everything queued ends first: the bytes go where a queued stretch may be reading or
+     * writing, and one through the staging buffer would race it on the queue. */
+    if (!drain(v))
+        return 0;
     if (b->map) {
         memcpy((char *)b->map + offset, data, size);
         flush(v, b, offset, size);
@@ -695,6 +839,9 @@ int wq_read(WqVk *v, uint32_t buffer, uint64_t offset, void *data, uint64_t size
     clear_error();
     Buf *b = range_of(v, buffer, offset, size);
     if (!b)
+        return 0;
+    /* Everything queued ends first, and what the device wrote is the host's to read. */
+    if (!drain(v))
         return 0;
     if (b->map) {
         invalidate(v, b, offset, size);
@@ -709,6 +856,8 @@ int wq_flush(WqVk *v, uint32_t buffer, uint64_t offset, uint64_t size) {
     Buf *b = range_of(v, buffer, offset, size);
     if (!b)
         return 0;
+    /* Nothing is waited for here: the flush makes bytes the host wrote the device's, which is
+     * right however the queue stands. */
     if (!b->map) {
         set_error("buffer %u is in device memory, which the host reaches only through wq_write", buffer);
         return 0;
@@ -823,11 +972,20 @@ int wq_begin(WqVk *v, int slot) {
         set_error("there is no slot %d: a batch is recorded in slot 0 to %d", slot, SLOTS - 1);
         return 0;
     }
-    if (v->recording >= 0) {
+    /* The slot that is recording may be begun again: a later submit leaves it recording, and the
+     * batch goes on from cut to cut of a stream, a begin at each. What was recorded of it and not
+     * submitted is dropped, as any batch recorded in the slot before is. Another slot may not be
+     * begun, one batch being recorded at a time as it was. */
+    if (v->recording >= 0 && v->recording != slot) {
         set_error("a batch is already being recorded, in slot %d", v->recording);
         return 0;
     }
     Slot *into = &v->slots[slot];
+    /* What the slot has queued on the device ends before its own things are reset: a command
+     * buffer may be reset only when the device is done with it, and the sets and buffers of a
+     * queued stretch stay until then. What another slot has queued is none of this slot's. */
+    if (!drain_slot(v, into))
+        return 0;
     /* The batch recorded in this slot before is not run again: the buffers it bound are let go,
      * and its sets are free, as its command buffer is reset below and no batch elsewhere binds
      * them. */
@@ -835,8 +993,12 @@ int wq_begin(WqVk *v, int slot) {
     for (int i = 0; i < into->n_pools; i++)
         TRY(vkResetDescriptorPool(v->device, into->pools[i], 0));
     into->sets_left = into->n_pools ? POOL_SETS : 0;
-    TRY(vkResetCommandBuffer(into->cmd, 0));
-    TRY(vkBeginCommandBuffer(into->cmd, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+    into->head = 0;
+    into->used = 1;
+    into->cur = 0;
+    into->in_flight = 0;
+    TRY(vkResetCommandBuffer(into->lanes[0], 0));
+    TRY(vkBeginCommandBuffer(into->lanes[0], &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
     v->recording = slot;
     into->recorded = 0;
     into->dispatches = 0;
@@ -860,7 +1022,21 @@ static int dispatch(
         return 0;
     }
     Slot *into = &v->slots[v->recording];
-    VkCommandBuffer cmd = into->cmd;
+    if (into->cur < 0) {
+        /* The last submit ended what this was recording into and queued it: the batch goes on in
+         * the next command buffer of the ring, and once the ring has come round, the oldest is
+         * waited for, that its command buffer may be reset and begun again. */
+        if (into->used == LANES) {
+            if (!drain_slot(v, into))
+                return 0;
+            into->head = (into->head + 1) % LANES;
+        } else
+            into->used++;
+        into->cur = (into->head + into->used - 1) % LANES;
+        TRY(vkResetCommandBuffer(into->lanes[into->cur], 0));
+        TRY(vkBeginCommandBuffer(into->lanes[into->cur], &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+    }
+    VkCommandBuffer cmd = into->lanes[into->cur];
     if (!pipeline || pipeline > (uint32_t)v->n_pipes) {
         set_error("there is no pipeline %u", pipeline);
         return 0;
@@ -971,10 +1147,49 @@ int wq_submit(WqVk *v) {
         return 0;
     }
     Slot *into = &v->slots[v->recording];
-    TRY(vkEndCommandBuffer(into->cmd));
+    int lane = into->cur;
+    if (lane >= 0) {
+        TRY(vkEndCommandBuffer(into->lanes[lane]));
+        into->cur = -1;
+    }
+    /* The batch ends here, and nothing of it is being recorded: what a later submit queued
+     * before waits for the ordinary submit no less, the counter asked for everything queued on
+     * the device, this batch among it. A later submit ends nothing, for the batch goes on, and
+     * the recording of its slot stands. */
     v->recording = -1;
     into->recorded = 1;
-    return run(v, into->cmd);
+    if (lane < 0)
+        return drain(v);
+    /* Where the device has no counter, the stretch is queued and waited for as every submit
+     * was. Where it has one, the stretch is queued and the wait is asked of the counter. */
+    if (!v->timeline_ok)
+        return run(v, into->lanes[lane]);
+    if (!queue(v, into, into->lanes[lane]))
+        return 0;
+    return drain(v);
+}
+
+/* End the stretch being recorded and queue it, and go on: the device runs it while the host
+ * records what follows of the batch, into another command buffer of the same slot begun when a
+ * dispatch wants it. Nothing waits here; the next ordinary submit, read, or write does. */
+int wq_submit_later(WqVk *v) {
+    clear_error();
+    if (!v || v->recording < 0) {
+        set_error("wq_submit_later needs a batch started with wq_begin");
+        return 0;
+    }
+    if (!v->timeline_ok) {
+        set_error("wq_submit_later needs timeline semaphores, which this device has not");
+        return 0;
+    }
+    Slot *into = &v->slots[v->recording];
+    if (into->cur < 0)
+        return 1; /* nothing has been recorded since the last submit: nothing to queue */
+    int lane = into->cur;
+    TRY(vkEndCommandBuffer(into->lanes[lane]));
+    into->cur = -1;
+    into->recorded = 1;
+    return queue(v, into, into->lanes[lane]);
 }
 
 int wq_replay(WqVk *v, int slot) {
@@ -987,11 +1202,27 @@ int wq_replay(WqVk *v, int slot) {
         set_error("there is no slot %d", slot);
         return 0;
     }
-    if (!v->slots[slot].recorded) {
+    Slot *into = &v->slots[slot];
+    if (!into->recorded) {
         set_error("there is no recorded batch in slot %d to run again", slot);
         return 0;
     }
-    return run(v, v->slots[slot].cmd);
+    if (v->recording == slot && into->cur >= 0) {
+        set_error("the batch in slot %d is still being recorded: end it with a submit before it is run again", slot);
+        return 0;
+    }
+    /* Where the device has no counter, the batch of a slot is one command buffer, queued and
+     * waited for as it was. */
+    if (!v->timeline_ok)
+        return run(v, into->lanes[into->head]);
+    /* The stretches are submitted again only when the device is done with the ones queued, and
+     * they are queued in the order they were recorded, that they run in it. */
+    if (!drain_slot(v, into))
+        return 0;
+    for (int k = 0; k < into->used; k++)
+        if (!queue(v, into, into->lanes[(into->head + k) % LANES]))
+            return 0;
+    return drain(v);
 }
 
 uint32_t wq_batch_length(WqVk *v, int slot) {

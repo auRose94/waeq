@@ -745,6 +745,134 @@ def test_the_host_puts_bytes_into_a_mapped_buffer_s_own_memory(device, device_lo
         buffer.view(0, len(payload) + 9)
 
 
+def _copier(device: Device, rows: int = 1) -> tuple[Buffer, np.ndarray]:
+    """The block of parameters a `slice` dispatch takes for `rows` rows of its own."""
+    params = device.buffer(32)
+    params.write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
+    return params, np.array([1.0, 2.0, 3.0, 4.0], np.float32)
+
+
+def _copy(device: Device, params: Buffer, source: Buffer, out: Buffer, width: int = 4, skip: int = 0) -> None:
+    """One dispatch of the copier: `width` floats of `source` from its float `skip` into `out`."""
+    device.dispatch("slice", (params, source, out), {"width": width, "stride": 4, "skip": skip}, x=(width + 63) // 64)
+
+
+@requires_vulkan
+def test_a_dispatch_after_a_later_submit_reads_what_the_one_before_it_wrote(device) -> None:
+    """A later submit queues and goes on, and the dispatch recorded after it is another stretch
+    of the same slot, queued behind the first: the device runs them in order, and the second
+    reads what the first wrote, which a copy of a copy gives. The ordinary submit waits for
+    everything queued, what a later submit queued before it not excepted."""
+    if not device.is_software:
+        pytest.skip("a later submit is tried on the software device, that no hardware queue is raced")
+    params, wanted = _copier(device)
+    source, middle, out = device.buffer(16), device.buffer(16), device.buffer(16)
+    source.write(wanted)
+    device.begin()
+    _copy(device, params, source, middle)
+    device.submit(wait=False)
+    _copy(device, params, middle, out)
+    device.submit()
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), wanted)
+    device.replay()
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), wanted)
+
+
+@requires_vulkan
+def test_a_read_and_a_write_after_a_later_submit_wait_and_see_what_it_wrote(device) -> None:
+    """Nothing the host does to a buffer of a stretch it only queued touches the device before it
+    has run: a read waits for everything queued and sees what it wrote, and a write waits, so it
+    lands after and comes back as it went."""
+    if not device.is_software:
+        pytest.skip("a later submit is tried on the software device, that no hardware queue is raced")
+    params, wanted = _copier(device)
+    source, out = device.buffer(16), device.buffer(16)
+    source.write(wanted)
+    device.begin()
+    _copy(device, params, source, out)
+    device.submit(wait=False)
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), wanted)
+    sent = np.array([9.0, 8.0, 7.0, 6.0], np.float32)
+    out.write(sent)
+    device.submit()  # the slot is recording still: ended, that the device of the next test is idle
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
+
+
+@requires_vulkan
+def test_a_slot_recorded_across_later_submits_replays_its_stretches_in_order(device) -> None:
+    """Three stretches queued a later submit at a time: the last of them takes the last float of
+    what the middle one laid down, so a stretch run before its turn would say another number.
+    The count of dispatches a slot holds is the three stretches' together, and a replay runs
+    them all in order again, and again."""
+    if not device.is_software:
+        pytest.skip("a later submit is tried on the software device, that no hardware queue is raced")
+    params, wanted = _copier(device)
+    source, middle, out = device.buffer(16), device.buffer(16), device.buffer(16)
+    source.write(wanted)
+    kept = np.array([1.0, 1.0, 1.0, 1.0], np.float32)  # what the out holds where no copy writes
+    out.write(kept)
+    device.begin()
+    _copy(device, params, source, middle)  # the middle holds the whole
+    _copy(device, params, middle, out, width=1, skip=3)  # the out holds the last of it
+    device.submit(wait=False)
+    _copy(device, params, source, middle)  # the middle laid down again
+    device.submit(wait=False)
+    _copy(device, params, middle, out, width=1, skip=3)  # and the out takes its last once more
+    device.submit()
+    assert device.batch_length == 4  # two dispatches a stretch apart, then one and one
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), [wanted[3], *kept[1:]])
+    for _ in range(2):
+        device.replay()
+        assert device.batch_length == 4
+        np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), [wanted[3], *kept[1:]])
+
+
+@requires_vulkan
+def test_a_slot_begun_again_while_its_later_submits_are_still_queued_is_safe(device) -> None:
+    """begin resets a slot whose stretches are still queued: it waits for them, and what it
+    records after is the batch of its own, its dispatches counted from nothing."""
+    if not device.is_software:
+        pytest.skip("a later submit is tried on the software device, that no hardware queue is raced")
+    params, wanted = _copier(device)
+    source, out = device.buffer(16), device.buffer(16)
+    source.write(wanted)
+    device.begin()
+    _copy(device, params, source, out)
+    device.submit(wait=False)
+    device.begin()
+    assert device.batch_length == 0
+    sent = np.array([5.0, 5.0, 5.0, 5.0], np.float32)
+    source.write(sent)
+    _copy(device, params, source, out)
+    device.submit()
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
+
+
+@requires_vulkan
+def test_a_buffer_freed_while_a_queued_stretch_binds_it_is_safe(device) -> None:
+    """A stretch queued binds a buffer the host frees before the device has run it: the pins
+    hold the buffer until the slot is begun again, which has waited for the queue by then, and
+    the id is given away only after, the buffer made of it holding its own bytes."""
+    if not device.is_software:
+        pytest.skip("a later submit is tried on the software device, that no hardware queue is raced")
+    params, wanted = _copier(device)
+    source, held, out = device.buffer(16), device.buffer(16), device.buffer(16)
+    source.write(wanted)
+    device.begin()
+    _copy(device, params, source, held)
+    device.submit(wait=False)
+    was = held.id
+    held.close()
+    device.begin()  # waits for the queued stretch, and its pins fall with it
+    again = device.buffer(16)  # the freed id, given away again
+    assert again.id == was
+    sent = np.array([7.0, 1.0, 7.0, 3.0], np.float32)
+    again.write(sent)
+    _copy(device, params, again, out)
+    device.submit()
+    np.testing.assert_array_equal(out.read(np.empty(4, np.float32)), sent)
+
+
 @requires_vulkan
 def test_a_buffer_wider_than_a_binding_reaches_is_read_over_the_whole_of_it(device) -> None:
     """A buffer larger than a binding reaches, bound whole: its first bytes, and the last 256 of
