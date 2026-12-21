@@ -694,6 +694,19 @@ int wq_read(WqVk *v, uint32_t buffer, uint64_t offset, void *data, uint64_t size
     return through_staging(v, buffer, offset, data, size, 0);
 }
 
+int wq_flush(WqVk *v, uint32_t buffer, uint64_t offset, uint64_t size) {
+    clear_error();
+    Buf *b = range_of(v, buffer, offset, size);
+    if (!b)
+        return 0;
+    if (!b->map) {
+        set_error("buffer %u is in device memory, which the host reaches only through wq_write", buffer);
+        return 0;
+    }
+    flush(v, b, offset, size);
+    return 1;
+}
+
 uint32_t wq_pipeline(WqVk *v, const void *spirv, size_t bytes, uint32_t push_bytes) {
     clear_error();
     if (!v) {

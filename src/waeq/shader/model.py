@@ -19,15 +19,21 @@ that layer's equations into scratch before it uses them: a slower token for a mo
 little more room than the file it came in. ``pages`` keeps them as the archive keeps them: the
 levels of every page are made once, and the matrix kernels read the coordinates where they lie
 and a weight from its level, so the device holds the archive and the levels and a token reads
-fewer bytes than float16 would.
+fewer bytes than float16 would. ``stream`` is ``pages`` for all but a layer's experts, which
+the device does not hold: a step is recorded again as it runs, ends after each layer's router,
+the experts its rows chose are read from the archive into one buffer with room for a layer's
+worth, and the batch goes on. A model far larger than the device runs so, a token reading the
+few of its experts the token's rows chose.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -55,12 +61,12 @@ from waeq.shader.spirv import float_bits
 from waeq.shader.vk import Buffer, Device, open_device
 
 # The rows a chunk of a prompt has room for, the outputs a matrix kernel gives a wave of threads,
-# and the slots the three batches live in.
+# and the slots the three batches live in; a fourth for what goes on after a cut under ``stream``.
 ROWS = 16
 WAVE_OUTPUTS = 4
-PREFILL, SCORE, DECODE = 0, 1, 2
+PREFILL, SCORE, DECODE, STREAM = 0, 1, 2, 3
 
-RESIDENCIES = ("weights", "equations", "pages")
+RESIDENCIES = ("weights", "equations", "pages", "stream")
 
 # A cache for the model's `max_position_embeddings` and no more than this, unless asked for.
 DEFAULT_POSITIONS = 4096
@@ -83,6 +89,38 @@ SPARSE_TENSORS = (
 
 # The families whose every norm adds one to its gain before it multiplies by it.
 PLUS_ONE = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe")
+PARTS = ("gate", "up", "down")  # an expert's three matrices
+
+
+def chosen_experts(picks: np.ndarray, count: int) -> list[int]:
+    """The experts a step's rows chose, each once, in the order of the first row that chose it.
+    A pick outside the layer's `count` is refused: the router chooses among them."""
+    experts: list[int] = []
+    for pick in picks.reshape(-1).tolist():
+        if not 0 <= pick < count:
+            raise ValueError(f"a row chose expert {pick} of the layer's {count}")
+        if pick not in experts:
+            experts.append(pick)
+    return experts
+
+
+def placed(data: PageData, by: int) -> PageData:
+    """A tensor's page data with its arrays `by` bytes from where they were: in another buffer,
+    or at another byte of the same."""
+    return replace(data, arrays={name: at + by for name, at in data.arrays.items()})
+
+
+def read_into(target: memoryview, fd: int, offset: int) -> None:
+    """A file's bytes into `target` from its byte `offset`, with no copy on the host's side: a
+    positional read, which leaves the file offset alone, so threads share the file."""
+    done = 0
+    while done < len(target):
+        got = os.preadv(fd, [target[done:]], offset + done)
+        if not got:
+            raise ValueError(f"the file ends {len(target) - done} bytes short of its byte {offset + done}")
+        done += got
+
+
 
 
 @dataclass(frozen=True)
@@ -660,9 +698,6 @@ class ShaderCausalLM:
         self._own_device = False
 
         self.equations = Equations(device)
-        payload = reader.read_payload()
-        self.payload = device.buffer((len(payload) + 255) // 256 * 256 + 256)
-        self.payload.write(payload)
         if residency == "equations" and any(e is not None for e in s.experts):
             raise NotImplementedError(
                 "a mixture of experts is held as float16 weights or as pages, not as equations: under equations "
@@ -674,6 +709,15 @@ class ShaderCausalLM:
         self._scratch: dict[tuple[str, int], Buffer] = {}
         self._expert_weights: list[tuple[Buffer, Buffer] | None] = []
         self._expert_pages: list[_ExpertPages | None] = []
+        # under ``stream``: how far each entry moved into the payload the device holds, the room a
+        # step's experts are read into, and the threads that read them
+        self._moved: dict[str, int] | None = None
+        self._staged: _ExpertPages | None = None
+        self._staging: Buffer | None = None
+        self._staging_view: memoryview | None = None
+        self._stream_levels: Buffer | None = None
+        self._stream_pool: ThreadPoolExecutor | None = None
+        self._slot_bytes = self._slots = self._level_bytes = 0
         # the linear-attention layers, and the place each one's states have, which the load needs
         # to tell what a layer is made of
         self._linear_at = [None] * s.layers
@@ -725,9 +769,11 @@ class ShaderCausalLM:
         self.reset()
         self.tokens.write(np.zeros(ROWS, np.uint32))
 
-        self._record(PREFILL, wide=True, head=False, sample=None)
-        self._record(SCORE, wide=True, head=True, sample=None)
-        self._record_decode(0.0, 0, 0)
+        self._decode: dict[str, Any] = {}  # what the step's batch is, recorded again as it runs under ``stream``
+        if self._staged is None:
+            self._record(PREFILL, wide=True, head=False, sample=None)
+            self._record(SCORE, wide=True, head=True, sample=None)
+            self._record_decode(0.0, 0, 0)
         self.reset()
 
     def _alloc_attending(self) -> None:
@@ -865,6 +911,7 @@ class ShaderCausalLM:
         """Every tensor of the model on the device, as the residency asks."""
         names = ["embed_tokens.weight", self._norm_name, "lm_head.weight", "lm_head.bias"]
         names += [name for layer in range(self.shape.layers) for name in self._layer_tensors(layer)]
+        self._hold_payload(names)
         by_entry: dict[tuple[str, int | None], _Tensor] = {}
         to_decode: list[_Tensor] = []
         to_levels: list[_Tensor] = []
@@ -884,7 +931,10 @@ class ShaderCausalLM:
                 # tied: the head reads the embedding's buffer, not a second copy of it
                 self._tensors[name] = by_entry[(entry.name, k)]
                 continue
-            tensor = _Tensor(_pages_of(self.reader, full))
+            data = _pages_of(self.reader, full)
+            if self._moved is not None:
+                data = placed(data, self._moved[entry.name])  # in the payload the device holds
+            tensor = _Tensor(data)
             by_entry[(entry.name, k)] = tensor
             if tensor.data.codec == "passthrough":
                 # plain float16, read where it lies in the payload
@@ -893,7 +943,7 @@ class ShaderCausalLM:
                 if tensor.data.codec == "entropy_levels":
                     tensor.code = self.equations.huffman_tables(tensor.data)
                 role = name.split(".", 2)[2] if name.startswith("layers.") else None
-                if residency == "pages" and read_as_pages(name, tensor.data):
+                if residency in ("pages", "stream") and read_as_pages(name, tensor.data):
                     # read from its pages: only its levels are made, below
                     to_levels.append(tensor)
                 elif residency != "equations" or role is None:
@@ -913,6 +963,8 @@ class ShaderCausalLM:
             self._expert_pages.append(None if held is None else held[1])
             pieces += [] if held is None else held[2]
             levels_of_experts += [] if held is None else held[3]
+        if residency == "stream" and any(e is not None for e in self.shape.experts):
+            self._hold_staging()
         self.device.begin()
         # Each decode writes a buffer of its own and reads the archive alone, so they all run
         # alongside each other: one after another, a model's entropy-coded tensors take seconds
@@ -974,6 +1026,8 @@ class ShaderCausalLM:
                 if tuple(int(n) for n in data.shape) != wanted:
                     raise ValueError(f"the expert {index} of layer {layer} keeps its {part} as {tuple(data.shape)}, not {wanted}")
                 datas[(index, part)] = data
+        if residency == "stream":
+            return None, None, [], []  # not held: read from the archive by `_cut`, a layer's chosen few at a time
         if residency == "pages" and all(readable_as_pages(data) for data in datas.values()):
             pages, to_write = self._plan_expert_pages(datas)
             return None, pages, [], to_write
@@ -1032,6 +1086,132 @@ class ShaderCausalLM:
         for part in parts:
             tables[part].write(np.array(words[part], dtype="<u4"))
         return _ExpertPages(coords, levels, tables), to_write
+
+    def _hold_payload(self, names: list[str]) -> None:
+        """The archive's payload on the device: all of it; or under ``stream`` only what is not a
+        layer's experts, an entry's bytes with the next beginning 256 bytes on, each read as one
+        straight into the buffer where the host can write it so. `self._moved` then says how far
+        each entry's arrays moved by. The experts are read from the archive by ``_cut``, the few a
+        layer's rows choose at a time."""
+        if self.residency != "stream":
+            payload = self.reader.read_payload()
+            self.payload = self.device.buffer((len(payload) + 255) // 256 * 256 + 256)
+            self.payload.write(payload)
+            return
+        reader, moved, pieces = self.reader, {}, []
+        seen: set[str] = set()
+        cursor = 0
+        for name in names:
+            try:
+                entry, _ = _entry_of(reader, self._names.get(name, name))
+            except KeyError:
+                continue  # one the family keeps or does not, and this archive does not: said below
+            if entry.name in seen:
+                continue  # tied to one before it: its arrays are that one's
+            seen.add(entry.name)
+            first = min(int(info["offset"]) for info in entry.arrays.values())
+            size = max(int(info["offset"]) + int(info["length"]) for info in entry.arrays.values()) - first
+            start = (cursor + 255) // 256 * 256
+            pieces.append((first, size, start))
+            moved[entry.name] = start - first
+            cursor = start + size
+        self._moved = moved
+        self.payload = self.device.buffer((cursor + 255) // 256 * 256 + 256)
+        view = self.payload.view()
+        for first, size, start in pieces:
+            if view is None:
+                self.payload.write(self.reader.read_span(first, size), start)
+            else:
+                read_into(view[start : start + size], self.reader.fileno, self.reader.payload_start + first)
+        if view is not None and pieces:
+            self.payload.flush(0, cursor)
+
+    def _arrays_of(self, name: str) -> tuple[int, int]:
+        """Where a tensor's arrays lie together in the archive's payload: the byte they begin at
+        and the bytes they take, with what lies between them. A tensor on its own is its entry's
+        whole; a layer of a trajectory is that basis' arrays of its entry's."""
+        entry, k = _entry_of(self.reader, self._names.get(name, name))
+        stored = list(entry.arrays) if k is None else [f"basis_{k}.{key}" for key in entry.meta["sub_array_keys"][k]]
+        first = min(int(entry.arrays[s]["offset"]) for s in stored)
+        last = max(int(entry.arrays[s]["offset"]) + int(entry.arrays[s]["length"]) for s in stored)
+        return first, last - first
+
+    def _expert_name(self, layer: int, expert: int, part: str) -> str:
+        return f"layers.{layer}.mlp.experts.{expert}.{part}_proj.weight"
+
+    def _hold_staging(self) -> None:
+        """Under ``stream``, the room a step's rows choose into, a layer at a time: a slot a matrix,
+        holding its pages as they were read from the archive; the levels of its pages, made as the
+        batch that reads them is recorded; and a table a matrix, saying of every expert where its
+        own begin. One of each for the whole model: a layer's experts are read, used and left
+        behind before the next layer's router has said which of its own to read. A slot for every
+        pick of a chunk's rows, so no chunk wants more than there are."""
+        layers = [layer for layer, e in enumerate(self.shape.experts) if e is not None]
+        taken = max(self.shape.experts[layer].taken for layer in layers)
+        count = max(self.shape.experts[layer].count for layer in layers)
+        span = levels = 0
+        for layer in layers:
+            for part in PARTS:
+                end = self._expert_name(layer, 0, part)
+                span = max(span, self._arrays_of(end)[1])
+                levels = max(levels, levels_bytes(_pages_of(self.reader, self._names.get(end, end))))
+        self._slot_bytes = (span + 255) // 256 * 256
+        self._level_bytes = (levels + 255) // 256 * 256
+        self._slots = ROWS * taken * len(PARTS)
+        self._staging = self.device.buffer(self._slots * self._slot_bytes)
+        self._staging_view = self._staging.view()
+        self._stream_levels = self.device.buffer(self._slots * self._level_bytes)
+        self._staged = _ExpertPages((self._staging, 0), self._stream_levels, {part: self.device.buffer(16 * count) for part in PARTS})
+        self._stream_pool = ThreadPoolExecutor(max_workers=min(8, self._slots))
+
+    def _cut(self, layer: int, rows: int) -> None:
+        """After a layer's router chose and before its experts are read. Where the residency
+        records once, the batch goes on as it was. Under ``stream`` the batch ends here and is
+        run; the matrices of the experts the rows chose are read from the archive into their
+        slots, a thread a read; and a batch goes on from here, in which the levels of their pages
+        are made before the matrices read them, and the tables say of every expert where its
+        pages begin."""
+        if self._staged is None:
+            return
+        e = self.shape.experts[layer]
+        self.device.submit()
+        # the rows the router wrote: a chunk's own, not the room a batch is launched for
+        written = int(self.params.read(np.empty(8, np.uint32))[1])
+        picks = self.chosen.read(np.empty((min(rows, written), e.taken), np.uint32))
+        chosen = chosen_experts(picks, e.count)
+        self.device.begin(STREAM)
+        if not chosen:
+            return
+        view, step, base = self._staging_view, self._slot_bytes, self.reader.payload_start
+        # a slot a matrix: the expert's place among the chosen, then which of its three
+        reads = [
+            (place * len(PARTS) + index, *self._arrays_of(self._expert_name(layer, expert, part)))
+            for place, expert in enumerate(chosen)
+            for index, part in enumerate(PARTS)
+        ]
+
+        def one(read: tuple[int, int, int]) -> None:
+            slot, first, size = read
+            if view is None:
+                self._staging.write(self.reader.read_span(first, size), slot * step)
+            else:
+                read_into(view[slot * step : slot * step + size], self.reader.fileno, base + first)
+
+        list(self._stream_pool.map(one, reads))
+        if view is not None:
+            self._staging.flush(0, len(reads) * step)
+        words = {part: np.zeros((e.count, 4), "<u4") for part in PARTS}
+        for slot, first, _ in reads:
+            place, index = divmod(slot, len(PARTS))
+            part = PARTS[index]
+            end = self._expert_name(layer, chosen[place], part)
+            data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # as it lies in its slot
+            at = slot * self._level_bytes
+            self.equations.levels((self._staging, slot * step), data, out=(self._stream_levels, at), independent=True)
+            # the coordinates from the buffer's start, as the table is read against it, and the levels from theirs
+            words[part][chosen[place]] = (slot * step + self.equations.at(data, "packed_idx"), at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
+        for part, table in self._staged.tables.items():
+            table.write(words[part].reshape(-1))
 
     # The batches
 
@@ -1453,7 +1633,7 @@ class ShaderCausalLM:
         inp = self.normed if inp is None else inp
         out = self.x if out is None else out
         gate_up, down = self._expert_weights[layer] or (None, None)  # none of it under `pages`
-        pages = self._expert_pages[layer]
+        pages = self._staged if self._staged is not None else self._expert_pages[layer]
         slots = rows * e.taken
         counted = self._counted(slots)  # what runs over slots takes their number from its first buffer
         self._linear(kernel, inp, f"{at}.mlp.gate.weight", self.router, inputs=s.hidden, outputs=e.count)
@@ -1471,6 +1651,7 @@ class ShaderCausalLM:
             },
             y=rows,
         )
+        self._cut(layer, rows)
         # a slot: its expert's gate and up, what they make, and its expert's down
         if pages is not None:
             # each read from the pages of the expert the slot chose: the gate into the buffer the
@@ -1569,8 +1750,7 @@ class ShaderCausalLM:
         if self._sample == settings:
             return
         self._sample = settings
-        self._record(
-            DECODE,
+        self._decode = dict(
             wide=False,
             head=True,
             sample={
@@ -1581,8 +1761,19 @@ class ShaderCausalLM:
             },
             rows=1,
         )
+        if self._staged is None:
+            self._record(DECODE, **self._decode)
 
     # Running
+
+    def _run(self, slot: int, *, wide: bool, head: bool, sample: dict[str, int] | None, rows: int) -> None:
+        """Run a batch: the one recorded in `slot`, where the residency records once; or, under
+        ``stream``, recorded again as it runs, since the experts a step reads are those its rows
+        choose as it goes."""
+        if self._staged is None:
+            self.device.replay(slot)
+        else:
+            self._record(slot, wide=wide, head=head, sample=sample, rows=rows)
 
     def reset(self) -> None:
         """Before a prompt: position 0, no rows, the step counter the sampler is seeded by, and
@@ -1620,7 +1811,7 @@ class ShaderCausalLM:
         for at in range(0, len(tokens), ROWS):
             chunk = tokens[at : at + ROWS]
             self._place(at, chunk, len(tokens))
-            self.device.replay(SCORE)
+            self._run(SCORE, wide=True, head=True, sample=None, rows=ROWS)
             rows.append(self._logits.read(np.empty((len(chunk), self.shape.vocab), np.float32)))
         return rows[0] if len(rows) == 1 else np.concatenate(rows)
 
@@ -1652,13 +1843,13 @@ class ShaderCausalLM:
         at = 0
         for chunk in prompt_chunks(tokens):
             self._place(at, chunk, len(tokens))
-            self.device.replay(PREFILL)
+            self._run(PREFILL, wide=True, head=False, sample=None, rows=ROWS)
             at += len(chunk)
         self._place(len(tokens) - 1, tokens[-1:], len(tokens))
         stopping = {int(t) for t in stop}
         one = np.empty(1, np.uint32)
         for _ in range(min(int(max_new_tokens), room)):
-            self.device.replay(DECODE)
+            self._run(DECODE, **self._decode)
             token = int(self.tokens.read(one)[0])
             tokens.append(token)
             if token in stopping:
@@ -1696,14 +1887,19 @@ class ShaderCausalLM:
             if t.pages is not None and isinstance(t.pages.levels, Buffer)
         }
         experts = [p for p in self._expert_pages if p is not None]
-        return (
-            held
-            + sum(buffer.size for buffer in levels.values())
+        held += (
+            sum(buffer.size for buffer in levels.values())
             + sum(gate_up.size + down.size for gate_up, down in (w for w in self._expert_weights if w is not None))
             + sum(p.levels.size + sum(t.size for t in p.tables.values()) for p in experts)
         )
+        if self._staged is not None:
+            held += self._staging.size + self._stream_levels.size + sum(t.size for t in self._staged.tables.values())
+        return held
 
     def close(self) -> None:
+        if self._stream_pool is not None:
+            self._stream_pool.shutdown(wait=True)
+            self._stream_pool = None
         self.reader.close()
         device, self._own_device = self.device if self._own_device else None, False
         if device is not None:

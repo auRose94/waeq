@@ -50,8 +50,8 @@ from waeq.codecs import decode_tensor
 from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
-from waeq.shader.decode import read_as_pages
-from waeq.shader.model import Delta, Experts, ShaderCausalLM, read_shape
+from waeq.shader.decode import PageData, read_as_pages
+from waeq.shader.model import ROWS, Delta, Experts, ShaderCausalLM, chosen_experts, placed, read_into, read_shape
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
 
@@ -543,8 +543,9 @@ def _flint_follows(state: dict[str, torch.Tensor], config: dict, ids: list[int],
 
 
 RESIDENCIES = ["weights", "equations", "pages"]
-# a mixture is held in float16 or as pages: under `equations` every expert would be evaluated
-MIXTURE_RESIDENCIES = ["weights", "pages"]
+# a mixture is held in float16 or as pages, or read from the archive as a step goes: under
+# `equations` every expert would be evaluated
+MIXTURE_RESIDENCIES = ["weights", "pages", "stream"]
 
 
 @requires_vulkan
@@ -658,8 +659,8 @@ def test_small_tensors_coded_in_pages_are_read_as_the_float16_they_are_expanded_
     logits, greedy = _reference(tiny)
     with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency=residency) as lm:
         for name, tensor in lm._tensors.items():
-            # under pages a matrix and only a matrix is read from its pages; under the others none is
-            assert (tensor.pages is not None) == (residency == "pages" and read_as_pages(name, tensor.data)), name
+            # under pages and stream a matrix and only a matrix is read from its pages; under the others none is
+            assert (tensor.pages is not None) == (residency != "weights" and read_as_pages(name, tensor.data)), name
         for prompt, want, tokens in zip(PROMPTS, logits, greedy):
             np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5, err_msg=f"glm4_moe, its small tensors coded: a prompt of {len(prompt)}")
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"glm4_moe, its small tensors coded: a prompt of {len(prompt)}"
@@ -761,3 +762,69 @@ def test_what_the_shaders_do_not_run_of_qwen3_5_is_refused(tmp_path_factory):
     linear = _encode(tmp_path_factory.mktemp("tiny_qwen3_5_all_linear"), Qwen3_5TextConfig(**{**QWEN3_5, "layer_types": ["linear_attention"] * 4}))
     with WaeqReader(linear.archive) as reader, pytest.raises(NotImplementedError, match="every layer is a linear attention"):
         read_shape(reader)
+
+
+def test_the_experts_a_step_s_rows_chose_are_read_once_each_in_order():
+    """Under `stream`, what a cut reads: every pick once, in the order of the first row that chose
+    it, and nothing outside the layer's experts."""
+    assert chosen_experts(np.array([[3, 1, 3], [1, 0, 3]]), 4) == [3, 1, 0]
+    assert chosen_experts(np.array([[2], [2], [2]]), 4) == [2]
+    assert chosen_experts(np.empty((0, 2), np.uint32), 4) == []
+    with pytest.raises(ValueError, match="chose expert 4 of the layer's 4"):
+        chosen_experts(np.array([[4, 0]]), 4)
+    with pytest.raises(ValueError, match="chose expert -1 of"):
+        chosen_experts(np.array([[-1, 0]]), 4)
+
+
+def test_a_tensor_s_page_data_moves_by_one_step():
+    """`placed` moves every array of a tensor by the same bytes and leaves the rest of its page data."""
+    data = PageData("spline_quantile", (8, 8), {"bits": 4}, {"x_knots": 1000, "packed_idx": 1100, "y_knots": 1200}, None, {"packed_idx": 256}, {"packed_idx": (256,)}, "a")
+    moved = placed(data, -1000)
+    assert moved.arrays == {"x_knots": 0, "packed_idx": 100, "y_knots": 200}
+    assert (moved.sizes, moved.shapes, moved.meta, moved.name, moved.shape) == (data.sizes, data.shapes, data.meta, data.name, data.shape)
+
+
+@requires_vulkan
+def test_under_stream_the_device_holds_no_expert_and_a_step_reads_what_its_rows_chose(device, mixtures, monkeypatch):
+    """A mixture under `stream`: nothing of the experts is held, the payload on the device is the
+    archive's without them, and the room is a slot a matrix for every pick a chunk's rows could
+    make. A cut reads the experts its rows chose, three matrices each: a token's its `taken`, a
+    chunk's as many as its rows chose between them. The logits are torch's, as under the others."""
+    import waeq.shader.model as module
+
+    tiny = mixtures["glm4_moe"]
+    logits, _ = _reference(tiny)
+    prompt, want = PROMPTS[2], logits[2]  # seven rows, one chunk
+    with WaeqReader(tiny.archive) as reader:
+        whole = reader.manifest.payload_bytes
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream") as lm:
+        assert lm._staged is not None and lm.payload.size < whole
+        assert all(held is None and pages is None for held, pages in zip(lm._expert_weights, lm._expert_pages))
+        e = lm.shape.experts[1]
+        span = lm._arrays_of("layers.1.mlp.experts.0.gate_proj.weight")[1]
+        assert (lm._slots, lm._slot_bytes) == (ROWS * e.taken * 3, (span + 255) // 256 * 256)
+        cuts: list[tuple[int, int]] = []  # a cut: the rows that chose, and the experts read
+        reads: list[int] = []  # the reads of the archive since, a matrix each
+        chosen, into, span_of = module.chosen_experts, module.read_into, WaeqReader.read_span
+
+        def recording(picks, count):
+            experts = chosen(picks, count)
+            cuts.append((len(picks), len(experts)))
+            return experts
+
+        def read(target, fd, offset):
+            reads.append(offset)
+            return into(target, fd, offset)
+
+        def reading(self, first, size):
+            reads.append(first)
+            return span_of(self, first, size)
+
+        monkeypatch.setattr(module, "chosen_experts", recording)
+        monkeypatch.setattr(module, "read_into", read)
+        monkeypatch.setattr(WaeqReader, "read_span", reading)
+        np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+        assert len(cuts) == 3 and all(rows == len(prompt) and 1 <= n <= min(rows * e.taken, e.count) for rows, n in cuts)  # the three layers with experts, a cut each
+        lm.generate([2, 3], 4)
+        assert cuts[3:] == [(1, e.taken)] * 15  # the last prompt token's chunk, then four steps; a row's taken, each
+        assert len(reads) == 3 * sum(n for _, n in cuts)

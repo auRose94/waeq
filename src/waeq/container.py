@@ -331,6 +331,32 @@ class WaeqReader:
         self._file.seek(self._payload_start)
         return self._file.read(self.manifest.payload_bytes)
 
+    @property
+    def payload_start(self) -> int:
+        """The byte of the file the payload begins at: an entry's array lies at this and its offset."""
+        return self._payload_start
+
+    @property
+    def fileno(self) -> int:
+        """The open file's descriptor. A positional read through it leaves the file offset alone,
+        so threads share the one archive."""
+        return self._file.fileno()
+
+    def read_span(self, first: int, size: int) -> bytes:
+        """`size` bytes of the payload from its byte `first`: what an entry's arrays take together
+        with whatever lies between them, read as one."""
+        offset = self._payload_start + first
+        pread = getattr(os, "pread", None)
+        if pread is not None:
+            data = pread(self.fileno, size, offset)
+        else:
+            with self._read_lock:
+                self._file.seek(offset)
+                data = self._file.read(size)
+        if len(data) != size:
+            raise ValueError(f"{self.path} ends {size - len(data)} bytes short of the payload's byte {first + len(data)}")
+        return data
+
     def verify_checksum(self, chunk_size: int = 4 * 1024 * 1024) -> bool:
         """Verify streaming SHA-256 checksum of the binary payload against the manifest."""
         hasher = hashlib.sha256()

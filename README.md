@@ -554,13 +554,19 @@ the Python decoders' to the bit, and the logits are torch's in float32 to within
 differs from one family to the next is read from the archive's config, so Llama, Mistral, Qwen2
 and Qwen3, SmolLM and Phi-3 each run as they are, and so do Qwen3-MoE, Qwen2-MoE, GLM's `Glm4Moe`
 and Flint-1.1, whose layers route each token among experts, and Qwen3.5, whose layers keep a
-linear attention; a model of another kind is refused before a device is touched. The archive is
+linear attention, and GLM-5.3-Flash, which keeps its residual in four streams and attends by Kimi's
+delta attention or by a latent attention over the positions an indexer picks; a model of another
+kind is refused before a device is touched. The archive is
 held in one of three ways. `residency="weights"`, the default, evaluates every page once at load
 and a token reads float16. `residency="pages"` keeps only the levels of every page, made once at
 load, and the matrix kernels read each weight's coordinate where it lies in the archive: the
 device holds little more than the file. `residency="equations"` holds the file alone and evaluates
 every layer's equations anew for each token. A mixture of experts is held as weights or as pages,
-never as equations alone. On Qwen2.5-1.5B-Instruct, on a Radeon 8060S, that is 57 to 60 tokens a
+never as equations alone. A fourth way, `residency="stream"`, is `pages` for all but a layer's
+experts, which the device does not hold: a step ends after each layer's router, reads that layer's
+experts its rows chose from the archive into one buffer with room for a chunk's worth, and goes on,
+so a model far larger than the device runs, a token reading only the experts it chose. It is the
+Python host's alone; the Godot example holds the three. On Qwen2.5-1.5B-Instruct, on a Radeon 8060S, that is 57 to 60 tokens a
 second from float16 weights, 122 from pages at 4 bits and 95 at 6, and 14 to 16 from a page
 curve's equations alone; an entropy-coded archive takes 1.1 s a token that way, and under `pages`
 is expanded to float16. A prompt is hardly faster under `pages`: its kernel is bound by the prompt
