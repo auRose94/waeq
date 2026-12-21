@@ -1023,6 +1023,7 @@ def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_
             picks[0, len(experts) :] = experts[-1]  # a row gives its taken picks: the last named again, which is one choice
             lm.chosen.write(picks)
             lm._cut(layer, 1)
+            lm._settled()  # the reads are the pool's from the cut, and waited for where a step has computed what lay already
             return plans[-1]
 
         def holds() -> None:
@@ -1050,3 +1051,81 @@ def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_
         assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
 
 
+
+
+def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_are_read(device, tmp_path, monkeypatch) -> None:
+    """Under `stream` with experts kept, a cut hands its reads to the pool and returns; the pass that
+    goes on from it computes the experts that lie already, with the expert every token goes to, and
+    runs that batch while the reads are made, before anything waits for them; what was read is
+    computed in the batch that follows. A cut with nothing to read has the one batch, and the model
+    goes on from there, its tokens torch's greedy ones."""
+    import waeq.shader.model as module
+
+    tiny = _encode(tmp_path, Glm4MoeConfig(**{**GLM, "n_routed_experts": 8}), make=_unstacked)
+    _, greedy = _reference(tiny)
+    layer = 1
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream", kept=2) as lm:
+        kept, e = lm._kept, lm.shape.experts[layer]
+        assert kept is not None and kept.size == 2 < e.count
+        seen: list[tuple] = []
+        cut, settle, submit = lm._cut, lm._settled, lm.device.submit
+
+        def a_cut(at: int, rows: int) -> None:
+            cut(at, rows)
+            if at == layer:
+                seen.append(("cut", bool(lm._reading), len(lm._cut_groups), lm._cut_open))
+
+        def a_settle() -> None:
+            seen.append(("settling", bool(lm._reading), lm._cut_open))
+            settle()
+            seen.append(("settled", bool(lm._reading), lm._cut_groups))
+
+        def a_submit() -> None:
+            submit()
+            seen.append(("submit", bool(lm._reading), lm._cut_open))
+
+        monkeypatch.setattr(lm, "_cut", a_cut)
+        monkeypatch.setattr(lm, "_settled", a_settle)
+        monkeypatch.setattr(lm.device, "submit", a_submit)
+
+        def by_hand(*experts: int) -> None:
+            """A cut of one row that chose `experts`, by hand, and the rest of it: the rooms the layer keeps then hold them."""
+            params = lm.params.read(np.empty(8, np.uint32))
+            params[1] = 1
+            lm.params.write(params)
+            picks = np.zeros((1, e.taken), np.uint32)
+            picks[0, : len(experts)] = experts
+            picks[0, len(experts) :] = experts[-1]
+            lm.chosen.write(picks)
+            lm._cut(layer, 1)
+            lm._settled()
+
+        lm.device.begin(module.STREAM)
+        by_hand(0)
+        by_hand(0, 1)
+        assert kept.held[layer] == [0, 1]
+        seen.clear()
+        # the pass over a cut of which one expert lies already and one is read
+        monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [1, 5])
+        lm._experts(layer, "linear", 1)
+        assert seen == [
+            ("submit", False, False),  # the router's batch
+            ("cut", True, 1, True),  # a read is the pool's, and a block's experts lie already
+            ("submit", True, True),  # run beside the read: nothing has waited for it
+            ("settling", True, True),
+            ("settled", False, [lm._kept_staged[layer]]),
+        ]
+        # and over one of which both lie already: the one batch, and nothing to follow the reads
+        seen.clear()
+        monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [5, 1])
+        lm._experts(layer, "linear", 1)
+        assert seen == [
+            ("submit", False, False),
+            ("cut", False, 1, True),
+            ("submit", False, True),
+            ("settling", False, True),
+            ("settled", False, []),
+        ]
+        monkeypatch.undo()
+        lm.device.submit()
+        assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]

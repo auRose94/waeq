@@ -823,8 +823,14 @@ class ShaderCausalLM:
         self._staging: Buffer | None = None
         self._staging_view: memoryview | None = None
         self._kept_staged: dict[int, _ExpertPages] = {}
-        self._cut_groups: list[_ExpertPages] = []
+        self._cut_groups: list[_ExpertPages] = []  # under `stream`, the blocks of the experts a pass computes
         self._stream_pool: ThreadPoolExecutor | None = None
+        self._reading: list = []  # a cut's reads, in the pool
+        self._cut_open = False  # a cut's experts are placed and its reads not yet waited for
+        self._cut_layer = 0
+        self._cut_placed: dict[int, tuple] = {}
+        self._cut_count = 0
+        self._expert_said: dict[tuple[int, int], tuple] = {}  # an expert's matrices, made once for each a cut chooses
         self._workers = 0
         self._room_bytes = self._rooms = self._level_bytes = self._parts_bytes = self._own = 0
         # the linear-attention layers, and the place each one's states have, which the load needs
@@ -1323,16 +1329,55 @@ class ShaderCausalLM:
         self._workers = min(8, self._rooms)
         self._stream_pool = ThreadPoolExecutor(max_workers=self._workers)
 
+    def _where(self, layer: int, expert: int) -> tuple:
+        """An expert's matrices as the archive keeps them, made once for an expert the first time a
+        cut chooses it: the reads, each the byte in the archive it begins at, the bytes it takes and
+        the byte of the room it goes to; where each matrix then lies in the room; and for each of
+        the three its pages as a cut binds them, with the byte of its first coordinate from its
+        first byte, its bits a coordinate and its log2 of the weights a page holds."""
+        said = self._expert_said.get((layer, expert))
+        if said is None:
+            reads, where, _ = self._expert_layout(layer, expert)
+            parts = []
+            for part in PARTS:
+                end = self._expert_name(layer, expert, part)
+                first = self._arrays_of(end)[0]
+                data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # its arrays from its first byte
+                parts.append((data, self.equations.at(data, "packed_idx"), int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1))
+            said = self._expert_said[(layer, expert)] = (reads, where, parts)
+        return said
+
+    def _said(self, block: _ExpertPages, placed_: dict[int, tuple], here) -> None:
+        """Write a block's tables under ``stream``: of each expert of the cut that lies in the block
+        and of which `here` says yes, where its pages begin from the block's start, and of every
+        other expert that its pages are not there, the top bit of its width's word."""
+        room = self._room_bytes
+        said = {part: np.zeros((self._cut_count, 4), "<u4") for part in PARTS}
+        lies = np.zeros(self._cut_count, bool)
+        for expert, (its, index, where, was_read, parts) in placed_.items():
+            if its is not block or not here(was_read):
+                continue
+            lies[expert] = True
+            for matrix, (part, (_data, packed, bits, shift)) in enumerate(zip(PARTS, parts)):
+                # the coordinates from the block's start, as the table is read against it
+                said[part][expert] = (index * room + where[part] + packed, index * self._parts_bytes + matrix * self._level_bytes, bits, shift)
+        for part, table in block.tables.items():
+            said[part][~lies, 2] = np.uint32(1) << np.uint32(31)
+            table.write(said[part].reshape(-1))
+
     def _cut(self, layer: int, rows: int) -> None:
         """After a layer's router chose and before its experts are read. Where the residency
         records once, the batch goes on as it was. Under ``stream`` the batch ends here and is
-        run; the experts the rows chose are read from the archive into their rooms, the reads
-        fewer than the pool's workers spread over them a piece a thread by `spread`, but those a
-        layer keeps, which lie where the step that read them put them; and a batch goes on from
-        here, in which the levels of the pages read are made before the matrices read them, and
-        the tables say of every expert where its pages begin."""
+        run; the experts the rows chose are handed to the pool, the reads fewer than its workers
+        spread over them a piece a thread by `spread`, but those a layer keeps, which lie where
+        the step that read them put them. What lies already is `_cut_groups`: the pass that goes
+        on from here computes those while the reads are made, and ends in a submit of its own;
+        `_settled` waits for the reads, and in the batch that goes on from there the levels of
+        the pages read are made before the matrices read them, and the tables say of every expert
+        where its pages begin."""
         if self._staged is None:
             return
+        self._cut_groups, self._reading, self._cut_open = [], [], False
         e = self.shape.experts[layer]
         self.device.submit()
         # the rows the router wrote: a chunk's own, not the room a batch is launched for
@@ -1345,12 +1390,12 @@ class ShaderCausalLM:
         view, room, base = self._staging_view, self._room_bytes, self.reader.payload_start
         plan = self._kept.plan(layer, chosen, self._rooms) if self._kept is not None else [Room(expert, at, False, True) for at, expert in enumerate(chosen)]
         reads: list[tuple[int, int, int]] = []  # a read: the byte in the archive, the bytes, the byte of the staging it goes to
-        # an expert chosen: the block its room is in, its room among the block's, where its matrices lie in it, and whether read
-        placed_: dict[int, tuple[_ExpertPages, int, dict[str, int], bool]] = {}
+        # an expert chosen: the block its room is in, its room among the block's, where its matrices lie in it, whether read, and its pages
+        placed_: dict[int, tuple[_ExpertPages, int, dict[str, int], bool, list]] = {}
         for place in plan:
             block = self._kept_staged[layer] if place.kept else self._staged
-            expert_reads, where, _ = self._expert_layout(layer, place.expert)
-            placed_[place.expert] = (block, place.at, where, place.read)
+            expert_reads, where, parts = self._where(layer, place.expert)
+            placed_[place.expert] = (block, place.at, where, place.read, parts)
             if place.read:
                 reads += [(first, size, block.coords[1] + place.at * room + at) for first, size, at in expert_reads]
 
@@ -1361,40 +1406,51 @@ class ShaderCausalLM:
             else:
                 read_into(view[at : at + size], self.reader.fileno, base + first)
 
-        list(self._stream_pool.map(one, spread(reads, self._workers)))
-        # what each block's tables say: a block of this cut's rooms, and its words a matrix, an expert four
-        words = [(block, {part: np.zeros((e.count, 4), "<u4") for part in PARTS}) for block in (self._staged, self._kept_staged.get(layer)) if block is not None]
-        said_of = {id(block): said for block, said in words}
+        # the reads are the pool's from here, and `_settled` waits for them
+        self._reading = [self._stream_pool.submit(one, piece) for piece in spread(reads, self._workers)]
+        self._cut_layer, self._cut_placed, self._cut_count, self._cut_open = layer, placed_, e.count, True
+
+        # the experts that lie already are a kept block's: its table says of those where their pages
+        # begin, and of every other expert that its pages are not there
+        kept = self._kept_staged.get(layer)
+        if kept is not None and any(block is kept and not was_read for block, _at, _where, was_read, _parts in placed_.values()):
+            self._said(kept, placed_, lambda was_read: not was_read)
+            self._cut_groups = [kept]
+
+    def _settled(self) -> None:
+        """The rest of a cut under ``stream``, in the batch that goes on once its reads are made:
+        the levels of the pages read, before the matrices read them, and the tables as they stand
+        with them. `_cut_groups` are then the blocks whose experts the cut read, each with a table
+        that leaves to the other the slots whose experts lie there."""
+        if not self._cut_open:
+            return
+        self._cut_open = False
+        for future in self._reading:
+            future.result()  # what a read could not do is raised here, as the pool's own map raised it
+        self._reading = []
+        layer, placed_, view, room = self._cut_layer, self._cut_placed, self._staging_view, self._room_bytes
         read_blocks: set[int] = set()  # the blocks read into, by identity
-        for expert, (block, index, where, was_read) in placed_.items():
-            for matrix, part in enumerate(PARTS):
-                end = self._expert_name(layer, expert, part)
-                first = self._arrays_of(end)[0]
-                data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # its arrays from its first byte
+        for expert, (block, index, where, was_read, parts) in placed_.items():
+            if not was_read:
+                continue
+            for matrix, (part, (data, _packed, _bits, _shift)) in enumerate(zip(PARTS, parts)):
                 coords_at, levels_at = index * room + where[part], index * self._parts_bytes + matrix * self._level_bytes
-                if was_read:
-                    self.equations.levels((self._staging, block.coords[1] + coords_at), data, out=(self._staging, block.levels[1] + levels_at), independent=True)
-                # the coordinates from the block's start, as the table is read against it
-                said_of[id(block)][part][expert] = (coords_at + self.equations.at(data, "packed_idx"), levels_at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
-            if was_read:
-                read_blocks.add(id(block))
+                self.equations.levels((self._staging, block.coords[1] + coords_at), data, out=(self._staging, block.levels[1] + levels_at), independent=True)
+            read_blocks.add(id(block))
         if view is not None:
-            for block, _ in words:
-                if id(block) not in read_blocks:
+            for block in (self._staged, self._kept_staged.get(layer)):
+                if block is None or id(block) not in read_blocks:
                     continue
                 rooms = self._rooms if block is self._staged else self.kept
                 self._staging.flush(block.coords[1], rooms * room)
                 self._staging.flush(block.levels[1], rooms * self._parts_bytes)
-        # the blocks an expert of this cut lies in, each with a table that says of every other expert that its pages are not there
+        # the blocks an expert of the cut was read into, each with a table that says of every other
+        # expert that its pages are not there
         self._cut_groups = []
-        for block, said in words:
-            here = np.array([expert in placed_ and placed_[expert][0] is block for expert in range(e.count)])
-            if not here.any():
-                continue
-            for part, table in block.tables.items():
-                said[part][~here, 2] = np.uint32(1) << np.uint32(31)
-                table.write(said[part].reshape(-1))
-            self._cut_groups.append(block)
+        for block in (self._staged, self._kept_staged.get(layer)):
+            if block is not None and any(its is block and was_read for its, _at, _where, was_read, _parts in placed_.values()):
+                self._said(block, placed_, lambda was_read: was_read)
+                self._cut_groups.append(block)
 
     # The batches
 
@@ -1835,13 +1891,15 @@ class ShaderCausalLM:
             y=rows,
         )
         self._cut(layer, rows)
-        # a slot: its expert's gate and up, what they make, and its expert's down. Under `stream` the
+        # a slot: its expert's gate and up, what they make, and its expert's down. Over pages, the
         # experts of the cut lie in a block of a step's own rooms or, kept, in the layer's own: a
         # block a group, bound on its own, and a table in each that leaves to the other the slots
         # whose experts lie there
-        groups = self._cut_groups if pages is not None and self._staged is not None else [pages]
-        if pages is not None:
-            for group in groups:
+        under_stream = pages is not None and self._staged is not None
+        groups = self._cut_groups if under_stream else [pages]
+
+        def fed(blocks: list) -> None:
+            for group in blocks:
                 # each read from the pages of the expert the slot chose: the gate into the buffer the
                 # activation comes out by, and the up into one beside it, with nothing to cut out after
                 for index, (target, part) in enumerate(((self.expert_act, "gate"), (self.expert_up, "up"))):
@@ -1849,43 +1907,74 @@ class ShaderCausalLM:
                         "linear", inp, None, target, inputs=s.hidden, outputs=e.intermediate,
                         pages=group.as_pages(), table=group.tables[part], select=1, per_row=e.taken, slots=slots, alongside=index > 0,
                     )
-        else:
-            self._linear(
-                "linear", inp, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
-                matrix=gate_up, select=e.intermediate * s.hidden, per_row=e.taken, slots=slots,
-            )
-            # the gate into the buffer the activation comes out by, the up into one beside it
-            for target, skip in ((self.expert_act, 0), (self.expert_up, e.intermediate)):
-                d.dispatch("slice", (counted, self.expert_feed, target), {"width": e.intermediate, "stride": 2 * e.intermediate, "skip": skip}, x=(e.intermediate + 63) // 64, y=slots)
-        self._swiglu(self.expert_up, self.expert_act, e.intermediate, slots, counted=counted)
-        # each slot's activation is a row of x of its own, read by its own expert: so a row has
-        # one slot, and the rows are the slots
-        if pages is not None:
-            for group in groups:
+
+        def lowered(blocks: list) -> None:
+            # each slot's activation is a row of x of its own, read by its own expert: so a row has
+            # one slot, and the rows are the slots
+            for group in blocks:
                 self._linear(
                     "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
                     pages=group.as_pages(), table=group.tables["down"], select=1, per_row=1, slots=slots, params=counted,
                 )
-        else:
-            self._linear(
-                "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
-                matrix=down, select=s.hidden * e.intermediate // 2, per_row=1, slots=slots, params=counted,
-            )
-        # the expert every token goes to
-        flags = 0 if onto else 4
+
+        # the expert every token goes to, which needs nothing of the cut's own, and the flags moe_sum
+        # is given for it
         shared = _shared(at, self._names) if e.shared else None
-        if e.shared:
-            for name, target in (("gate", self.gate), ("up", self.up)):
+
+        def shared_() -> int:
+            said = 0
+            if e.shared:
+                for name, target in (("gate", self.gate), ("up", self.up)):
+                    self._linear(
+                        kernel, inp, f"{shared}.{name}_proj.weight", target, inputs=s.hidden, outputs=e.shared,
+                        bias=self._bias(f"{shared}.{name}_proj.bias"),
+                    )
+                self._swiglu(self.up, self.gate, e.shared, rows)
+                self._linear(kernel, self.gate, f"{shared}.down_proj.weight", self.shared_out, inputs=e.shared, outputs=s.hidden, bias=self._bias(f"{shared}.down_proj.bias"))
+                said |= 1
+                if e.gated:
+                    self._linear(kernel, inp, f"{at}.mlp.shared_expert_gate.weight", self.shared_logit, inputs=s.hidden, outputs=1)
+                    said |= 2
+            return said
+
+        if under_stream:
+            # under `stream`, the experts that lie already are computed from here with the expert every
+            # token goes to, and that batch is run beside the reads; those the cut reads follow once the
+            # reads are made. The activation of every slot is made in both passes, as a kernel runs
+            # over all of them: a slot's own is written again with what its own gate and up made
+            if groups:
+                fed(groups)
+                self._swiglu(self.expert_up, self.expert_act, e.intermediate, slots, counted=counted)
+                lowered(groups)
+            flags = (0 if onto else 4) | shared_()
+            if groups:
+                self.device.submit()
+                self.device.begin(STREAM)
+            self._settled()
+            if self._cut_groups:
+                fed(self._cut_groups)
+                self._swiglu(self.expert_up, self.expert_act, e.intermediate, slots, counted=counted)
+                lowered(self._cut_groups)
+        else:
+            if pages is not None:
+                fed(groups)
+            else:
                 self._linear(
-                    kernel, inp, f"{shared}.{name}_proj.weight", target, inputs=s.hidden, outputs=e.shared,
-                    bias=self._bias(f"{shared}.{name}_proj.bias"),
+                    "linear", inp, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
+                    matrix=gate_up, select=e.intermediate * s.hidden, per_row=e.taken, slots=slots,
                 )
-            self._swiglu(self.up, self.gate, e.shared, rows)
-            self._linear(kernel, self.gate, f"{shared}.down_proj.weight", self.shared_out, inputs=e.shared, outputs=s.hidden, bias=self._bias(f"{shared}.down_proj.bias"))
-            flags |= 1
-            if e.gated:
-                self._linear(kernel, inp, f"{at}.mlp.shared_expert_gate.weight", self.shared_logit, inputs=s.hidden, outputs=1)
-                flags |= 2
+                # the gate into the buffer the activation comes out by, the up into one beside it
+                for target, skip in ((self.expert_act, 0), (self.expert_up, e.intermediate)):
+                    d.dispatch("slice", (counted, self.expert_feed, target), {"width": e.intermediate, "stride": 2 * e.intermediate, "skip": skip}, x=(e.intermediate + 63) // 64, y=slots)
+            self._swiglu(self.expert_up, self.expert_act, e.intermediate, slots, counted=counted)
+            if pages is not None:
+                lowered(groups)
+            else:
+                self._linear(
+                    "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
+                    matrix=down, select=s.hidden * e.intermediate // 2, per_row=1, slots=slots, params=counted,
+                )
+            flags = (0 if onto else 4) | shared_()
         d.dispatch(
             "moe_sum",
             (self.params, self.expert_out, self.routing, self.shared_out, self.shared_logit, out),
