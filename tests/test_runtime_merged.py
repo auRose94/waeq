@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -607,9 +608,12 @@ def _record_names() -> list[str]:
     ]
 
 
-def test_a_record_archive_never_reaches_the_rust_decoder(
+def test_a_record_archive_never_reaches_a_rust_decoder_that_reads_no_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiny_hf_llama_factory
 ) -> None:
+    """From a module that does not say it reads the page curve record (this one has no such
+    word, as a module from before the record has none), a record blob is Python's, and the
+    module is not even asked whether it reads it."""
     src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
     waeq_path = tmp_path / "record.waeq"
     encode_safetensors_model(src_dir, waeq_path, RECORD_LOSSLESS, device="cpu")
@@ -630,6 +634,88 @@ def test_a_record_archive_never_reaches_the_rust_decoder(
     with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
         for name in names:
             assert torch.equal(got[name], slow.store.synthesize_tensor(name, dtype=torch.float32)), name
+
+
+def test_a_record_archive_reaches_a_rust_decoder_that_reads_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiny_hf_llama_factory
+) -> None:
+    """Where the module says it reads the page curve record, as WoEQ's does with
+    `reads_curve_records`, a record blob is the module's like any other: it is asked whether
+    it reads the entry, and it decodes it."""
+    monkeypatch.setattr(sys.modules[__name__], "reads_curve_records", lambda: True, raising=False)
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "record.waeq"
+    encode_safetensors_model(src_dir, waeq_path, RECORD_LOSSLESS, device="cpu")
+    native = RecordingArchive(monkeypatch)
+    names = [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.2.mlp.down_proj.weight",
+        "model.embed_tokens.weight",
+    ]
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as quick:
+        decoded_as = []
+        for name in names:
+            entry = quick.store.lookup(name)[0]
+            assert waeq.runtime._carries_curve_record(entry), name
+            quick.store.synthesize_tensor(name, dtype=torch.float32)
+            assert quick.store._native_reads[entry.name], name
+            decoded_as.append(entry.member_names[0] if entry.kind == "trajectory" else entry.name)
+    assert all(name in native.decoded for name in decoded_as), "the module decoded no record blob"
+
+
+def _module_that_reads_records():
+    """WoEQ's module where one is installed and it reads the page curve record, else None."""
+    module = native_module()
+    ask = getattr(module, "reads_curve_records", None) if module is not None else None
+    return module if ask is not None and ask() else None
+
+
+def test_the_installed_rust_module_decodes_a_record_archive_as_python_does(tmp_path: Path, tiny_hf_llama_factory) -> None:
+    """With WoEQ's module installed, where it reads the page curve record: every tensor of a
+    record archive it is asked for is the Python decoder's, to the bit, and none is left to
+    Python for the record's sake. Skipped where no module is installed, or the one installed
+    reads no record."""
+    if _module_that_reads_records() is None:
+        pytest.skip("no WoEQ module that reads the page curve record is installed")
+    src_dir = tiny_hf_llama_factory(tmp_path / "src_model", tied=True)
+    waeq_path = tmp_path / "record.waeq"
+    encode_safetensors_model(src_dir, waeq_path, RECORD_LOSSLESS, device="cpu")
+    with WaeqReader(waeq_path) as reader:
+        carried = [entry for entry in reader.manifest.entries if waeq.runtime._carries_curve_record(entry)]
+    names = [name for entry in carried for name in (entry.member_names if entry.kind == "trajectory" else (entry.name,))]
+    assert carried
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as quick:
+        got = {name: quick.store.synthesize_tensor(name, dtype=torch.float32) for name in names}
+        assert all(quick.store._native_reads[entry.name] for entry in carried), "a record blob was left to Python"
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
+        for name in names:
+            assert torch.equal(got[name], slow.store.synthesize_tensor(name, dtype=torch.float32)), name
+
+
+def test_a_stacked_expert_parameter_with_records_is_the_module_s_where_it_reads_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same through the path that fills a stacked parameter in place: with WoEQ's module
+    installed, where it reads the page curve record, the pieces are the module's and what it
+    gives is the Python loader's, to the bit. Skipped as the test before it is."""
+    if _module_that_reads_records() is None:
+        pytest.skip("no WoEQ module that reads the page curve record is installed")
+    waeq_path = _tiny_moe_record_archive(tmp_path)
+    filled: list[int] = []
+    real_fill = waeq.runtime.native_fill
+
+    def counting_fill(*args, **kwargs):
+        filled.append(1)
+        return real_fill(*args, **kwargs)
+
+    monkeypatch.setattr(waeq.runtime, "native_fill", counting_fill)
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32) as lm:
+        merged = _stacked_parameters(lm)
+    assert len(filled) == 4, "the module filled no stacked parameter"
+    with EquationCausalLM.from_waeq(waeq_path, device="cpu", dtype=torch.float32, decoder="python") as slow:
+        python = _stacked_parameters(slow)
+    for name, value in merged.items():
+        assert torch.equal(value, python[name]), name
 
 
 def test_a_stacked_expert_parameter_with_records_loads_in_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

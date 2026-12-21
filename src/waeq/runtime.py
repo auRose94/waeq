@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -82,13 +83,22 @@ def _decode_page_blob(
 def _carries_curve_record(entry: BlobIndexEntry) -> bool:
     """Whether an entry stores page curve records: its own meta, or any basis's sub-meta.
 
-    WoEQ's Rust module goes by a codec's name and would look for `y_knots` in a record
-    blob, so an entry that carries one is decoded here until the module learns the
-    record; a hybrid whose bases mix records and float16 knots keeps whole.
+    WoEQ's Rust module goes by a codec's name, and a module from before it learned the
+    record would look for `y_knots` in a record blob: from such a module an entry that
+    carries one is decoded here. A hybrid whose bases mix records and float16 knots
+    keeps whole.
     """
     if entry.kind == "trajectory":
         return any("curve_record" in meta for meta in entry.meta.get("sub_metas") or [])
     return "curve_record" in entry.meta
+
+
+def _module_reads_records(archive: Any) -> bool:
+    """Whether the Rust module that opened `archive` reads the page curve record. It says so
+    itself, with `reads_curve_records`; a module from before it learned the record has no
+    such word, and its answer is no."""
+    ask = getattr(sys.modules.get(type(archive).__module__), "reads_curve_records", None)
+    return ask is not None and bool(ask())
 
 
 def _hybrid_sub_blob(blob: EncodedBlob, k: int) -> tuple[str, EncodedBlob]:
@@ -360,11 +370,9 @@ class EquationWeightStore:
         bits wherever both can run: on the CPU, in one of the four float dtypes, for a
         codec it reads, and for a trajectory at one of its own knots, where a basis tensor
         is taken as stored. Another depth, an extrapolation, a chebyshev trajectory, or a
-        page curve record the module cannot read yet is left to Python, whose solve its
+        page curve record from a module that reads none is left to Python, whose solve its
         weights come from.
         """
-        if _carries_curve_record(entry):
-            return None
         if extrapolate is not None or torch.device(device).type != "cpu" or dtype not in NATIVE_DTYPES:
             return None
         name = entry.name
@@ -376,6 +384,9 @@ class EquationWeightStore:
             name = entry.member_names[0]
         archive = _native_archive(self)
         if archive is None:
+            return None
+        # a page curve record is the module's where the module says it reads one
+        if _carries_curve_record(entry) and not _module_reads_records(archive):
             return None
         # Whether the module reads an entry is asked once per entry: its codec decides.
         if entry.name not in self._native_reads:
@@ -766,10 +777,10 @@ def _materialize_merged_parameters(model: nn.Module, store: EquationWeightStore,
     native = _native_archive(store) if device.type == "cpu" and dtype in NATIVE_DTYPES else None
     if native is not None and not all(plan.join_dim in CONTIGUOUS_JOINS for plan in plans):
         native = None  # a join the Rust module cannot write in place; the Python assembly can
-    if native is not None and any(
+    if native is not None and not _module_reads_records(native) and any(
         _carries_curve_record(store.lookup(source)[0]) for plan in plans for source in plan.sources
     ):
-        native = None  # a record blob the module cannot read yet; this package decodes the pieces
+        native = None  # a record blob from a module that reads none; this package decodes the pieces
     if native is not None:
         # asked before anything is decoded, so that a fall-back never wastes a parameter's work
         lacking = native.unsupported([source for plan in plans for source in plan.sources])
