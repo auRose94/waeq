@@ -65,6 +65,14 @@ SHADERS: dict[str, Shader] = {
     "rmsnorm": Shader("rmsnorm.comp"),
     "rope": Shader("rope.comp"),
     "attention": Shader("attention.comp"),
+    # the sparse attention of a GLM-5.3-Flash layer: the indexer's keys under their LayerNorm,
+    # the pooled keys of its compression groups, its scores and the selection they pick, and the
+    # attention over what was picked (waeq.shader.glm5_sparse)
+    "dsa_norm": Shader("dsa_norm.comp"),
+    "dsa_pool": Shader("dsa_pool.comp"),
+    "dsa_score": Shader("dsa_score.comp"),
+    "dsa_select": Shader("dsa_select.comp"),
+    "dsa_attend": Shader("dsa_attend.comp"),
     "gate": Shader("gate.comp"),
     "swiglu": Shader("swiglu.comp"),
     "route": Shader("route.comp"),

@@ -1,0 +1,58 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// The indexer's key pool: the kpool tokens of a compression group go into one pooled key, the
+// average of their keys under softmax(gate + ape) taken over the tokens of the group, a
+// dimension at a time. A workgroup pools one group. The group's place comes from the cache's
+// count of positions, not from the workgroup alone, because the first group of a chunk is the
+// one the chunk's first tokens complete: the tokens of the count before the chunk that no group
+// had filled yet. Only whole groups are pooled; a group the chunk leaves unfinished is scored
+// against nothing (the selection masks it) and is pooled by the chunk that completes it.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Keys { float values[]; } keys;  // [position][dim], the normalised indexer keys
+layout(std430, binding = 2) readonly buffer Gates { float values[]; } gates;  // [position][dim]
+layout(std430, binding = 3) readonly buffer Ape { uint words[]; } ape;  // float16, [kpool][dim]
+layout(std430, binding = 4) buffer Pool { float values[]; } pool;  // [group][dim]
+layout(std430, binding = 5) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
+
+layout(push_constant) uniform Push {
+    uint dim;  // the indexer's head dim
+    uint kpool;  // the tokens of a group
+};
+
+float ape_at(uint w, uint d) {
+    uint at = w * dim + d;
+    return half_of(ape.words[at >> 1u], at & 1u);
+}
+
+void main() {
+    uint count = state.values[0];
+    uint past = count / kpool;
+    uint total = (count + params.values[1]) / kpool;
+    uint g = past + gl_WorkGroupID.x;
+    if (g >= total) return;
+    uint tid = gl_LocalInvocationIndex;
+    for (uint d = tid; d < dim; d += 64u) {
+        // the softmax over the tokens of the group, the largest taken out as torch's is
+        float biggest = -uintBitsToFloat(0x7F800000u);
+        for (uint w = 0u; w < kpool; w++) {
+            float gate = gates.values[(g * kpool + w) * dim + d] + ape_at(w, d);
+            biggest = max(biggest, gate);
+        }
+        float share = 0.0;
+        for (uint w = 0u; w < kpool; w++) {
+            float gate = gates.values[(g * kpool + w) * dim + d] + ape_at(w, d);
+            share += exp(gate - biggest);
+        }
+        float pooled = 0.0;
+        for (uint w = 0u; w < kpool; w++) {
+            float gate = gates.values[(g * kpool + w) * dim + d] + ape_at(w, d);
+            pooled += exp(gate - biggest) / share * keys.values[(g * kpool + w) * dim + d];
+        }
+        pool.values[g * dim + d] = pooled;
+    }
+}

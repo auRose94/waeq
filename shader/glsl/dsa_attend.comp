@@ -1,0 +1,105 @@
+#version 450
+
+// Sparse attention over the positions the indexer selected: a workgroup takes a head of one row.
+// The row's positions come from the indices, -1 where nothing was selected, and only those are
+// scored, shared under the softmax, and summed with their values. The scores go to a scratch
+// row of their own and are taken twice there, the largest first and then the sum of the
+// exponentials, as attention.comp takes them. The last thing the batch does is advance the
+// cache's count of positions, which the selection of the next step reads.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Queries { float values[]; } q;  // [row][heads * qk_dim]
+layout(std430, binding = 2) readonly buffer Cache { float values[]; } cache;  // [position][heads * (qk_dim + v_dim)], bound at this layer's
+layout(std430, binding = 3) readonly buffer Indices { int values[]; } indices;  // [row][stride], a position or -1
+layout(std430, binding = 4) buffer Scores { float values[]; } scores;  // [row][heads][stride]
+layout(std430, binding = 5) buffer Output { float values[]; } attn;  // [row][heads * v_dim]
+layout(std430, binding = 6) buffer State { uint values[]; } state;  // [0] the cache's count of positions
+
+layout(push_constant) uniform Push {
+    uint heads;
+    uint qk_dim;
+    uint v_dim;
+    uint kv_stride;  // floats from one position of the cache to the next
+    uint stride;  // the indices a row holds
+    uint scale_bits;  // qk_dim ** -0.5, as the bits of a float
+};
+
+shared float s_reduce[64];
+
+// As a constant expression: -1.0 / 0.0 is refused by the compiler.
+#define NEG_INFINITY uintBitsToFloat(0xFF800000u)
+
+// The largest of the 64 values, left in thread 0's slot.
+void reduce_max() {
+    for (uint reduce = 32u; reduce > 0u; reduce >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < reduce)
+            s_reduce[gl_LocalInvocationIndex] = max(s_reduce[gl_LocalInvocationIndex], s_reduce[gl_LocalInvocationIndex + reduce]);
+    }
+    barrier();
+}
+
+// The sum of the 64 values, added as a tree in a fixed order, left in thread 0's slot.
+void reduce_sum() {
+    for (uint reduce = 32u; reduce > 0u; reduce >>= 1u) {
+        barrier();
+        if (gl_LocalInvocationIndex < reduce)
+            s_reduce[gl_LocalInvocationIndex] += s_reduce[gl_LocalInvocationIndex + reduce];
+    }
+    barrier();
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint rows = params.values[1];
+    if (m >= rows) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint at = m * stride;
+    uint q0 = m * heads * qk_dim + head * qk_dim;
+    uint k0 = head * (qk_dim + v_dim);
+    float scale = uintBitsToFloat(scale_bits);
+
+    // the scores, each thread over its share of the indices; a -1 scores nothing
+    uint scores_at = (m * heads + head) * stride;
+    for (uint j = tid; j < stride; j += 64u) {
+        int ind = indices.values[at + j];
+        float dot = 0.0;
+        if (ind >= 0) {
+            uint base = uint(ind) * kv_stride + k0;
+            for (uint d = 0u; d < qk_dim; d++) dot += q.values[q0 + d] * cache.values[base + d];
+            dot *= scale;
+        }
+        scores.values[scores_at + j] = ind >= 0 ? dot : NEG_INFINITY;
+    }
+    barrier();
+
+    float top = NEG_INFINITY;
+    for (uint j = tid; j < stride; j += 64u) top = max(top, scores.values[scores_at + j]);
+    s_reduce[tid] = top;
+    reduce_max();
+    top = s_reduce[0];
+    barrier();  // every thread has the largest score before a slot is written over
+    float total = 0.0;
+    for (uint j = tid; j < stride; j += 64u) {
+        float p = exp(scores.values[scores_at + j] - top);
+        scores.values[scores_at + j] = p;
+        total += p;
+    }
+    s_reduce[tid] = total;
+    reduce_sum();
+    total = s_reduce[0];
+    barrier();
+
+    for (uint d = tid; d < v_dim; d += 64u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < stride; j++) {
+            int ind = indices.values[at + j];
+            if (ind >= 0) acc += scores.values[scores_at + j] * cache.values[uint(ind) * kv_stride + k0 + qk_dim + d];
+        }
+        attn.values[m * heads * v_dim + head * v_dim + d] = acc / total;
+    }
+    if (head == 0u && m == 0u && tid == 0u) state.values[0] += rows;
+}
