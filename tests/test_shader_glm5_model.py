@@ -67,10 +67,10 @@ GLM5 = {
     "qk_nope_head_dim": 16,
     "qk_rope_head_dim": 0,
     "v_head_dim": 16,
-    "index_n_heads": 2,
+    "index_n_heads": 16,
     "index_head_dim": 16,
-    "index_topk": 4,
-    "index_kpool": 2,
+    "index_topk": 8,
+    "index_kpool": 4,
     "index_kpool_always_select_tail": True,
     "indexer_rope_interleave": True,
     "linear_num_heads": 2,
@@ -87,6 +87,9 @@ SAID = (
     "linear_lower_bound", "rms_norm_eps", "hidden_act", "num_experts_per_tok",
 )
 KINDS = [LINEAR_ATTENTION, SPARSE_ATTENTION, LINEAR_ATTENTION, SPARSE_ATTENTION]
+# The blocks are held to transformers at 1e-8 on their own; through four layers of streams it is
+# the last bits of sums in another order that differ, 2e-6 at the widest
+ATTENTION_TOLERANCE = 1e-5
 
 
 def _checkpointed(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -186,15 +189,18 @@ class _NothingSparse(_Nothing):
         return hidden_states, None, None
 
 
-def _reference(config: Glm5NextTextConfig, state: dict[str, torch.Tensor]) -> tuple[list[np.ndarray], list[list[int]]]:
-    """torch in float32 with the archive's weights, nothing attending: the logits of every prompt,
-    and what follows it, a token chosen as the most likely each time."""
+def _reference(config: Glm5NextTextConfig, state: dict[str, torch.Tensor], attention: bool = False) -> tuple[list[np.ndarray], list[list[int]]]:
+    """torch in float32 with the archive's weights: the logits of every prompt, and what follows it, a
+    token chosen as the most likely each time. Without `attention`, nothing attends: a layer's own
+    block is a module that gives its row back."""
     net = Glm5NextTextModel(config).float()
-    for layer in net.layers:
-        layer.self_attn = _Nothing() if layer.block_type == LINEAR_ATTENTION else _NothingSparse()
+    if not attention:
+        for layer in net.layers:
+            layer.self_attn = _Nothing() if layer.block_type == LINEAR_ATTENTION else _NothingSparse()
     loaded = net.load_state_dict({name: tensor.float() for name, tensor in _tree(state).items()}, strict=False)
     assert not loaded.missing_keys, loaded.missing_keys
-    assert all(".self_attn." in name for name in loaded.unexpected_keys), loaded.unexpected_keys
+    assert attention or all(".self_attn." in name for name in loaded.unexpected_keys), loaded.unexpected_keys
+    assert not attention or not loaded.unexpected_keys, loaded.unexpected_keys
     net.eval()
     head = state["lm_head.weight"].float()
 
@@ -243,6 +249,26 @@ def test_a_model_that_keeps_its_residual_in_streams_is_torch_around_what_attends
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"glm5: a prompt of {len(prompt)}"
 
 
+@requires_vulkan
+@pytest.mark.parametrize("residency", MIXTURE_RESIDENCIES)
+def test_a_model_in_streams_is_torch_with_its_own_attention(device, glm5, residency: str):
+    """The whole of it: Kimi's delta attention in a layer, the latent attention over the positions
+    its indexer picks in the next, each reading its row from the streams and writing back into
+    them. Held to transformers, its cache and its chunked paths, prompt by prompt and token by
+    token; a prompt of 50 goes past the positions the selection keeps whole."""
+    config, tiny = glm5
+    logits, greedy = _reference(config, tiny.state, attention=True)
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency=residency) as lm:
+        assert [type(block).__name__ for block in lm._attention] == ["LinearAttention", "SparseAttention"] * 2
+        worst = 0.0
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            got = lm.logits(prompt)
+            worst = max(worst, float(np.abs(got - want).max()))
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"glm5: a prompt of {len(prompt)}"
+        assert worst < ATTENTION_TOLERANCE, worst
+        print(f"glm5 under {residency}: the widest a logit differs {worst:.2e}")
+
+
 def test_what_a_model_in_streams_is_is_read(glm5):
     """From the archive and the config, before any device: the streams, the steps and the epsilon
     of a hyper-connection, where the gated MLP is clamped, which layer attends how, and what each
@@ -258,7 +284,7 @@ def test_what_a_model_in_streams_is_is_read(glm5):
     assert [layer.attention for layer in shape.plan] == [LINEAR_ATTENTION, SPARSE, LINEAR_ATTENTION, SPARSE]  # the runtime's own word for a latent attention
     assert glm.kda == Kda(heads=2, dim=32, kernel=4, lower_bound=-5.0)
     assert glm.latent == Latent(
-        heads=4, q_rank=32, kv_rank=32, qk_dim=16, v_dim=16, index_heads=2, index_dim=16, index_topk=4, pool=2, compress=True, tail=True, interleave=True
+        heads=4, q_rank=32, kv_rank=32, qk_dim=16, v_dim=16, index_heads=16, index_dim=16, index_topk=8, pool=4, compress=True, tail=True, interleave=True
     )
     assert (shape.streams, shape.limit, shape.intermediate, shape.fused, shape.fused_feed, shape.ropes, shape.delta) == (4, 10.0, 96, False, False, (), None)
     assert shape.experts[0] is None
