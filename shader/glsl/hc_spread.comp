@@ -1,0 +1,26 @@
+#version 450
+
+// A model that keeps its residual in several streams (a hyper-connection) begins with every
+// stream holding the embedding's row. A thread takes a coordinate of a row and writes it into
+// each stream.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Row { float values[]; } x;  // [rows][hidden]
+layout(std430, binding = 2) buffer Streams { float values[]; } streams;  // [rows][streams][hidden]
+
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint count;  // the streams
+};
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= params.values[1]) return;
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= hidden) return;
+    float value = x.values[m * hidden + c];
+    for (uint n = 0u; n < count; n++)
+        streams.values[(m * count + n) * hidden + c] = value;
+}

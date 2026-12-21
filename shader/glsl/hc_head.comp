@@ -1,0 +1,27 @@
+#version 450
+
+// The head of a model that keeps its residual in several streams (a hyper-connection): the mean
+// of the streams, a coordinate at a time, which the final norm then takes. A workgroup takes a
+// row, 64 coordinates at a time, and adds the streams in their order.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Streams { float values[]; } streams;  // [rows][streams][hidden]
+layout(std430, binding = 2) buffer Output { float values[]; } y;  // [rows][hidden]
+
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint count;  // the streams
+};
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= params.values[1]) return;
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= hidden) return;
+    float total = 0.0;
+    for (uint n = 0u; n < count; n++)
+        total += streams.values[(m * count + n) * hidden + c];
+    y.values[m * hidden + c] = total / float(count);
+}

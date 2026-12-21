@@ -1,0 +1,39 @@
+#version 450
+
+// A hyper-connection's write-back: each stream takes what the block made under the gate that says
+// how much of it goes there (post), beside the streams as they were, mixed by the matrix (comb):
+// a stream's new value is post of the block's row, and, for every stream, what that stream gave
+// it. A workgroup takes a row, 64 coordinates at a time, and a thread one coordinate of every
+// stream: it reads all of them before it writes any.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) buffer Streams { float values[]; } streams;  // [rows][streams][hidden]: as they were, as they become
+layout(std430, binding = 2) readonly buffer Post { float values[]; } post;  // [rows][streams]
+layout(std430, binding = 3) readonly buffer Comb { float values[]; } comb;  // [rows][streams][streams]: [given][received]
+layout(std430, binding = 4) readonly buffer Made { float values[]; } made;  // [rows][hidden]: the block's row
+
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint count;  // the streams
+};
+
+const uint MOST = 8u;  // the streams a model may keep
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= params.values[1]) return;
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= hidden) return;
+    float was[MOST];
+    for (uint given = 0u; given < count; given++)
+        was[given] = streams.values[(m * count + given) * hidden + c];
+    float of_block = made.values[m * hidden + c];
+    for (uint received = 0u; received < count; received++) {
+        float total = post.values[m * count + received] * of_block;
+        for (uint given = 0u; given < count; given++)
+            total += comb.values[m * count * count + given * count + received] * was[given];
+        streams.values[(m * count + received) * hidden + c] = total;
+    }
+}

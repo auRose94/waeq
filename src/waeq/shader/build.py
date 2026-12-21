@@ -73,6 +73,13 @@ SHADERS: dict[str, Shader] = {
     "delta": Shader("delta.comp"),
     "gnorm": Shader("gnorm.comp"),
     "sample": Shader("sample.comp"),
+    # a residual kept in several streams, a hyper-connection (GLM-5.3's), and the clamped activation
+    "hc_gates": Shader("hc_gates.comp"),
+    "hc_collapse": Shader("hc_collapse.comp"),
+    "hc_write": Shader("hc_write.comp"),
+    "hc_spread": Shader("hc_spread.comp"),
+    "hc_head": Shader("hc_head.comp"),
+    "swiglu_limit": Shader("swiglu_limit.comp"),
 }
 
 

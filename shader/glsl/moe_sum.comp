@@ -16,7 +16,7 @@ layout(std430, binding = 5) buffer Output { float values[]; } y;  // [rows][hidd
 layout(push_constant) uniform Push {
     uint hidden;
     uint taken;  // the experts a row went to, so its slots in a row of inputs
-    uint flags;  // 1: a shared expert is added; 2: under the sigmoid of its scale
+    uint flags;  // 1: a shared expert is added; 2: under the sigmoid of its scale; 4: y is written, not added to
 };
 
 void main() {
@@ -24,7 +24,9 @@ void main() {
     if (m >= params.values[1]) return;
     uint o = gl_GlobalInvocationID.x;
     if (o >= hidden) return;
-    float total = y.values[m * hidden + o];
+    // a model that keeps its residual in streams takes the block's row alone (4): what the block made
+    // is written back into the streams by another kernel
+    float total = (flags & 4u) != 0u ? 0.0 : y.values[m * hidden + o];
     for (uint j = 0u; j < taken; j++)
         total += routing.values[m * taken + j] * inputs.values[(m * taken + j) * hidden + o];
     if ((flags & 1u) != 0u) {
