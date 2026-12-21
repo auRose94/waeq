@@ -26,6 +26,7 @@ from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel
 from test_shader import device, requires_vulkan  # noqa: F401  (the fixture, on every device)
 from test_shader_models import MIXTURE_RESIDENCIES, NEW_TOKENS, PROMPTS, Tiny, _archived, _unstacked
 from waeq.container import WaeqReader
+from waeq.types import CodecConfig
 from waeq.shader.glm5 import LINEAR_ATTENTION, SPARSE_ATTENTION, read_glm5
 from waeq.shader.model import SPARSE, Experts, ShaderCausalLM, read_shape
 
@@ -177,6 +178,21 @@ def glm5(tmp_path_factory) -> tuple[Glm5NextTextConfig, Tiny]:
     return config, tiny
 
 
+@pytest.fixture(scope="session")
+def glm5_tensor_an_entry(glm5, tmp_path_factory) -> Tiny:
+    """The same tiny model where the archive keeps a tensor an entry, as the encode of the release
+    was made: an expert's three matrices lie together in it, and are streamed in one read."""
+    config, _ = glm5
+    torch.manual_seed(7)
+    state = {name: tensor.half() for name, tensor in Glm5NextTextModel(config).state_dict().items()}
+    state["lm_head.weight"] = (torch.randn(GLM5["vocab_size"], GLM5["hidden_size"]) / GLM5["hidden_size"] ** 0.5).half()
+    return _archived(
+        tmp_path_factory.mktemp("tiny_glm5_alone"), config, _checkpointed(state),
+        patch={**{key: GLM5[key] for key in SAID}, "layer_types": KINDS, "index_kpool_compress": True},
+        codec=CodecConfig(codec="spline_quantile", bits=6, page_size=512),
+    )
+
+
 class _Nothing(torch.nn.Module):
     """An attention that attends with nothing: the row it is given is the row it gives back."""
 
@@ -267,6 +283,23 @@ def test_a_model_in_streams_is_torch_with_its_own_attention(device, glm5, reside
             assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"glm5: a prompt of {len(prompt)}"
         assert worst < ATTENTION_TOLERANCE, worst
         print(f"glm5 under {residency}: the widest a logit differs {worst:.2e}")
+
+
+@requires_vulkan
+def test_a_release_that_keeps_a_tensor_an_entry_streams_as_the_trajectory_does(device, glm5, glm5_tensor_an_entry):
+    """Under `stream`, from an archive like the release's encode: every expert read as one, its
+    three matrices together, and the whole model transformers' still."""
+    tiny = glm5_tensor_an_entry
+    config, _ = glm5
+    logits, greedy = _reference(config, tiny.state, attention=True)
+    with WaeqReader(tiny.archive) as reader:
+        assert all(entry.kind == "tensor" for entry in reader.manifest.entries)
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream") as lm:
+        reads, where, room = lm._expert_layout(1, 0)
+        assert len(reads) == 1 and reads[0][2] == 0 and room == (reads[0][1] + 255) // 256 * 256
+        for prompt, want, tokens in zip(PROMPTS, logits, greedy):
+            np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=ATTENTION_TOLERANCE, err_msg=f"a prompt of {len(prompt)}")
+            assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == tokens, f"a prompt of {len(prompt)}"
 
 
 def test_what_a_model_in_streams_is_is_read(glm5):
