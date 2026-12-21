@@ -69,14 +69,21 @@ SHADERS: dict[str, Shader] = {
     # the width and the size constants of the shader, and a lane's eight coordinates one word. The
     # model gives it a tensor's pages only where they are of that width and that size
     "linear_pages4": Shader("linear.comp", defines=("PAGES", "P_BITS=4", "P_SHIFT=9")),
-    # builds of the token's page kernel that ask for their reads before they use any of them,
+    # builds of the token's page kernel that ask more of their reads before they use any of them,
     # each what `linear_pages` gives, to the bit, on the pages it reads. ASK takes the group of
     # AHEAD steps in two passes, the coordinates, the x and both level words of every pair asked
-    # first, then used in the order the kernel used them; AHEAD is how many steps that group has
+    # first, then used in the order the kernel used them; AHEAD is how many steps that group has.
+    # HELD keeps a lane's page in shared memory, a row of eight words a thread, where a step's
+    # eight weights lie in one page of four bits that holds eight weights or more and the row
+    # begins at a multiple of eight weights, and reads as the kernel read it elsewhere
     "linear_pages_ask": Shader("linear.comp", defines=("PAGES", "ASK")),
     "linear_pages_a8": Shader("linear.comp", defines=("PAGES", "ASK", "AHEAD=8")),
+    "linear_pages_held": Shader("linear.comp", defines=("PAGES", "HELD")),
+    "linear_pages_held_ask": Shader("linear.comp", defines=("PAGES", "HELD", "ASK")),
     "linear_pages4_ask": Shader("linear.comp", defines=("PAGES", "P_BITS=4", "P_SHIFT=9", "ASK")),
     "linear_pages4_a8": Shader("linear.comp", defines=("PAGES", "P_BITS=4", "P_SHIFT=9", "ASK", "AHEAD=8")),
+    "linear_pages4_held": Shader("linear.comp", defines=("PAGES", "P_BITS=4", "P_SHIFT=9", "HELD")),
+    "linear_pages4_held_ask": Shader("linear.comp", defines=("PAGES", "P_BITS=4", "P_SHIFT=9", "HELD", "ASK")),
     "rmsnorm": Shader("rmsnorm.comp"),
     "rope": Shader("rope.comp"),
     "attention": Shader("attention.comp"),
