@@ -14,7 +14,7 @@ import torch
 
 from waeq.codecs import decode_tensor, decode_trajectory_at, encode_tensor, encode_trajectory
 from waeq.container import MAGIC, WaeqReader, WaeqWriter, encode_tokenizer_files, extract_tokenizer_files
-from waeq.types import CodecConfig
+from waeq.types import CodecConfig, ModelManifest
 
 
 def test_waeq_container_roundtrip_and_checksum(tmp_path: Path) -> None:
@@ -220,3 +220,26 @@ def test_container_round_trips_the_curve_record_config_both_ways(tmp_path: Path)
     with WaeqReader(plain_path) as reader:
         assert reader.manifest.codec_config == plain_cfg
         assert "curve_record" not in reader.manifest.codec_config.to_dict()
+
+
+def test_a_payload_written_to_a_file_as_it_is_makes_the_same_archive(tmp_path: Path) -> None:
+    """`payload_to`: for an archive too large to hold in memory, the payload goes to a file as it
+    is made and is copied after the header at `finalize`, which removes it; the archive is the one
+    the writer in memory makes, to the byte."""
+    torch.manual_seed(5)
+    cfg = CodecConfig(codec="spline_quantile", bits=6, page_size=512)
+    blobs = [encode_tensor(f"model.layers.{i}.mlp.gate_proj.weight", torch.randn(96, 64, dtype=torch.float16) * 0.05, cfg) for i in range(3)]
+
+    def fill(writer: WaeqWriter, out: Path) -> ModelManifest:
+        for blob in blobs:
+            writer.add_blob(blob)
+        return writer.finalize(out)
+
+    held = fill(WaeqWriter(codec_config=cfg, model_config={"model_type": "llama"}), tmp_path / "held.waeq")
+    payload = tmp_path / "part" / "payload.bin"
+    streamed = fill(WaeqWriter(codec_config=cfg, model_config={"model_type": "llama"}, payload_to=payload), tmp_path / "streamed.waeq")
+    assert held.sha256 == streamed.sha256
+    assert not payload.exists()
+    assert (tmp_path / "held.waeq").read_bytes() == (tmp_path / "streamed.waeq").read_bytes()
+    with WaeqReader(tmp_path / "streamed.waeq") as reader:
+        assert reader.verify_checksum() is True

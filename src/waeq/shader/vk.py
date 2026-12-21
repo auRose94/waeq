@@ -56,6 +56,8 @@ def library() -> ctypes.CDLL:
         lib.wq_size.restype = c.c_uint64
         lib.wq_map.argtypes = [c.c_void_p, c.c_uint32]
         lib.wq_map.restype = c.c_void_p
+        lib.wq_flush.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_uint64]
+        lib.wq_flush.restype = c.c_int
         lib.wq_write.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_void_p, c.c_uint64]
         lib.wq_write.restype = c.c_int
         lib.wq_read.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_void_p, c.c_uint64]
@@ -149,6 +151,23 @@ class Buffer:
             f"a read at byte {offset}",
         )
         return out
+
+    def view(self, offset: int = 0, size: int | None = None) -> memoryview | None:
+        """`size` bytes of the buffer's mapping from `offset`, writable: where the host may put bytes
+        itself, a file's among them, before ``flush`` makes them the device's. None for a buffer in
+        device memory, which the host reaches only through ``write``."""
+        size = self.size - offset if size is None else int(size)
+        if offset < 0 or size < 0 or offset + size > self.size:
+            raise ValueError(f"bytes {offset} to {offset + size} lie outside a buffer of {self.size} bytes")
+        pointer = library().wq_map(self._device._handle, self.id)
+        if not pointer:
+            return None
+        return memoryview((ctypes.c_char * size).from_address(pointer + offset)).cast("B")
+
+    def flush(self, offset: int = 0, size: int | None = None) -> None:
+        """Make what was written through ``view`` from `offset`, `size` bytes of it, the device's."""
+        size = self.size - offset if size is None else int(size)
+        _checked(library().wq_flush(self._device._handle, self.id, offset, size), f"a flush at byte {offset}")
 
     def close(self) -> None:
         _live(self)

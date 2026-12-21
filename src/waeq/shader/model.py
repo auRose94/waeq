@@ -19,15 +19,21 @@ that layer's equations into scratch before it uses them: a slower token for a mo
 little more room than the file it came in. ``pages`` keeps them as the archive keeps them: the
 levels of every page are made once, and the matrix kernels read the coordinates where they lie
 and a weight from its level, so the device holds the archive and the levels and a token reads
-fewer bytes than float16 would.
+fewer bytes than float16 would. ``stream`` is ``pages`` for all but a layer's experts, which
+the device does not hold: a step is recorded again as it runs, ends after each layer's router,
+the experts its rows chose are read from the archive into one buffer with room for a layer's
+worth, and the batch goes on. A model far larger than the device runs so, a token reading the
+few of its experts the token's rows chose.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -37,6 +43,7 @@ import torch
 
 from waeq.container import WaeqReader, extract_tokenizer_files
 from waeq.shader import rope
+from waeq.shader.glm5 import FAMILY as GLM5, SAID, Glm5, read_glm5
 from waeq.shader.decode import (
     Code,
     Equations,
@@ -54,20 +61,66 @@ from waeq.shader.spirv import float_bits
 from waeq.shader.vk import Buffer, Device, open_device
 
 # The rows a chunk of a prompt has room for, the outputs a matrix kernel gives a wave of threads,
-# and the slots the three batches live in.
+# and the slots the three batches live in; a fourth for what goes on after a cut under ``stream``.
 ROWS = 16
 WAVE_OUTPUTS = 4
-PREFILL, SCORE, DECODE = 0, 1, 2
+PREFILL, SCORE, DECODE, STREAM = 0, 1, 2, 3
 
-RESIDENCIES = ("weights", "equations", "pages")
+RESIDENCIES = ("weights", "equations", "pages", "stream")
 
 # A cache for the model's `max_position_embeddings` and no more than this, unless asked for.
 DEFAULT_POSITIONS = 4096
 
 FULL, SLIDING, LINEAR = "full_attention", "sliding_attention", "linear_attention"
+SPARSE = "sparse_attention"  # a latent attention over the positions an indexer picks, GLM-5.3-Flash's
+
+# What a layer's attention keeps, by the ends of its names, as a release of GLM-5.3-Flash stores
+# them under `self_attn`: Kimi's delta attention, then the latent attention with its indexer.
+KDA_TENSORS = (
+    "q_proj.weight", "k_proj.weight", "v_proj.weight", "b_proj.weight", "f_a_proj.weight", "f_b_proj.weight",
+    "g_a_proj.weight", "g_b_proj.weight", "o_proj.weight", "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight",
+    "A_log", "dt_bias", "o_norm.weight",
+)
+SPARSE_TENSORS = (
+    "q_a_proj.weight", "q_b_proj.weight", "kv_a_proj_with_mqa.weight", "kv_b_proj.weight", "o_proj.weight",
+    "q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.wq_b.weight", "indexer.wk.weight", "indexer.weights_proj.weight",
+    "indexer.k_norm.weight", "indexer.k_norm.bias", "indexer.index_kpool_compress_ape", "indexer.index_kpool_compress_gate",
+)
 
 # The families whose every norm adds one to its gain before it multiplies by it.
 PLUS_ONE = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe")
+PARTS = ("gate", "up", "down")  # an expert's three matrices
+
+
+def chosen_experts(picks: np.ndarray, count: int) -> list[int]:
+    """The experts a step's rows chose, each once, in the order of the first row that chose it.
+    A pick outside the layer's `count` is refused: the router chooses among them."""
+    experts: list[int] = []
+    for pick in picks.reshape(-1).tolist():
+        if not 0 <= pick < count:
+            raise ValueError(f"a row chose expert {pick} of the layer's {count}")
+        if pick not in experts:
+            experts.append(pick)
+    return experts
+
+
+def placed(data: PageData, by: int) -> PageData:
+    """A tensor's page data with its arrays `by` bytes from where they were: in another buffer,
+    or at another byte of the same."""
+    return replace(data, arrays={name: at + by for name, at in data.arrays.items()})
+
+
+def read_into(target: memoryview, fd: int, offset: int) -> None:
+    """A file's bytes into `target` from its byte `offset`, with no copy on the host's side: a
+    positional read, which leaves the file offset alone, so threads share the file."""
+    done = 0
+    while done < len(target):
+        got = os.preadv(fd, [target[done:]], offset + done)
+        if not got:
+            raise ValueError(f"the file ends {len(target) - done} bytes short of its byte {offset + done}")
+        done += got
+
+
 
 
 @dataclass(frozen=True)
@@ -143,6 +196,17 @@ class Shape:
     plus_one: bool  # every norm adds one to its gain, Qwen3.5's
     experts: tuple[Experts | None, ...]  # a layer's mixture of experts, None where its MLP is one for every token
     delta: Delta | None  # the linear-attention layers' dimensions, None where the model has none
+    glm5: Glm5 | None = None  # GLM-5.3-Flash's: its residual in streams, and each layer's kind of attention
+
+    @property
+    def streams(self) -> int:
+        """The streams the residual is kept in: one, where there is no hyper-connection."""
+        return self.glm5.streams if self.glm5 is not None else 1
+
+    @property
+    def limit(self) -> float:
+        """Where the gated MLP is clamped, 0 for nowhere."""
+        return self.glm5.limit if self.glm5 is not None else 0.0
 
     @property
     def q_width(self) -> int:
@@ -358,7 +422,7 @@ def _experts(reader: WaeqReader, names: dict[str, str], config: dict, layer: int
         if f"{at}.mlp.experts.{index}.gate_proj.bias" in names:
             raise NotImplementedError("the shaders read an expert without biases")
     width = int(_pages_of(reader, names[f"{at}.mlp.experts.0.gate_proj.weight"]).shape[0])
-    taken = int(config["num_experts_per_tok"])
+    taken = int(config.get("num_experts_per_tok", SAID["num_experts_per_tok"]))
     if not 1 <= taken <= 64 or taken > count:
         raise ValueError(f"the config sends a token to {taken} of layer {layer}'s {count} experts")
     shared_at = _shared(at, names)
@@ -366,6 +430,7 @@ def _experts(reader: WaeqReader, names: dict[str, str], config: dict, layer: int
     gated = f"{at}.mlp.shared_expert_gate.weight" in names
     declared = {"qwen3_moe": config.get("num_experts"), "qwen3_5_moe_text": config.get("num_experts"), "qwen2_moe": config.get("num_experts"), "flint": config.get("num_experts")}
     declared["glm4_moe"] = config.get("num_local_experts", config.get("n_routed_experts"))
+    declared[GLM5] = config.get("n_routed_experts")
     if declared.get(config.get("model_type")) not in (None, count):
         raise ValueError(f"the config counts {declared[config['model_type']]} experts and the archive keeps {count} in layer {layer}")
     ways = {
@@ -378,6 +443,14 @@ def _experts(reader: WaeqReader, names: dict[str, str], config: dict, layer: int
             sigmoid=True,
             epsilon=True,
             scale=float(config.get("routed_scaling_factor", 1.0)),
+            groups=int(config.get("n_group") or 1),
+            keep=int(config.get("topk_group") or 1),
+        ),
+        # GLM-5.3-Flash chooses as GLM-4 does: by a sigmoid and a correction, in groups, shared out and scaled
+        GLM5: dict(
+            sigmoid=True,
+            epsilon=True,
+            scale=float(config.get("routed_scaling_factor", SAID["routed_scaling_factor"])),
             groups=int(config.get("n_group") or 1),
             keep=int(config.get("topk_group") or 1),
         ),
@@ -410,6 +483,69 @@ def prompt_chunks(tokens: Sequence[int], rows: int = ROWS) -> list[Sequence[int]
     return [tokens[at : min(at + rows, len(tokens) - 1)] for at in range(0, len(tokens) - 1, rows)]
 
 
+def _read_glm5(reader: WaeqReader, names: dict[str, str], config: dict) -> Shape:
+    """GLM-5.3-Flash's shape, from its config and its tensors.
+
+    The attention fields of a Shape are the Llama family's words for what this model has not, and
+    none of them is read for it: its layers' attention is its own block's (``glm5_linear``,
+    ``glm5_sparse``), which takes its dimensions from ``glm5``. What the rest of the runtime reads
+    of a Shape is as for any family: the hidden size, the layers, the vocabulary, the epsilon, the
+    dense layers' width, and the experts.
+    """
+    embedding = _pages_of(reader, names["embed_tokens.weight"])
+    layers = 0
+    while f"layers.{layers}.input_layernorm.weight" in names:  # the first norm of a layer, which every family keeps
+        layers += 1
+    glm5 = read_glm5(config, layers)
+    for layer, kind in enumerate(glm5.kinds):
+        # a linear attention keeps a step for every channel and a gated norm; a latent one a norm of its rank
+        linear = f"layers.{layer}.self_attn.dt_bias" in names
+        if linear != (kind == LINEAR):
+            raise ValueError(
+                f"the config kinds layer {layer} as {kind} and the archive keeps it as "
+                f"{'a linear attention' if linear else 'a latent attention'}"
+            )
+    routed = [f"layers.{layer}.mlp.gate.weight" in names for layer in range(layers)]
+    dense = [layer for layer in range(layers) if not routed[layer]]
+    intermediate = 0
+    if dense:
+        intermediate = int(_pages_of(reader, names[f"layers.{dense[0]}.mlp.gate_proj.weight"]).shape[0])
+    experts = tuple(_experts(reader, names, config, layer) if routed[layer] else None for layer in range(layers))
+    hidden = int(embedding.shape[1])
+    kda, latent = glm5.kda, glm5.latent
+    for width in (
+        hidden, intermediate, *(e.shared for e in experts if e is not None), *(e.intermediate for e in experts if e is not None),
+        *((kda.width,) if kda is not None else ()), *((latent.heads * latent.qk_dim, latent.heads * latent.v_dim) if latent is not None else ()),
+    ):
+        if width % 2:
+            raise NotImplementedError(f"a tensor {width} wide puts a weight across the edge of a word, which the shaders do not read")
+    rows = int(embedding.shape[0])
+    vocab = int(config.get("vocab_size") or rows)
+    if vocab > rows:
+        raise ValueError(f"the config counts {vocab} tokens and the embedding has {rows} rows")
+    heads = int(config.get("num_attention_heads", SAID["num_attention_heads"]))
+    return Shape(
+        hidden=hidden,
+        intermediate=intermediate,
+        heads=heads,
+        kv_heads=heads,
+        head_dim=latent.v_dim if latent is not None else kda.dim,
+        layers=layers,
+        vocab=vocab,
+        eps=float(config.get("rms_norm_eps", SAID["rms_norm_eps"])),
+        plan=tuple(Layer(LINEAR if kind == LINEAR else SPARSE, 0, -1) for kind in glm5.kinds),
+        ropes=(),
+        fused=False,
+        fused_feed=False,
+        qk_norm=False,
+        gated=False,
+        plus_one=False,
+        experts=experts,
+        delta=None,
+        glm5=glm5,
+    )
+
+
 def read_shape(reader: WaeqReader, positions: int = DEFAULT_POSITIONS) -> Shape:
     """What the model in an archive is, from its config and the shapes of its tensors.
 
@@ -422,6 +558,8 @@ def read_shape(reader: WaeqReader, positions: int = DEFAULT_POSITIONS) -> Shape:
     if config.get("hidden_act", "silu") != "silu":
         raise NotImplementedError(f"the shaders know silu, and this model's activation is {config['hidden_act']!r}")
     names = _where(reader)
+    if config.get("model_type") == GLM5:
+        return _read_glm5(reader, names, config)
     heads = int(config["num_attention_heads"])
     kv_heads = int(config["num_key_value_heads"])
     embedding = _pages_of(reader, names["embed_tokens.weight"])
@@ -561,9 +699,6 @@ class ShaderCausalLM:
         self._own_device = False
 
         self.equations = Equations(device)
-        payload = reader.read_payload()
-        self.payload = device.buffer((len(payload) + 255) // 256 * 256 + 256)
-        self.payload.write(payload)
         if residency == "equations" and any(e is not None for e in s.experts):
             raise NotImplementedError(
                 "a mixture of experts is held as float16 weights or as pages, not as equations: under equations "
@@ -575,6 +710,15 @@ class ShaderCausalLM:
         self._scratch: dict[tuple[str, int], Buffer] = {}
         self._expert_weights: list[tuple[Buffer, Buffer] | None] = []
         self._expert_pages: list[_ExpertPages | None] = []
+        # under ``stream``: how far each entry moved into the payload the device holds, the room a
+        # step's experts are read into, and the threads that read them
+        self._moved: dict[str, int] | None = None
+        self._staged: _ExpertPages | None = None
+        self._staging: Buffer | None = None
+        self._staging_view: memoryview | None = None
+        self._stream_levels: Buffer | None = None
+        self._stream_pool: ThreadPoolExecutor | None = None
+        self._room_bytes = self._rooms = self._level_bytes = 0
         # the linear-attention layers, and the place each one's states have, which the load needs
         # to tell what a layer is made of
         self._linear_at = [None] * s.layers
@@ -586,21 +730,66 @@ class ShaderCausalLM:
         self.params = device.buffer(32)
         self.tokens = device.buffer(4 * ROWS)
         self.x, self.normed = self._f32(ROWS, s.hidden), self._f32(ROWS, s.hidden)
-        self.q, self.qrot, self.attn = self._f32(ROWS, s.q_width), self._f32(ROWS, s.q_width), self._f32(ROWS, s.q_width)
-        self.k, self.v = self._f32(ROWS, s.kv_width), self._f32(ROWS, s.kv_width)
-        self.qn, self.kn = self._f32(ROWS, s.q_width), self._f32(ROWS, s.kv_width)  # the queries and keys, normalised
-        self.qkv = self._f32(ROWS, s.q_width + 2 * s.kv_width) if s.fused else None  # the queries, then the keys, then the values
-        self.qg = self._f32(ROWS, 2 * s.q_width) if s.gated else None  # what a gated layer's query matrix makes: a head's queries, then its gate
         # room for the widest MLP a token goes through: a dense layer's or a shared expert's. A
         # model may have neither, and a buffer is still made, of one
         room = max([s.intermediate, *(e.shared for e in s.experts if e is not None)]) or 1
         self.gate, self.up = self._f32(ROWS, room), self._f32(ROWS, room)
         self.gate_up = self._f32(ROWS, 2 * room) if s.fused_feed else None
+        self._logits = self._f32(ROWS, s.vocab)
+        self.conv_state = self.delta_state = None
+        self.rope_tables = []
+        if s.glm5 is None:
+            self._alloc_attending()
+        else:
+            self._alloc_glm5()
+        self._none = device.buffer(16)  # bound where a kernel may select an expert's matrix and does not
+        self._counts: dict[int, Buffer] = {}  # [1] a number of rows, for a kernel that takes it from its first buffer
+        mixtures = [e for e in s.experts if e is not None]
+        taken = max((e.taken for e in mixtures), default=0)
+        width = max((e.intermediate for e in mixtures), default=0)
+        most = max((e.count for e in mixtures), default=1)
+        slots = ROWS * taken  # a row a slot for each expert its token goes to
+        self.chosen = device.buffer(4 * slots) if mixtures else self._none
+        self.router = self._f32(ROWS, most) if mixtures else None  # a token's score for each expert
+        self.routing = self._f32(ROWS, taken) if mixtures else None
+        self.expert_feed = self._f32(slots, 2 * width) if mixtures else None  # a slot's gate, then its up
+        self.expert_up, self.expert_act = ((self._f32(slots, width), self._f32(slots, width)) if mixtures else (None, None))  # a slot's up, and its gate as it comes in, the activation as it goes out
+        self.expert_out = self._f32(slots, s.hidden) if mixtures else None
+        self.shared_out, self.shared_logit = (self._f32(ROWS, s.hidden), self._f32(ROWS, 1)) if mixtures else (None, None)
+        self._no_correction = device.buffer(4 * most)  # zeros: no bias to choose experts by
+        self._no_correction.write(np.zeros(most, np.float32))
+        self._no_sink = device.buffer(2 * s.heads)  # zeros: no logit attending to nothing
+        self._no_sink.write(np.zeros(s.heads, np.float16))
+        if s.glm5 is not None:
+            # what attends in each of its layers, made now that every buffer a block may hold is
+            self._attention = [self._attention_block(layer) for layer in range(s.layers)]
+        # The batches recorded from here are run once as they are recorded, on whatever the
+        # parameters and the tokens hold, and a driver's fresh memory is not promised to be zero:
+        # a position, a count of rows or a token read from it unzeroed takes a kernel past the
+        # ends of the cache and of the embedding. So both are zeroed, as `reset` leaves them.
+        self.reset()
+        self.tokens.write(np.zeros(ROWS, np.uint32))
+
+        self._decode: dict[str, Any] = {}  # what the step's batch is, recorded again as it runs under ``stream``
+        if self._staged is None:
+            self._record(PREFILL, wide=True, head=False, sample=None)
+            self._record(SCORE, wide=True, head=True, sample=None)
+            self._record_decode(0.0, 0, 0)
+        self.reset()
+
+    def _alloc_attending(self) -> None:
+        """What a model of the Llama family's layers needs: its attention's buffers and the cache,
+        the rotary tables of its layers, and what a linear-attention layer keeps."""
+        s, device = self.shape, self.device
+        self.q, self.qrot, self.attn = self._f32(ROWS, s.q_width), self._f32(ROWS, s.q_width), self._f32(ROWS, s.q_width)
+        self.k, self.v = self._f32(ROWS, s.kv_width), self._f32(ROWS, s.kv_width)
+        self.qn, self.kn = self._f32(ROWS, s.q_width), self._f32(ROWS, s.kv_width)  # the queries and keys, normalised
+        self.qkv = self._f32(ROWS, s.q_width + 2 * s.kv_width) if s.fused else None  # the queries, then the keys, then the values
+        self.qg = self._f32(ROWS, 2 * s.q_width) if s.gated else None  # what a gated layer's query matrix makes: a head's queries, then its gate
         # the gain of a query or key norm a checkpoint does not keep: transformers leaves it at one
         self._ones = device.buffer(2 * s.head_dim)
         self._ones.write(np.full(s.head_dim, 0x3C00, np.uint16))
         self.scores = self._f32(ROWS, s.heads, self.max_positions)
-        self._logits = self._f32(ROWS, s.vocab)
         # the layers that attend over a cache, and where each one's begins in it. A linear-attention
         # layer keeps a state of its own instead, and takes no room of the cache
         self._cache_layer = 4 * self.max_positions * s.kv_width
@@ -638,41 +827,62 @@ class ShaderCausalLM:
                 buffer.write(table.long, offset=table.short.nbytes)
             self.rope_tables.append(buffer)
         self._no_table = device.buffer(16)  # bound by a layer that turns nothing, and never read
-        self._none = device.buffer(16)  # bound where a kernel may select an expert's matrix and does not
-        self._counts: dict[int, Buffer] = {}  # [1] a number of rows, for a kernel that takes it from its first buffer
-        mixtures = [e for e in s.experts if e is not None]
-        taken = max((e.taken for e in mixtures), default=0)
-        width = max((e.intermediate for e in mixtures), default=0)
-        most = max((e.count for e in mixtures), default=1)
-        slots = ROWS * taken  # a row a slot for each expert its token goes to
-        self.chosen = device.buffer(4 * slots) if mixtures else self._none
-        self.router = self._f32(ROWS, most) if mixtures else None  # a token's score for each expert
-        self.routing = self._f32(ROWS, taken) if mixtures else None
-        self.expert_feed = self._f32(slots, 2 * width) if mixtures else None  # a slot's gate, then its up
-        self.expert_up, self.expert_act = ((self._f32(slots, width), self._f32(slots, width)) if mixtures else (None, None))  # a slot's up, and its gate as it comes in, the activation as it goes out
-        self.expert_out = self._f32(slots, s.hidden) if mixtures else None
-        self.shared_out, self.shared_logit = (self._f32(ROWS, s.hidden), self._f32(ROWS, 1)) if mixtures else (None, None)
-        self._no_correction = device.buffer(4 * most)  # zeros: no bias to choose experts by
-        self._no_correction.write(np.zeros(most, np.float32))
-        self._no_sink = device.buffer(2 * s.heads)  # zeros: no logit attending to nothing
-        self._no_sink.write(np.zeros(s.heads, np.float16))
-        # The batches recorded from here are run once as they are recorded, on whatever the
-        # parameters and the tokens hold, and a driver's fresh memory is not promised to be zero:
-        # a position, a count of rows or a token read from it unzeroed takes a kernel past the
-        # ends of the cache and of the embedding. So both are zeroed, as `reset` leaves them.
-        self.reset()
-        self.tokens.write(np.zeros(ROWS, np.uint32))
 
-        self._record(PREFILL, wide=True, head=False, sample=None)
-        self._record(SCORE, wide=True, head=True, sample=None)
-        self._record_decode(0.0, 0, 0)
-        self.reset()
+    def _alloc_glm5(self) -> None:
+        """What a model that keeps its residual in streams needs (GLM-5.3-Flash): the streams, what
+        a hyper-connection makes of them, and a block's row. Its attention is each layer's block of
+        its own, which holds its buffers and its state."""
+        s, device = self.shape, self.device
+        n = s.streams
+        self.conv_state = self.delta_state = None
+        self.streams = self._f32(ROWS, n * s.hidden)  # the residual: a stream a row of `hidden`
+        self.flat = self._f32(ROWS, n * s.hidden)  # the streams, normalised over the whole of them
+        self.hc_made = self._f32(ROWS, (2 + n) * n)  # what a hyper-connection's function made of them
+        self.hc_pre, self.hc_post = self._f32(ROWS, n), self._f32(ROWS, n)  # what a stream gives a block, and what it takes back
+        self.hc_comb = self._f32(ROWS, n * n)  # how the streams are mixed
+        self.block_out = self._f32(ROWS, s.hidden)  # a block's row, before it goes back into the streams
+        # the gain of the norm over the streams, which has none: one
+        self._ones_streams = device.buffer(2 * n * s.hidden)
+        self._ones_streams.write(np.full(n * s.hidden, 0x3C00, np.uint16))
+
+    def _attention_block(self, layer: int):
+        """The block that attends for a layer of GLM-5.3-Flash, by its kind: Kimi's delta attention,
+        a linear one, or a latent attention over the positions an indexer picks. The block takes this
+        model for its host, and is promised: `x`, the block's input, a row normed; `out`, where it
+        writes its row; `matmul`, a matrix kernel; `binding`, a tensor of one dimension; `chosen`
+        and `params`, bound by every kernel."""
+        kind = self.shape.plan[layer].attention
+        if kind == LINEAR:
+            from waeq.shader.glm5_linear import LinearAttention
+
+            kda = self.shape.glm5.kda
+            return LinearAttention(self, layer, self.shape.hidden, kda.heads, kda.dim, kda.kernel, kda.lower_bound, self.shape.eps)
+        from waeq.shader.glm5_sparse import SparseAttention
+
+        return SparseAttention(self, layer, self.max_positions, latent=self.shape.glm5.latent, eps=self.shape.eps)
+
+    @property
+    def out(self) -> Buffer:
+        """Where a block writes the row it made, in a model whose residual is not the row a block
+        wrote onto."""
+        return self.block_out
+
+    def matmul(self, kernel: str, x: Buffer, weight: str, out: Buffer, *, inputs: int, outputs: int, rows: int = 1) -> None:
+        """What a block asks its host for a matrix: the rows of `out` are those of `x` under the
+        tensor's float16, read as pages where the residency does."""
+        self._linear(kernel, x, weight, out, inputs=inputs, outputs=outputs)
+
+    def binding(self, name: str) -> Buffer | tuple[Buffer, int]:
+        """What a block asks its host for a tensor of one dimension."""
+        return self._binding(name)
 
     # Loading
 
     def _layer_tensors(self, layer: int) -> list[str]:
         """The tensors a layer is made of, by the ends of their names: its weights, and the biases
         the archive may or may not keep."""
+        if self.shape.glm5 is not None:
+            return self._glm5_tensors(layer)
         at = f"layers.{layer}"
         names = [f"{at}.input_layernorm.weight", f"{at}.post_attention_layernorm.weight"]
         if self._linear_at[layer] is not None:
@@ -702,6 +912,7 @@ class ShaderCausalLM:
         """Every tensor of the model on the device, as the residency asks."""
         names = ["embed_tokens.weight", self._norm_name, "lm_head.weight", "lm_head.bias"]
         names += [name for layer in range(self.shape.layers) for name in self._layer_tensors(layer)]
+        self._hold_payload(names)
         by_entry: dict[tuple[str, int | None], _Tensor] = {}
         to_decode: list[_Tensor] = []
         to_levels: list[_Tensor] = []
@@ -721,7 +932,10 @@ class ShaderCausalLM:
                 # tied: the head reads the embedding's buffer, not a second copy of it
                 self._tensors[name] = by_entry[(entry.name, k)]
                 continue
-            tensor = _Tensor(_pages_of(self.reader, full))
+            data = _pages_of(self.reader, full)
+            if self._moved is not None:
+                data = placed(data, self._moved[entry.name])  # in the payload the device holds
+            tensor = _Tensor(data)
             by_entry[(entry.name, k)] = tensor
             if tensor.data.codec == "passthrough":
                 # plain float16, read where it lies in the payload
@@ -730,7 +944,7 @@ class ShaderCausalLM:
                 if tensor.data.codec == "entropy_levels":
                     tensor.code = self.equations.huffman_tables(tensor.data)
                 role = name.split(".", 2)[2] if name.startswith("layers.") else None
-                if residency == "pages" and read_as_pages(name, tensor.data):
+                if residency in ("pages", "stream") and read_as_pages(name, tensor.data):
                     # read from its pages: only its levels are made, below
                     to_levels.append(tensor)
                 elif residency != "equations" or role is None:
@@ -750,6 +964,8 @@ class ShaderCausalLM:
             self._expert_pages.append(None if held is None else held[1])
             pieces += [] if held is None else held[2]
             levels_of_experts += [] if held is None else held[3]
+        if residency == "stream" and any(e is not None for e in self.shape.experts):
+            self._hold_staging()
         self.device.begin()
         # Each decode writes a buffer of its own and reads the archive alone, so they all run
         # alongside each other: one after another, a model's entropy-coded tensors take seconds
@@ -811,6 +1027,8 @@ class ShaderCausalLM:
                 if tuple(int(n) for n in data.shape) != wanted:
                     raise ValueError(f"the expert {index} of layer {layer} keeps its {part} as {tuple(data.shape)}, not {wanted}")
                 datas[(index, part)] = data
+        if residency == "stream":
+            return None, None, [], []  # not held: read from the archive by `_cut`, a layer's chosen few at a time
         if residency == "pages" and all(readable_as_pages(data) for data in datas.values()):
             pages, to_write = self._plan_expert_pages(datas)
             return None, pages, [], to_write
@@ -869,6 +1087,157 @@ class ShaderCausalLM:
         for part in parts:
             tables[part].write(np.array(words[part], dtype="<u4"))
         return _ExpertPages(coords, levels, tables), to_write
+
+    def _hold_payload(self, names: list[str]) -> None:
+        """The archive's payload on the device: all of it; or under ``stream`` only what is not a
+        layer's experts, an entry's bytes with the next beginning 256 bytes on, each read as one
+        straight into the buffer where the host can write it so. `self._moved` then says how far
+        each entry's arrays moved by. The experts are read from the archive by ``_cut``, the few a
+        layer's rows choose at a time."""
+        if self.residency != "stream":
+            payload = self.reader.read_payload()
+            self.payload = self.device.buffer((len(payload) + 255) // 256 * 256 + 256)
+            self.payload.write(payload)
+            return
+        reader, moved, pieces = self.reader, {}, []
+        seen: set[str] = set()
+        cursor = 0
+        for name in names:
+            try:
+                entry, _ = _entry_of(reader, self._names.get(name, name))
+            except KeyError:
+                continue  # one the family keeps or does not, and this archive does not: said below
+            if entry.name in seen:
+                continue  # tied to one before it: its arrays are that one's
+            seen.add(entry.name)
+            first = min(int(info["offset"]) for info in entry.arrays.values())
+            size = max(int(info["offset"]) + int(info["length"]) for info in entry.arrays.values()) - first
+            start = (cursor + 255) // 256 * 256
+            pieces.append((first, size, start))
+            moved[entry.name] = start - first
+            cursor = start + size
+        self._moved = moved
+        self.payload = self.device.buffer((cursor + 255) // 256 * 256 + 256)
+        view = self.payload.view()
+        for first, size, start in pieces:
+            if view is None:
+                self.payload.write(self.reader.read_span(first, size), start)
+            else:
+                read_into(view[start : start + size], self.reader.fileno, self.reader.payload_start + first)
+        if view is not None and pieces:
+            self.payload.flush(0, cursor)
+
+    def _arrays_of(self, name: str) -> tuple[int, int]:
+        """Where a tensor's arrays lie together in the archive's payload: the byte they begin at
+        and the bytes they take, with what lies between them. A tensor on its own is its entry's
+        whole; a layer of a trajectory is that basis' arrays of its entry's."""
+        entry, k = _entry_of(self.reader, self._names.get(name, name))
+        stored = list(entry.arrays) if k is None else [f"basis_{k}.{key}" for key in entry.meta["sub_array_keys"][k]]
+        first = min(int(entry.arrays[s]["offset"]) for s in stored)
+        last = max(int(entry.arrays[s]["offset"]) + int(entry.arrays[s]["length"]) for s in stored)
+        return first, last - first
+
+    def _expert_name(self, layer: int, expert: int, part: str) -> str:
+        return f"layers.{layer}.mlp.experts.{expert}.{part}_proj.weight"
+
+    def _expert_layout(self, layer: int, expert: int) -> tuple[list[tuple[int, int, int]], dict[str, int], int]:
+        """How an expert's matrices are staged. The reads, each the byte in the archive it begins
+        at, the bytes it takes and the byte of the room it goes to; where each matrix then lies in
+        the room; and the room's bytes. Matrices that lie together in the archive, as a release
+        keeps them that stores a tensor an entry, are read as one and lie together in the room as
+        they do there; the others, a layer of a trajectory among them, get a place of their own,
+        to 256 bytes."""
+        spans = sorted((*self._arrays_of(self._expert_name(layer, expert, part)), part) for part in PARTS)
+        groups: list[list[tuple[int, int, str]]] = []
+        for span in spans:
+            if groups and span[0] <= groups[-1][-1][0] + groups[-1][-1][1] + 8:  # the last byte's padding at most between them
+                groups[-1].append(span)
+            else:
+                groups.append([span])
+        reads: list[tuple[int, int, int]] = []
+        where: dict[str, int] = {}
+        room = 0
+        for group in groups:
+            base, extent = group[0][0], group[-1][0] + group[-1][1] - group[0][0]
+            reads.append((base, extent, room))
+            for first, _, part in group:
+                where[part] = room + first - base
+            room = (room + extent + 255) // 256 * 256
+        return reads, where, room
+
+    def _hold_staging(self) -> None:
+        """Under ``stream``, the room a step's rows choose into, a layer at a time: an expert's
+        room, holding its matrices' pages as they were read from the archive; the levels of their
+        pages, made as the batch that reads them is recorded; and a table a matrix, saying of
+        every expert where its own begin. One of each for the whole model: a layer's experts are
+        read, used and left behind before the next layer's router has said which of its own to
+        read. A room for every pick of a chunk's rows, so no chunk wants more than there are."""
+        layers = [layer for layer, e in enumerate(self.shape.experts) if e is not None]
+        taken = max(self.shape.experts[layer].taken for layer in layers)
+        count = max(self.shape.experts[layer].count for layer in layers)
+        room = levels = 0
+        for layer in layers:
+            room = max(room, self._expert_layout(layer, 0)[2])
+            for part in PARTS:
+                end = self._expert_name(layer, 0, part)
+                levels = max(levels, levels_bytes(_pages_of(self.reader, self._names.get(end, end))))
+        self._room_bytes = room
+        self._level_bytes = (levels + 255) // 256 * 256
+        self._rooms = ROWS * taken
+        self._staging = self.device.buffer(self._rooms * self._room_bytes)
+        self._staging_view = self._staging.view()
+        self._stream_levels = self.device.buffer(self._rooms * len(PARTS) * self._level_bytes)
+        self._staged = _ExpertPages((self._staging, 0), self._stream_levels, {part: self.device.buffer(16 * count) for part in PARTS})
+        self._stream_pool = ThreadPoolExecutor(max_workers=min(8, self._rooms))
+
+    def _cut(self, layer: int, rows: int) -> None:
+        """After a layer's router chose and before its experts are read. Where the residency
+        records once, the batch goes on as it was. Under ``stream`` the batch ends here and is
+        run; the experts the rows chose are read from the archive into their rooms, a thread a
+        read; and a batch goes on from here, in which the levels of their pages are made before
+        the matrices read them, and the tables say of every expert where its pages begin."""
+        if self._staged is None:
+            return
+        e = self.shape.experts[layer]
+        self.device.submit()
+        # the rows the router wrote: a chunk's own, not the room a batch is launched for
+        written = int(self.params.read(np.empty(8, np.uint32))[1])
+        picks = self.chosen.read(np.empty((min(rows, written), e.taken), np.uint32))
+        chosen = chosen_experts(picks, e.count)
+        self.device.begin(STREAM)
+        if not chosen:
+            return
+        view, room, base = self._staging_view, self._room_bytes, self.reader.payload_start
+        reads: list[tuple[int, int, int]] = []  # a read: the byte in the archive, the bytes, the byte of the staging it goes to
+        layouts: list[dict[str, int]] = []
+        for place, expert in enumerate(chosen):
+            expert_reads, where, _ = self._expert_layout(layer, expert)
+            layouts.append(where)
+            reads += [(first, size, place * room + at) for first, size, at in expert_reads]
+
+        def one(read: tuple[int, int, int]) -> None:
+            first, size, at = read
+            if view is None:
+                self._staging.write(self.reader.read_span(first, size), at)
+            else:
+                read_into(view[at : at + size], self.reader.fileno, base + first)
+
+        list(self._stream_pool.map(one, reads))
+        if view is not None:
+            self._staging.flush(0, len(chosen) * room)
+        words = {part: np.zeros((e.count, 4), "<u4") for part in PARTS}
+        for place, expert in enumerate(chosen):
+            for index, part in enumerate(PARTS):
+                end = self._expert_name(layer, expert, part)
+                first = self._arrays_of(end)[0]
+                at = place * room + layouts[place][part]  # where the matrix's first byte lies
+                data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # its arrays from its first byte
+                levels_at = (place * len(PARTS) + index) * self._level_bytes
+                self.equations.levels((self._staging, at), data, out=(self._stream_levels, levels_at), independent=True)
+                # the coordinates from the buffer's start, as the table is read against it
+                words[part][expert] = (at + self.equations.at(data, "packed_idx"), levels_at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
+        for part, table in self._staged.tables.items():
+            table.write(words[part].reshape(-1))
 
     # The batches
 
@@ -985,6 +1354,9 @@ class ShaderCausalLM:
         """A decoder layer over `rows` rows: its first norm; the way it mixes what came before,
         attention over the cache or Qwen3.5's linear attention, added to what came in; its second
         norm; and its MLP."""
+        if self.shape.glm5 is not None:
+            self._glm5_layer(layer, kernel, rows)
+            return
         at = f"layers.{layer}"
         self._evaluate(layer)
         self._norm(f"{at}.input_layernorm.weight", self.x, self.normed)
@@ -1171,48 +1543,126 @@ class ShaderCausalLM:
         )
         self._linear(kernel, self.normed_core, f"{inner}.out_proj.weight", self.x, inputs=w.value_width, outputs=s.hidden, residual=True)
 
-    def _feed(self, layer: int, kernel: str, rows: int) -> None:
+    def _glm5_tensors(self, layer: int) -> list[str]:
+        """The tensors a layer of GLM-5.3-Flash is made of, by the ends of their names: its two
+        norms; the function, the base and the scale of each of its hyper-connections; its attention's;
+        and its MLP's, or its router's and the shared expert's."""
+        at = f"layers.{layer}"
+        attention = f"{at}.self_attn"
+        names = [f"{at}.input_layernorm.weight", f"{at}.post_attention_layernorm.weight"]
+        # a hyper-connection's three, by the underscore and not under a module of their own
+        names += [f"{at}.hc_{block}_{part}" for block in ("attn", "ffn") for part in ("fn", "base", "scale")]
+        if self.shape.plan[layer].attention == LINEAR:
+            names += [f"{attention}.{part}" for part in KDA_TENSORS]
+        else:
+            names += [f"{attention}.{part}" for part in SPARSE_TENSORS]
+        if self.shape.experts[layer] is not None:
+            # an expert's matrices are not among them: a layer's experts are read together
+            names += [f"{at}.mlp.gate.weight", f"{at}.mlp.gate.e_score_correction_bias"]
+            shared = _shared(at, self._names)
+            names += [] if shared is None else [f"{shared}.{part}_proj.{kind}" for part in ("gate", "up", "down") for kind in ("weight", "bias")]
+        else:
+            names += [f"{at}.mlp.{part}_proj.{kind}" for part in ("gate", "up", "down") for kind in ("weight", "bias")]
+        return names
+
+    def _glm5_layer(self, layer: int, kernel: str, rows: int) -> None:
+        """A layer of GLM-5.3-Flash over `rows` rows. Its residual is in several streams. Each of its
+        two blocks, the attention and the MLP, takes the streams as they are: normalised over the
+        whole of them and put through the block's hyper-connection's function, they say what each
+        stream gives the block (pre), what the block gives each back (post), and how the streams are
+        mixed (comb). The block reads the streams collapsed under pre, normed, and its row is written
+        into each stream under post, beside the streams mixed by comb."""
+        s, d, g = self.shape, self.device, self.shape.glm5
+        at = f"layers.{layer}"
+        n = s.streams
+        wide = (2 + n) * n
+        for block, norm in (("attn", "input_layernorm"), ("ffn", "post_attention_layernorm")):
+            hc = f"{at}.hc_{block}"
+            d.dispatch(
+                "rmsnorm", (self.params, self.streams, self._ones_streams, self.flat),
+                {"hidden": n * s.hidden, "stride": n * s.hidden, "eps_bits": self._eps_bits, "flags": 0}, x=rows,
+            )
+            self._linear(kernel, self.flat, f"{hc}_fn", self.hc_made, inputs=n * s.hidden, outputs=wide)
+            d.dispatch(
+                "hc_gates",
+                (self.params, self.hc_made, self._binding(f"{hc}_base"), self._binding(f"{hc}_scale"), self.hc_pre, self.hc_post, self.hc_comb),
+                {"streams": n, "iters": g.sinkhorn, "eps_bits": float_bits(np.float32(g.hc_eps))}, x=(rows + 63) // 64,
+            )
+            d.dispatch("hc_collapse", (self.params, self.streams, self.hc_pre, self.normed), {"hidden": s.hidden, "count": n}, x=(s.hidden + 63) // 64, y=rows)
+            self._norm(f"{at}.{norm}.weight", self.normed, self.x, rows=rows)
+            if block == "attn":
+                if self._attention[layer] is None:
+                    raise NotImplementedError(f"the block that attends for layer {layer} of this model is not written yet")
+                self._attention[layer].step(kernel, rows)
+            elif s.experts[layer] is not None:
+                self._experts(layer, kernel, rows, inp=self.x, out=self.out, onto=False)
+            else:
+                self._feed(layer, kernel, rows, inp=self.x, out=self.out, onto=False)
+            d.dispatch("hc_write", (self.params, self.streams, self.hc_post, self.hc_comb, self.out), {"hidden": s.hidden, "count": n}, x=(s.hidden + 63) // 64, y=rows)
+
+    def _feed(self, layer: int, kernel: str, rows: int, *, inp: Buffer | None = None, out: Buffer | None = None, onto: bool = True) -> None:
         """The gated MLP of a layer, the same one for every token: its gate and its up, silu of the
-        gate by the up, and through the down matrix onto the residual."""
+        gate by the up, and through the down matrix onto the residual.
+
+        `inp` is what the block reads and `out` what it writes, the normed row and the residual
+        where neither is given. `onto` says whether the down matrix adds to what `out` holds: a model
+        that keeps its residual in streams takes the block's row by itself and writes it back elsewhere."""
         s, d, at = self.shape, self.device, f"layers.{layer}"
+        inp = self.normed if inp is None else inp
+        out = self.x if out is None else out
         if s.fused_feed:
-            self._linear(kernel, self.normed, f"{at}.mlp.gate_up_proj.weight", self.gate_up, inputs=s.hidden, outputs=2 * s.intermediate)
+            self._linear(kernel, inp, f"{at}.mlp.gate_up_proj.weight", self.gate_up, inputs=s.hidden, outputs=2 * s.intermediate)
             # a row of the one output is the gate, then the up
             self._slice(self.gate_up, self.gate, s.intermediate, 2 * s.intermediate, 0, rows)
             self._slice(self.gate_up, self.up, s.intermediate, 2 * s.intermediate, s.intermediate, rows)
         else:
-            for name, out in (("gate", self.gate), ("up", self.up)):
+            for name, target in (("gate", self.gate), ("up", self.up)):
                 self._linear(
                     kernel,
-                    self.normed,
+                    inp,
                     f"{at}.mlp.{name}_proj.weight",
-                    out,
+                    target,
                     inputs=s.hidden,
                     outputs=s.intermediate,
                     bias=self._bias(f"{at}.mlp.{name}_proj.bias"),
                 )
-        d.dispatch("swiglu", (self.params, self.up, self.gate), {"width": s.intermediate}, x=(s.intermediate + 63) // 64, y=rows)
+        self._swiglu(self.up, self.gate, s.intermediate, rows)
         self._linear(
             kernel,
             self.gate,
             f"{at}.mlp.down_proj.weight",
-            self.x,
+            out,
             inputs=s.intermediate,
             outputs=s.hidden,
             bias=self._bias(f"{at}.mlp.down_proj.bias"),
-            residual=True,
+            residual=onto,
         )
 
-    def _experts(self, layer: int, kernel: str, rows: int) -> None:
+    def _swiglu(self, up: Buffer, gate: Buffer, width: int, rows: int, *, counted: Buffer | None = None) -> None:
+        """silu of the gate by the up, in the gate's buffer, clamped where the model names a limit.
+        A kernel run over slots takes their number from `counted`."""
+        limit = self.shape.limit
+        if limit > 0.0:
+            self.device.dispatch(
+                "swiglu_limit", (self.params if counted is None else counted, up, gate),
+                {"width": width, "limit_bits": float_bits(np.float32(limit))}, x=(width + 63) // 64, y=rows,
+            )
+        else:
+            self.device.dispatch("swiglu", (self.params if counted is None else counted, up, gate), {"width": width}, x=(width + 63) // 64, y=rows)
+
+    def _experts(self, layer: int, kernel: str, rows: int, *, inp: Buffer | None = None, out: Buffer | None = None, onto: bool = True) -> None:
         """The MLP of a layer of a mixture: a row's token goes to the experts its router picks,
-        each under its weight, beside the expert every token goes to, where the model has one."""
+        each under its weight, beside the expert every token goes to, where the model has one.
+        `inp`, `out` and `onto` are as in `_feed`."""
         s, d, at = self.shape, self.device, f"layers.{layer}"
         e = s.experts[layer]
+        inp = self.normed if inp is None else inp
+        out = self.x if out is None else out
         gate_up, down = self._expert_weights[layer] or (None, None)  # none of it under `pages`
-        pages = self._expert_pages[layer]
+        pages = self._staged if self._staged is not None else self._expert_pages[layer]
         slots = rows * e.taken
         counted = self._counted(slots)  # what runs over slots takes their number from its first buffer
-        self._linear(kernel, self.normed, f"{at}.mlp.gate.weight", self.router, inputs=s.hidden, outputs=e.count)
+        self._linear(kernel, inp, f"{at}.mlp.gate.weight", self.router, inputs=s.hidden, outputs=e.count)
         correction = f"{at}.mlp.gate.e_score_correction_bias"
         d.dispatch(
             "route",
@@ -1227,24 +1677,25 @@ class ShaderCausalLM:
             },
             y=rows,
         )
+        self._cut(layer, rows)
         # a slot: its expert's gate and up, what they make, and its expert's down
         if pages is not None:
             # each read from the pages of the expert the slot chose: the gate into the buffer the
             # activation comes out by, and the up into one beside it, with nothing to cut out after
-            for index, (out, part) in enumerate(((self.expert_act, "gate"), (self.expert_up, "up"))):
+            for index, (target, part) in enumerate(((self.expert_act, "gate"), (self.expert_up, "up"))):
                 self._linear(
-                    "linear", self.normed, None, out, inputs=s.hidden, outputs=e.intermediate,
+                    "linear", inp, None, target, inputs=s.hidden, outputs=e.intermediate,
                     pages=pages.as_pages(), table=pages.tables[part], select=1, per_row=e.taken, slots=slots, alongside=index > 0,
                 )
         else:
             self._linear(
-                "linear", self.normed, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
+                "linear", inp, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
                 matrix=gate_up, select=e.intermediate * s.hidden, per_row=e.taken, slots=slots,
             )
             # the gate into the buffer the activation comes out by, the up into one beside it
             for target, skip in ((self.expert_act, 0), (self.expert_up, e.intermediate)):
                 d.dispatch("slice", (counted, self.expert_feed, target), {"width": e.intermediate, "stride": 2 * e.intermediate, "skip": skip}, x=(e.intermediate + 63) // 64, y=slots)
-        d.dispatch("swiglu", (counted, self.expert_up, self.expert_act), {"width": e.intermediate}, x=(e.intermediate + 63) // 64, y=slots)
+        self._swiglu(self.expert_up, self.expert_act, e.intermediate, slots, counted=counted)
         # each slot's activation is a row of x of its own, read by its own expert: so a row has
         # one slot, and the rows are the slots
         if pages is not None:
@@ -1258,23 +1709,23 @@ class ShaderCausalLM:
                 matrix=down, select=s.hidden * e.intermediate // 2, per_row=1, slots=slots, params=counted,
             )
         # the expert every token goes to
-        flags = 0
+        flags = 0 if onto else 4
         shared = _shared(at, self._names) if e.shared else None
         if e.shared:
-            for name, out in (("gate", self.gate), ("up", self.up)):
+            for name, target in (("gate", self.gate), ("up", self.up)):
                 self._linear(
-                    kernel, self.normed, f"{shared}.{name}_proj.weight", out, inputs=s.hidden, outputs=e.shared,
+                    kernel, inp, f"{shared}.{name}_proj.weight", target, inputs=s.hidden, outputs=e.shared,
                     bias=self._bias(f"{shared}.{name}_proj.bias"),
                 )
-            d.dispatch("swiglu", (self.params, self.up, self.gate), {"width": e.shared}, x=(e.shared + 63) // 64, y=rows)
+            self._swiglu(self.up, self.gate, e.shared, rows)
             self._linear(kernel, self.gate, f"{shared}.down_proj.weight", self.shared_out, inputs=e.shared, outputs=s.hidden, bias=self._bias(f"{shared}.down_proj.bias"))
             flags |= 1
             if e.gated:
-                self._linear(kernel, self.normed, f"{at}.mlp.shared_expert_gate.weight", self.shared_logit, inputs=s.hidden, outputs=1)
+                self._linear(kernel, inp, f"{at}.mlp.shared_expert_gate.weight", self.shared_logit, inputs=s.hidden, outputs=1)
                 flags |= 2
         d.dispatch(
             "moe_sum",
-            (self.params, self.expert_out, self.routing, self.shared_out, self.shared_logit, self.x),
+            (self.params, self.expert_out, self.routing, self.shared_out, self.shared_logit, out),
             {"hidden": s.hidden, "taken": e.taken, "flags": flags},
             x=(s.hidden + 63) // 64,
             y=rows,
@@ -1303,10 +1754,16 @@ class ShaderCausalLM:
             )
         else:
             d.dispatch("embed", (self.params, self.tokens, embedding.binding(), self.x), {"hidden": s.hidden}, x=rows)
+        if s.glm5 is not None:
+            # a residual in several streams begins with the embedding's row in each of them
+            d.dispatch("hc_spread", (self.params, self.x, self.streams), {"hidden": s.hidden, "count": s.streams}, x=(s.hidden + 63) // 64, y=rows)
         kernel = "linear16" if wide else "linear"
         for layer in range(s.layers):
             self._layer(layer, kernel, rows)
         if head:
+            if s.glm5 is not None:
+                # and ends in the mean of its streams
+                d.dispatch("hc_head", (self.params, self.streams, self.x), {"hidden": s.hidden, "count": s.streams}, x=(s.hidden + 63) // 64, y=rows)
             self._norm(self._norm_name, self.x, self.normed, rows=rows)
             self._linear(kernel, self.normed, "lm_head.weight", self._logits, inputs=s.hidden, outputs=s.vocab, bias=self._bias("lm_head.bias"))
         if sample is not None:
@@ -1319,8 +1776,7 @@ class ShaderCausalLM:
         if self._sample == settings:
             return
         self._sample = settings
-        self._record(
-            DECODE,
+        self._decode = dict(
             wide=False,
             head=True,
             sample={
@@ -1331,8 +1787,19 @@ class ShaderCausalLM:
             },
             rows=1,
         )
+        if self._staged is None:
+            self._record(DECODE, **self._decode)
 
     # Running
+
+    def _run(self, slot: int, *, wide: bool, head: bool, sample: dict[str, int] | None, rows: int) -> None:
+        """Run a batch: the one recorded in `slot`, where the residency records once; or, under
+        ``stream``, recorded again as it runs, since the experts a step reads are those its rows
+        choose as it goes."""
+        if self._staged is None:
+            self.device.replay(slot)
+        else:
+            self._record(slot, wide=wide, head=head, sample=sample, rows=rows)
 
     def reset(self) -> None:
         """Before a prompt: position 0, no rows, the step counter the sampler is seeded by, and
@@ -1342,6 +1809,9 @@ class ShaderCausalLM:
         for held in (self.conv_state, self.delta_state):
             if held is not None:
                 held.write(np.zeros(held.size // 4, np.float32))
+        for block in getattr(self, "_attention", ()):
+            if block is not None:
+                block.reset()
 
     def _place(self, position: int, chunk: Sequence[int], length: int) -> None:
         """Put a chunk of a prompt of `length` tokens before the batch: its first position, its
@@ -1367,7 +1837,7 @@ class ShaderCausalLM:
         for at in range(0, len(tokens), ROWS):
             chunk = tokens[at : at + ROWS]
             self._place(at, chunk, len(tokens))
-            self.device.replay(SCORE)
+            self._run(SCORE, wide=True, head=True, sample=None, rows=ROWS)
             rows.append(self._logits.read(np.empty((len(chunk), self.shape.vocab), np.float32)))
         return rows[0] if len(rows) == 1 else np.concatenate(rows)
 
@@ -1399,13 +1869,13 @@ class ShaderCausalLM:
         at = 0
         for chunk in prompt_chunks(tokens):
             self._place(at, chunk, len(tokens))
-            self.device.replay(PREFILL)
+            self._run(PREFILL, wide=True, head=False, sample=None, rows=ROWS)
             at += len(chunk)
         self._place(len(tokens) - 1, tokens[-1:], len(tokens))
         stopping = {int(t) for t in stop}
         one = np.empty(1, np.uint32)
         for _ in range(min(int(max_new_tokens), room)):
-            self.device.replay(DECODE)
+            self._run(DECODE, **self._decode)
             token = int(self.tokens.read(one)[0])
             tokens.append(token)
             if token in stopping:
@@ -1443,14 +1913,19 @@ class ShaderCausalLM:
             if t.pages is not None and isinstance(t.pages.levels, Buffer)
         }
         experts = [p for p in self._expert_pages if p is not None]
-        return (
-            held
-            + sum(buffer.size for buffer in levels.values())
+        held += (
+            sum(buffer.size for buffer in levels.values())
             + sum(gate_up.size + down.size for gate_up, down in (w for w in self._expert_weights if w is not None))
             + sum(p.levels.size + sum(t.size for t in p.tables.values()) for p in experts)
         )
+        if self._staged is not None:
+            held += self._staging.size + self._stream_levels.size + sum(t.size for t in self._staged.tables.values())
+        return held
 
     def close(self) -> None:
+        if self._stream_pool is not None:
+            self._stream_pool.shutdown(wait=True)
+            self._stream_pool = None
         self.reader.close()
         device, self._own_device = self.device if self._own_device else None, False
         if device is not None:

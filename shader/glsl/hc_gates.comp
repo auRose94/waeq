@@ -1,0 +1,84 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// The gates of a hyper-connection, from what its function made of the normalised streams (GLM-5.3
+// keeps its residual in several streams, and every block collapses them to one row and writes
+// its own back into each): what each stream gives the block (pre), what the block gives each
+// stream back (post), and how the streams are mixed among themselves (comb), a matrix kept near
+// doubly stochastic by Sinkhorn's steps. A thread takes a row: all of it is a few dozen numbers.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Made { float values[]; } made;  // [rows][(2 + streams) * streams]: the function's output
+layout(std430, binding = 2) readonly buffer Base { uint words[]; } base;  // float16, (2 + streams) * streams: what the function adds
+layout(std430, binding = 3) readonly buffer Scale { uint words[]; } scale;  // float16, three: what each of the three is multiplied by
+layout(std430, binding = 4) buffer Pre { float values[]; } pre;  // [rows][streams]
+layout(std430, binding = 5) buffer Post { float values[]; } post;  // [rows][streams]
+layout(std430, binding = 6) buffer Comb { float values[]; } comb;  // [rows][streams][streams]: a row of it what a stream gives
+
+layout(push_constant) uniform Push {
+    uint streams;
+    uint iters;  // the Sinkhorn steps
+    uint eps_bits;  // the hyper-connection's epsilon, as the bits of a float
+};
+
+const uint MOST = 8u;  // the streams a model may keep
+
+void main() {
+    uint m = gl_GlobalInvocationID.x;  // a thread a row
+    if (m >= params.values[1]) return;
+    uint n = streams;
+    uint wide = (2u + n) * n;
+    uint at = m * wide;
+    float eps = uintBitsToFloat(eps_bits);
+    float pre_scale = half_of(scale.words[0u], 0u);
+    float post_scale = half_of(scale.words[0u], 1u);
+    float comb_scale = half_of(scale.words[1u], 0u);
+    for (uint i = 0u; i < n; i++) {
+        float w = made.values[at + i] * pre_scale + half_of(base.words[i >> 1u], i & 1u);
+        pre.values[m * n + i] = 1.0 / (1.0 + exp(-w)) + eps;
+    }
+    for (uint i = 0u; i < n; i++) {
+        uint j = n + i;
+        float w = made.values[at + j] * post_scale + half_of(base.words[j >> 1u], j & 1u);
+        post.values[m * n + i] = 2.0 / (1.0 + exp(-w));
+    }
+    // the mixing: a softmax along each row of the matrix, then an epsilon, then normalised by
+    // what each column adds up to
+    for (uint r = 0u; r < n; r++) {
+        float top = 0.0;
+        for (uint c = 0u; c < n; c++) {
+            uint j = 2u * n + r * n + c;
+            float w = made.values[at + j] * comb_scale + half_of(base.words[j >> 1u], j & 1u);
+            comb.values[m * n * n + r * n + c] = w;
+            top = max(top, w);
+        }
+        float total = 0.0;
+        for (uint c = 0u; c < n; c++) {
+            float w = exp(comb.values[m * n * n + r * n + c] - top);
+            comb.values[m * n * n + r * n + c] = w;
+            total += w;
+        }
+        for (uint c = 0u; c < n; c++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / total + eps;
+    }
+    for (uint c = 0u; c < n; c++) {
+        float total = 0.0;
+        for (uint r = 0u; r < n; r++) total += comb.values[m * n * n + r * n + c];
+        for (uint r = 0u; r < n; r++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / (total + eps);
+    }
+    // the steps that are left: each row to one, then each column
+    for (uint step = 1u; step < iters; step++) {
+        for (uint r = 0u; r < n; r++) {
+            float total = 0.0;
+            for (uint c = 0u; c < n; c++) total += comb.values[m * n * n + r * n + c];
+            for (uint c = 0u; c < n; c++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / (total + eps);
+        }
+        for (uint c = 0u; c < n; c++) {
+            float total = 0.0;
+            for (uint r = 0u; r < n; r++) total += comb.values[m * n * n + r * n + c];
+            for (uint r = 0u; r < n; r++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / (total + eps);
+        }
+    }
+}

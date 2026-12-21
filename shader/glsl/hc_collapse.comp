@@ -1,0 +1,28 @@
+#version 450
+
+// A hyper-connection's collapse: the one row a block reads, each stream under the gate that says
+// what it gives (pre). A workgroup takes a row, 64 coordinates at a time; a stream's row of the
+// buffer is `hidden` floats on from the one before.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Streams { float values[]; } streams;  // [rows][streams][hidden]
+layout(std430, binding = 2) readonly buffer Pre { float values[]; } pre;  // [rows][streams]
+layout(std430, binding = 3) buffer Output { float values[]; } y;  // [rows][hidden]
+
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint count;  // the streams
+};
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (m >= params.values[1]) return;
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= hidden) return;
+    float total = 0.0;
+    for (uint n = 0u; n < count; n++)
+        total += pre.values[m * count + n] * streams.values[(m * count + n) * hidden + c];
+    y.values[m * hidden + c] = total;
+}

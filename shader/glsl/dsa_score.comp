@@ -1,0 +1,53 @@
+#version 450
+
+// The indexer's scores: a row's queries against every pooled key, a head's dot under the scale
+// and a relu, the heads' shares under the row's own weights. One workgroup takes a row and a
+// group: each thread sums the share of the heads it was given, and the shares are added as a
+// tree in a fixed order. The score decides only which positions the attention takes; it never
+// weights them.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Queries { float values[]; } queries;  // [row][heads * dim]
+layout(std430, binding = 2) readonly buffer Pool { float values[]; } pool;  // [group][dim]
+layout(std430, binding = 3) readonly buffer Weights { float values[]; } weights;  // [row][heads]
+layout(std430, binding = 4) buffer Scores { float values[]; } scores;  // [row][g_stride]
+layout(std430, binding = 5) readonly buffer State { uint values[]; } state;  // [0] the cache's count of positions
+
+layout(push_constant) uniform Push {
+    uint heads;  // the indexer's heads
+    uint dim;  // the indexer's head dim
+    uint kpool;  // the tokens of a group
+    uint q_stride;  // floats from one row of queries to the next
+    uint g_stride;  // floats from one row of scores to the next
+    uint scale_bits;  // dim ** -0.5, as the bits of a float
+    uint weight_bits;  // heads ** -0.5, as the bits of a float
+};
+
+shared float s_part[64];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint rows = params.values[1];
+    if (m >= rows || g >= (state.values[0] + rows) / kpool) return;
+    uint tid = gl_LocalInvocationIndex;
+    float scale = uintBitsToFloat(scale_bits);
+    float weight_scale = uintBitsToFloat(weight_bits);
+    float part = 0.0;
+    for (uint h = tid; h < heads; h += 64u) {
+        float dot = 0.0;
+        uint q0 = m * q_stride + h * dim;
+        uint k0 = g * dim;
+        for (uint d = 0u; d < dim; d++) dot += queries.values[q0 + d] * pool.values[k0 + d];
+        part += weights.values[m * heads + h] * weight_scale * max(dot * scale, 0.0);
+    }
+    s_part[tid] = part;
+    for (uint reduce = 32u; reduce > 0u; reduce >>= 1u) {
+        barrier();
+        if (tid < reduce) s_part[tid] += s_part[tid + reduce];
+    }
+    barrier();
+    if (tid == 0u) scores.values[m * g_stride + g] = s_part[0];
+}

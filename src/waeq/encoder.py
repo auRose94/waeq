@@ -208,6 +208,7 @@ def encode_safetensors_model(
     workers: int | None = 1,
     prefetch: bool = True,
     bit_plan: Mapping[str, int] | None = None,
+    payload_to: str | os.PathLike[str] | None = None,
 ) -> EncodeReport:
     """Stream an F16 SafeTensors model into a standalone .waeq equation archive.
 
@@ -240,6 +241,8 @@ def encode_safetensors_model(
         bit_plan: Mixed precision: {tensor name: bits} for matrices to encode at a width
             other than `config.bits`. Each layer of a trajectory keeps its own width in the
             archive, so nothing else changes. See `waeq.bitplan` for planning one.
+        payload_to: A file the payload is written to as it is made, for an archive too large for
+            memory; removed once it is in the archive. None holds it in memory until then.
 
     Returns:
         EncodeReport containing the finalized ModelManifest and per-item metrics.
@@ -265,6 +268,7 @@ def encode_safetensors_model(
         model_config=source.model_config,
         tokenizer_files=tok_files,
         tied_weights=source.tied_weights,
+        payload_to=payload_to,
     )
 
     if use_trajectories:

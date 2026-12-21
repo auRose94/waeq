@@ -65,6 +65,15 @@ SHADERS: dict[str, Shader] = {
     "rmsnorm": Shader("rmsnorm.comp"),
     "rope": Shader("rope.comp"),
     "attention": Shader("attention.comp"),
+    # the sparse attention of a GLM-5.3-Flash layer: the indexer's keys under their LayerNorm,
+    # the pooled keys of its compression groups, its scores and the selection they pick, the
+    # attention over what was picked, and the count of cached positions those read (waeq.shader.glm5_sparse)
+    "dsa_norm": Shader("dsa_norm.comp"),
+    "dsa_pool": Shader("dsa_pool.comp"),
+    "dsa_score": Shader("dsa_score.comp"),
+    "dsa_select": Shader("dsa_select.comp"),
+    "dsa_attend": Shader("dsa_attend.comp"),
+    "dsa_advance": Shader("dsa_advance.comp"),
     "gate": Shader("gate.comp"),
     "swiglu": Shader("swiglu.comp"),
     "route": Shader("route.comp"),
@@ -72,7 +81,19 @@ SHADERS: dict[str, Shader] = {
     "conv": Shader("conv.comp"),
     "delta": Shader("delta.comp"),
     "gnorm": Shader("gnorm.comp"),
+    # GLM-5.3-Flash's linear attention: its convolution over the three matrices' own blocks, its
+    # delta rule under a decay a key channel has, and its output norm under a sigmoid gate
+    "kda_conv": Shader("kda_conv.comp"),
+    "kda_step": Shader("kda_step.comp"),
+    "kda_gnorm": Shader("kda_gnorm.comp"),
     "sample": Shader("sample.comp"),
+    # a residual kept in several streams, a hyper-connection (GLM-5.3's), and the clamped activation
+    "hc_gates": Shader("hc_gates.comp"),
+    "hc_collapse": Shader("hc_collapse.comp"),
+    "hc_write": Shader("hc_write.comp"),
+    "hc_spread": Shader("hc_spread.comp"),
+    "hc_head": Shader("hc_head.comp"),
+    "swiglu_limit": Shader("swiglu_limit.comp"),
 }
 
 

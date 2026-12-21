@@ -68,7 +68,9 @@ rendering device, and gives the same tokens.
 
 `from_waeq(path, residency="weights", max_positions=None, verify_checksum=False)`: the caches
 hold the model's `max_position_embeddings` and at most 4096 positions unless asked for more.
-The residency is one of `weights`, `pages` and `equations`; `benchmarks/bench_shader` takes
+The residency is one of `weights`, `pages`, `equations` and `stream`, the last for a mixture of
+experts too large for the device: all but the experts are held as under `pages`, and a step reads
+each layer's experts its rows chose from the archive as it goes. `benchmarks/bench_shader` takes
 `--residency weights,pages,equations`.
 
 The layers are a family's: an RMSNorm, attention with grouped queries, and a gated MLP with
@@ -96,12 +98,23 @@ shapes and names of its tensors, so that each runs as it is:
   a row at a time in the order they came;
 - the gate on an attention layer's output, as Qwen3.5 has: each head's query matrix makes a gate
   after the head's queries, and the output goes under its sigmoid. And every norm of the family
-  adds one to its gain before it multiplies by it.
+  adds one to its gain before it multiplies by it;
+- a residual kept in four streams, as GLM-5.3-Flash has: every block normalises the streams over
+  the whole of them and puts them through a hyper-connection's function, and what comes out says
+  what each stream gives the block, what the block gives each back, and how the streams are mixed,
+  by a matrix that Sinkhorn's steps keep near doubly stochastic. The streams begin with the
+  embedding's row and end in their mean;
+- GLM-5.3-Flash's two attentions: Kimi's delta attention, a linear attention whose forget gate is
+  a key channel's own, its queries, keys and values through a convolution each and its output
+  under a gated norm; and a latent attention over the positions an indexer picks, its queries
+  through a low rank, one latent a position for the keys and the values, nothing turned by a
+  rotary embedding. Its gated activation is clamped where the config names a limit.
 
 Held to torch in float32 on small models of Llama, Mistral, Qwen2, Qwen3, SmolLM3 and Phi-3, on
 Qwen3-MoE, Qwen2-MoE and GLM's `Glm4Moe` with a dense layer first and in one group or two, on
 Qwen3.5 with its layers in the family's order and the other way round, and as a checkpoint of it
-is released, its text under a vision tower, and on Qwen3.5's mixture, and on the three real
+is released, its text under a vision tower, and on Qwen3.5's mixture, on GLM-5.3-Flash with its
+streams, both its attentions and its mixture, and on the three real
 models above. Flint-1.1's layers are held to a reference written from its modelling
 file, since transformers 5.15 has no Flint to run. The rotary tables of Gemma 3's and Olmo 3's,
 which scale their full-attention layers alone, are transformers' to the bit, though a model of
@@ -134,6 +147,12 @@ of a layer's experts go side by side into one buffer, with a table for each of t
 matrices that says of every expert where its coordinates and its levels begin. Either way a
 token reads only the experts it chose, by a matrix kernel that takes the expert from a slot's
 own choice.
+
+Under `stream` a layer's experts are not held at all, and the rest is as under `pages`: a step is
+recorded again as it runs, ends after each layer's router, and goes on once the experts its rows
+chose are read from the archive into one buffer with room for a chunk's worth of picks, a slot a
+matrix, their levels made in the batch that reads them. A model far larger than the device's
+memory runs so, a token reading only the experts its rows chose.
 
 A decoder step is recorded once as a batch of dispatches and run again for every token: it reads
 its position from a small block of parameters that its last kernel advances, and writes the token
@@ -256,6 +275,11 @@ passed until something larger ran.
   one buffer larger than that measured 295 GB/s on a device whose memory does 235, and one that
   reads the same bytes over again measures its cache, 400 to 700 GB/s from 192 MB: it turns over
   enough copies to fill 3 GiB.
+- **A binding of exactly 2^32 - 1 bytes reads nothing right on RADV.** It says a binding reaches
+  that much of one buffer. A payload of 4.6 GiB bound whole, with every tensor lying within its
+  first 4 GiB, decoded to nothing finite, where the same bytes in a buffer of their own decoded
+  exactly; a range 256 bytes smaller reads right. So the host binds that much and says it through
+  `wq_info`, and what lies past it is bound from nearer, as what lies past 4 GiB always was.
 - **A read that straddles a buffer's end is each device's own to answer.** A bias of an odd
   number of halves was read as a whole 32-bit word, half of it past the end of its buffer: the
   Radeon gave the half that was there, and llvmpipe the whole word as zero, so the last output
@@ -355,7 +379,7 @@ passed until something larger ran.
 ## Tests
 
 ```sh
-PYTHONPATH=src python3 -m pytest tests/test_shader.py tests/test_shader_rope.py tests/test_shader_models.py tests/test_shader_godot.py
+PYTHONPATH=src python3 -m pytest tests/test_shader.py tests/test_shader_rope.py tests/test_shader_models.py tests/test_shader_glm5.py tests/test_shader_glm5_linear.py tests/test_shader_glm5_sparse.py tests/test_shader_glm5_model.py tests/test_shader_godot.py
 ```
 
 They run on every device the host can open and skip themselves where there is none; the CI runs
@@ -372,6 +396,10 @@ slot's pages read through a table of experts and an embedding's rows read from i
 model under `pages` gives the logits and the tokens it gives under `weights`, to the bit. An
 archive that codes its tensors of one dimension in pages too, as `--quantize-1d` keeps them, is
 opened under the three and is torch's, its gains and its biases expanded as under `weights`. A
+mixture under `stream` is torch's too, the device holding none of its experts, and a cut reads
+each layer's chosen and no other. GLM-5.3-Flash's hyper-connection gates, its clamped activation
+and each of its two attentions are held to transformers' own modules, and the whole model to
+transformers' `Glm5NextTextModel` on a tiny checkpoint written as the release names its tensors. A
 buffer's bytes come back as they went in each kind of
 buffer, past what the staging buffer holds at a time. Qwen3.5's kernels are each held to a
 reference in double:

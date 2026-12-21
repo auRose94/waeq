@@ -57,6 +57,11 @@ uint64_t wq_size(WqVk *vk, uint32_t buffer);
 /* The mapping of a host-visible buffer, or NULL for one in device memory. */
 void *wq_map(WqVk *vk, uint32_t buffer);
 
+/* Make bytes the host wrote through a mapping, and not through wq_write, the device's: nothing
+ * where the mapping is coherent, as on an integrated GPU. `offset` and `size` bound what was
+ * written. */
+int wq_flush(WqVk *vk, uint32_t buffer, uint64_t offset, uint64_t size);
+
 /* Copy to and from a buffer. A buffer in device memory goes through a staging copy. A copy
  * lands before any batch recorded after it runs, so a batch being recorded may be written to. */
 int wq_write(WqVk *vk, uint32_t buffer, uint64_t offset, const void *data, uint64_t size);
