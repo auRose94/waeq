@@ -1337,6 +1337,87 @@ def test_a_slot_s_pages_are_the_ones_its_slot_chose(device, rows: int, hidden: i
     np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
 
 
+# the builds of the token's page kernel that ask for their reads before they use them, each held
+# to `linear_pages`, to the bit: the group of AHEAD steps taken in two passes, at four steps deep
+# and at eight. The narrow ones read pages of four bits and 512 alone, as `linear_pages4` does
+VARIANT_KERNELS = [
+    ("linear_pages_ask", False), ("linear_pages_a8", False),
+    ("linear_pages4_ask", True), ("linear_pages4_a8", True),
+]
+
+# the routed experts' gate (inputs 4096, 2048 rows) and their down (inputs 2048, 4096 rows) on
+# pages of four bits and 512, pages of six bits and 128, rows that begin inside a word of
+# coordinates, and the selecting kind: a slot's table, eight experts, two slots a row
+VARIANT_CASES = [
+    (4096, 2048, 4, 512, 1, 0),
+    (2048, 4096, 4, 512, 1, 0),
+    (2048, 512, 6, 128, 1, 0),
+    (260, 200, 4, 512, 1, 0),
+    (66, 130, 6, 128, 1, 0),
+    (4096, 2048, 4, 512, 8, 2),
+    (66, 130, 6, 128, 4, 2),
+]
+
+
+@requires_vulkan
+@pytest.mark.parametrize("inputs, outputs, bits, page_len, count, per_row", VARIANT_CASES)
+def test_a_build_of_the_pages_kernel_is_the_general_kernel_to_the_bit(device, inputs: int, outputs: int, bits: int, page_len: int, count: int, per_row: int):
+    """Every build of the token's page kernel gives what `linear_pages` gives, to the bit: the
+    routed experts' gate and their down (inputs 4096 and 2048, pages of four bits and 512), pages
+    of six bits and 128, rows that begin inside a word of coordinates, and the selecting kind, a
+    slot reading the expert its table chose. The builds for four bits and 512 read pages of that
+    width and size alone, and are held to the general one on the shapes they are built for."""
+    rng = np.random.default_rng(1)
+    select = per_row != 0
+    slots = per_row if select else 1
+    x = rng.standard_normal((1, inputs)).astype(np.float32)
+    bias = (rng.standard_normal(outputs) * 0.1).astype(np.float16)
+    residual = rng.standard_normal((slots, outputs)).astype(np.float32)
+    chosen = rng.integers(0, count, slots).astype(np.uint32)
+    streams, tables, matrices = bytearray(b"\xFF" * 64), [], []
+    all_levels = bytearray(b"\xFF" * 32)
+    for _ in range(count if select else 1):
+        w, stream, levels = _as_pages(rng, outputs, inputs, bits, page_len)
+        streams += bytes(-len(streams) % 8)
+        all_levels += bytes(-len(all_levels) % 8)
+        tables += [len(streams), len(all_levels), bits, page_len.bit_length() - 1]
+        streams += stream
+        all_levels += levels.tobytes()
+        matrices.append(w)
+    matrices = np.stack(matrices)
+    x_b, y0_b, y1_b, chosen_b = [device.buffer(array.nbytes) for array in (x, residual, residual, chosen)]
+    bias_b = device.buffer(-(-bias.nbytes // 4) * 4)
+    pages_b, levels_b, table_b = device.buffer(-(-len(streams) // 4) * 4), device.buffer(len(all_levels)), device.buffer(16 * count)
+    for buffer, array in zip((x_b, y0_b, y1_b, bias_b, chosen_b), (x, residual, residual, bias, chosen)):
+        buffer.write(array)
+    pages_b.write(np.frombuffer(bytes(streams), np.uint8))
+    levels_b.write(np.frombuffer(bytes(all_levels), np.uint8))
+    table_b.write(np.array(tables, np.uint32))
+    params = device.buffer(32)
+    params.write(np.array([0, 1, 0, 0, 0, 0, 0, 0], np.uint32))
+    said = {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 3, "select": 1 if select else 0, "per_row": per_row,
+            "bits": bits, "page_shift": page_len.bit_length() - 1, "idx_at": 64, "levels_at": 32}
+    bound = (params, x_b, pages_b, y0_b, bias_b, chosen_b, levels_b, table_b if select else None)
+    groups = (outputs + WAVE_OUTPUTS - 1) // WAVE_OUTPUTS
+    device.begin()
+    device.dispatch("linear_pages", bound, said, x=groups, y=slots)
+    device.submit()
+    got = y0_b.read(np.empty((slots, outputs), np.float32))
+    if select:
+        want = np.einsum("rk,rok->ro", x.repeat(per_row, axis=0), matrices[chosen].astype(np.float32)) + bias.astype(np.float32) + residual
+    else:
+        want = x[0] @ matrices[0].astype(np.float32).T + bias.astype(np.float32) + residual
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
+    for name, narrow in VARIANT_KERNELS:
+        if narrow and (bits != 4 or page_len != 512):
+            continue  # the builds for four bits and 512 read no other pages
+        y1_b.write(residual)
+        device.begin()
+        device.dispatch(name, bound[:3] + (y1_b,) + bound[4:], said, x=groups, y=slots)
+        device.submit()
+        assert np.array_equal(got, y1_b.read(np.empty((slots, outputs), np.float32))), (name, inputs, outputs, bits, page_len, count, per_row)
+
+
 @requires_vulkan
 def test_a_slot_whose_expert_s_table_says_so_is_left_to_another_dispatch(device) -> None:
     """The top bit of an expert's third word in the table says its pages lie in what another

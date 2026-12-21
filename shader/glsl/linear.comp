@@ -47,6 +47,11 @@
 // from the levels of its page: what is multiplied is the word it would have read. The steps of a
 // row that fill no whole group of AHEAD are taken one at a time, and a step the row does not have
 // is not read at all: a coordinate of zero is a page's lowest level and not a zero weight.
+//
+// A build of the token kernel may ask for more before it uses any of it. With ASK, the group of
+// AHEAD steps is taken in two passes: the coordinates, the x, and both level words of every pair
+// of the group asked first, then used in the order the kernel used them, which adds what it
+// added, to the bit. AHEAD is the build's word for how many steps that group has.
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows of x
 layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
@@ -249,7 +254,9 @@ layout(local_size_x = 64) in;
 
 const uint WAVE_OUTPUTS = 4u;  // the outputs a wave takes
 const uint V = 8u;             // the weights a lane reads a step
-const uint AHEAD = 4u;         // the steps of a lane's reads asked for before the first is used
+#ifndef AHEAD
+#define AHEAD 4  // the steps of a lane's reads asked for before the first is used
+#endif
 const uint LANES = 64u / WAVE_OUTPUTS;  // the lanes that read one output
 const uint STEP = LANES * V;   // the inputs the wave covers a step
 
@@ -260,7 +267,20 @@ float pair(uint word, uint x0, uint k) {
     return dot(unpackHalf2x16(word), vec2(x.values[x0 + k], x.values[x0 + k + 1u]));
 }
 
+#ifdef PAGES
+// The word a pair of weights makes, from the two level words its coordinates choose: the halves
+// of their levels, as `pair_word` makes it of a page, the reads of it already made.
+uint pair_of_words(uint w0, uint c0, uint w1, uint c1) {
+    return ((w0 >> (16u * (c0 & 1u))) & 0xFFFFu) | (((w1 >> (16u * (c1 & 1u))) & 0xFFFFu) << 16u);
+}
+#endif
+
 #if defined(PAGES) && defined(P_BITS)
+// A pair's two coordinates out of the one word they fill, by shifts of constants.
+#define STEP_COORDS(window, p) \
+    uint c0 = (window.x >> (8u * (p))) & 15u; \
+    uint c1 = (window.x >> (8u * (p) + 4u)) & 15u;
+
 // A lane's eight weights over pages built for four bits a coordinate: the pair `p`'s two
 // coordinates are shifts by constants of the one word `held` is, and no window is moved on. The
 // page is a pair's own, as in the general kernel: where a row begins inside a word of
@@ -268,13 +288,18 @@ float pair(uint word, uint x0, uint k) {
 // kernel's to the bit.
 void add_pairs(inout float acc, uvec2 held, uint f, uint x0, uint k) {
     for (uint p = 0u; p < V / 2u; p++) {
-        uint c0 = (held.x >> (8u * p)) & 15u;
-        uint c1 = (held.x >> (8u * p + 4u)) & 15u;
+        STEP_COORDS(held, p)
         acc += pair(pair_word((f + 2u * p) >> p_shift, c0, c1), x0, k + 2u * p);
     }
 }
 #else
 #ifdef PAGES
+// The next two coordinates of a lane's step, out of the window `stream` opened, moved on by
+// `take` as they are taken.
+#define STEP_COORDS(window, p) \
+    uint c0 = take(window); \
+    uint c1 = take(window);
+
 // A lane's eight weights over pages, four pairs added as the float16 kernel adds its four: from
 // the coordinates in `held`, the step at `f` in the tensor.
 void add_pairs(inout float acc, inout uvec2 held, uint f, uint x0, uint k) {
@@ -284,6 +309,12 @@ void add_pairs(inout float acc, inout uvec2 held, uint f, uint x0, uint k) {
     }
 }
 #endif
+#endif
+
+#ifdef PAGES
+// One step of a row over pages, added to `acc`: from the coordinates in `window`, the step at
+// `f` in the tensor.
+#define USE_STEP(window, f, k) add_pairs(acc, window, f, x0, k);
 #endif
 
 void main() {
@@ -312,19 +343,52 @@ void main() {
         read_pages(m);
         uint row = n * inputs;  // where the row begins among the tensor's weights
         uint full = steps / AHEAD * AHEAD;
+#ifdef ASK
+        // ask, then use: the coordinates, the x, and both words of every pair of the group, all
+        // asked before the first of them is used; then used in the order the kernel used them,
+        // which adds what it added, to the bit
+        for (uint s = 0u; s < full; s += AHEAD) {
+            uvec2 held[AHEAD];
+            float xs[AHEAD][V];  // the x of each step, the weights are multiplied by
+            uint asked[AHEAD][V];  // a pair's two level words, one the low half, one the high
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint k = (s + i) * STEP + l * V;
+                uint f = row + k;
+                held[i] = step_of(f);
+                for (uint j = 0u; j < V; j++) xs[i][j] = x.values[x0 + k + j];
+                uvec2 window = held[i];
+                for (uint p = 0u; p < V / 2u; p++) {
+                    STEP_COORDS(window, p)
+                    uint page = (f + 2u * p) >> p_shift;
+                    asked[i][2u * p] = levels.words[p_levels + (page << (p_bits - 1u)) + (c0 >> 1u)];
+                    asked[i][2u * p + 1u] = levels.words[p_levels + (page << (p_bits - 1u)) + (c1 >> 1u)];
+                }
+            }
+            for (uint i = 0u; i < AHEAD; i++) {
+                uint k = (s + i) * STEP + l * V;
+                uint f = row + k;
+                uvec2 window = held[i];
+                for (uint p = 0u; p < V / 2u; p++) {
+                    STEP_COORDS(window, p)
+                    acc += dot(unpackHalf2x16(pair_of_words(asked[i][2u * p], c0, asked[i][2u * p + 1u], c1)), vec2(xs[i][2u * p], xs[i][2u * p + 1u]));
+                }
+            }
+        }
+#else
         for (uint s = 0u; s < full; s += AHEAD) {
             uvec2 held[AHEAD];
             for (uint i = 0u; i < AHEAD; i++) held[i] = step_of(row + (s + i) * STEP + l * V);
             for (uint i = 0u; i < AHEAD; i++) {
                 uint k = (s + i) * STEP + l * V;
-                add_pairs(acc, held[i], row + k, x0, k);
+                USE_STEP(held[i], row + k, k)
             }
         }
+#endif
         // the last whole steps, fewer than AHEAD of them: one at a time
         for (uint s = full; s < steps; s++) {
             uint k = s * STEP + l * V;
             uvec2 held = step_of(row + k);
-            add_pairs(acc, held, row + k, x0, k);
+            USE_STEP(held, row + k, k)
         }
 #else
         for (uint s = 0u; s < steps; s += AHEAD) {
