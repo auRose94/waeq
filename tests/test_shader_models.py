@@ -51,7 +51,7 @@ from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.shader.decode import PageData, read_as_pages
-from waeq.shader.model import ROWS, Delta, Experts, ShaderCausalLM, chosen_experts, placed, read_into, read_shape
+from waeq.shader.model import ROWS, Delta, Experts, Kept, Room, ShaderCausalLM, chosen_experts, placed, read_into, read_shape
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
 
@@ -776,6 +776,40 @@ def test_the_experts_a_step_s_rows_chose_are_read_once_each_in_order():
         chosen_experts(np.array([[-1, 0]]), 4)
 
 
+def test_what_a_layer_keeps_of_its_experts_from_step_to_step():
+    """`Kept.plan`: an expert the layer keeps is read by nothing; one it does not keep is read into
+    a kept room, a free one first and then that of the least recently chosen expert the cut does not
+    hold itself; a cut that chooses more than half the layer's rooms could spare keeps what the
+    layer has and puts nothing out, and every expert it chose goes to a room of the step's own.
+    A layer's kept experts are its own."""
+    kept = Kept([1, 2], size=4)
+    # two read into free rooms, in the order of the cut
+    assert kept.plan(1, [3, 1], rooms=6) == [Room(3, 0, True, True), Room(1, 1, True, True)]
+    assert kept.held[1] == [3, 1] and kept.slots[1] == [3, 1, None, None]
+    # both kept: read by nothing, and now the more recently chosen
+    assert kept.plan(1, [1, 3], rooms=6) == [Room(1, 1, True, False), Room(3, 0, True, False)]
+    assert kept.held[1] == [1, 3]
+    # three chosen that are not kept, more than the layer could spare: rooms of the step's own, and nothing put out
+    assert kept.plan(1, [0, 2, 5], rooms=6) == [Room(0, 0, False, True), Room(2, 1, False, True), Room(5, 2, False, True)]
+    assert kept.held[1] == [1, 3] and kept.slots[1] == [3, 1, None, None]
+    # the last free rooms
+    assert kept.plan(1, [0], rooms=6) == [Room(0, 2, True, True)]
+    assert kept.plan(1, [7], rooms=6) == [Room(7, 3, True, True)]
+    assert kept.held[1] == [1, 3, 0, 7] and kept.slots[1] == [3, 1, 0, 7]
+    # the layer is full: the one chosen first of those the cut does not hold, 1, gives up its room
+    assert kept.plan(1, [7, 9], rooms=6) == [Room(7, 3, True, False), Room(9, 1, True, True)]
+    assert kept.held[1] == [3, 0, 7, 9] and kept.slots[1] == [3, 9, 0, 7]
+    # every kept room held by an expert of the cut: the one more goes to a room of the step's own
+    assert kept.plan(1, [9, 0, 7, 3, 5], rooms=6) == [
+        Room(9, 1, True, False), Room(0, 2, True, False), Room(7, 3, True, False), Room(3, 0, True, False), Room(5, 0, False, True)
+    ]
+    assert kept.held[1] == [9, 0, 7, 3] and kept.slots[1] == [3, 9, 0, 7]
+    # another layer keeps its own
+    assert kept.plan(2, [8], rooms=6) == [Room(8, 0, True, True)] and kept.held[1] == [9, 0, 7, 3] and kept.slots[2] == [8, None, None, None]
+    with pytest.raises(ValueError, match="keep 0 experts"):
+        Kept([1], size=0)
+
+
 def test_a_tensor_s_page_data_moves_by_one_step():
     """`placed` moves every array of a tensor by the same bytes and leaves the rest of its page data."""
     data = PageData("spline_quantile", (8, 8), {"bits": 4}, {"x_knots": 1000, "packed_idx": 1100, "y_knots": 1200}, None, {"packed_idx": 256}, {"packed_idx": (256,)}, "a")
@@ -840,3 +874,131 @@ def test_under_stream_the_device_holds_no_expert_and_a_step_reads_what_its_rows_
         lm.generate([2, 3], 4)
         assert cuts[3:] == [(1, e.taken)] * 15  # the last prompt token's chunk, then four steps; a row's taken, each
         assert len(reads) == reads_an_expert * sum(n for _, n in cuts)
+
+
+@requires_vulkan
+@pytest.mark.parametrize("name, reads_an_expert", [("glm4_moe", 3), ("glm4_moe_tensor_an_entry", 1)])
+def test_under_stream_a_layer_keeps_the_experts_it_chose_before_and_reads_them_by_nothing(device, mixtures, glm4_moe_tensor_an_entry, monkeypatch, name, reads_an_expert):
+    """Under `stream` with `kept`: a cut reads the experts its rows chose that the layer does not
+    keep, into a kept room; one it keeps costs no read. What the steps read is what their plans
+    say, an expert at most once while the layer keeps it; the tokens are torch's greedy ones all
+    the same, from rooms the layer kept as from rooms of a step's own, which come after every
+    layer's kept ones in the buffer."""
+    import waeq.shader.model as module
+
+    tiny = mixtures[name] if name in mixtures else glm4_moe_tensor_an_entry
+    logits, greedy = _reference(tiny)
+    prompt, want = PROMPTS[2], logits[2]  # seven rows, one chunk
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream", kept=4) as lm:
+        e = lm.shape.experts[1]
+        layers = sum(experts is not None for experts in lm.shape.experts)
+        assert lm._kept is not None and lm._kept.size == 4 and lm._kept_total == 4 * layers
+        assert lm._staging.size == (lm._kept_total + lm._rooms) * (lm._room_bytes + lm._parts_bytes)  # a block: its rooms, then their levels
+        plans: list[tuple[int, list[int], list[Room]]] = []
+        reads: list[int] = []  # the reads of the archive since, a matrix each
+        into, span_of, plan = module.read_into, WaeqReader.read_span, lm._kept.plan
+
+        def planning(layer, chosen, rooms):
+            made = plan(layer, chosen, rooms)
+            plans.append((layer, list(chosen), made))
+            return made
+
+        def read(target, fd, offset):
+            reads.append(offset)
+            return into(target, fd, offset)
+
+        def reading(self, first, size):
+            reads.append(first)
+            return span_of(self, first, size)
+
+        monkeypatch.setattr(lm._kept, "plan", planning)
+        monkeypatch.setattr(module, "read_into", read)
+        monkeypatch.setattr(WaeqReader, "read_span", reading)
+        np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+        reads.clear()
+        first = len(plans)
+        assert lm.generate([2, 3], 4) == [2, 3, *greedy[1][:4]]
+        # the last prompt token's chunk, then four steps; a cut a layer with experts
+        steps = plans[first:]
+        assert len(steps) == 5 * layers
+        # a room apiece, the kept ones among the layer's and the others among the step's own, in their order
+        for layer, chosen, made in steps:
+            assert [room.expert for room in made] == chosen and len({room.at for room in made if room.kept}) == sum(room.kept for room in made)
+            assert sorted(room.at for room in made if not room.kept) == list(range(sum(not room.kept for room in made)))
+            assert all(room.at < 4 for room in made if room.kept)
+        # an expert is not read again while the layer keeps it, from the prompt's cuts on
+        for layer in {layer for layer, _, _ in plans}:
+            kept: set[int] = set()
+            for here, _, made in (step for step in plans if step[0] == layer):
+                for room in made:
+                    assert room.read == (room.expert not in kept)
+                    kept.add(room.expert) if room.kept else None
+        assert len(reads) == reads_an_expert * sum(room.read for _, _, made in steps for room in made)
+        assert any(not room.read for _, _, made in steps for room in made)  # the tokens chose experts a cut before had kept
+    with pytest.raises(ValueError, match="under stream, not under 'weights'"):
+        ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="weights", kept=4)
+
+
+@requires_vulkan
+def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_it_reads(device, tmp_path, monkeypatch) -> None:
+    """Under `stream` with fewer kept rooms than a layer has experts, the cuts driven by hand with
+    the experts named: an expert the layer does not keep is read into a kept room, a free one first
+    and then that of the least recently chosen the cut does not hold; a kept room holds the
+    archive's bytes of the expert the layer says it keeps, whoever was there before; and the model
+    goes on from there, its tokens torch's greedy ones."""
+    import waeq.shader.model as module
+
+    tiny = _encode(tmp_path, Glm4MoeConfig(**{**GLM, "n_routed_experts": 8}), make=_unstacked)
+    _, greedy = _reference(tiny)
+    layer = 1
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream", kept=2) as lm:
+        kept, e = lm._kept, lm.shape.experts[layer]
+        assert kept is not None and kept.size == 2 < e.count and kept.held[layer] == []
+        plans: list[list[Room]] = []
+        plan = kept.plan
+
+        def planning(at: int, chosen, rooms: int) -> list[Room]:
+            plans.append(plan(at, chosen, rooms))
+            return plans[-1]
+
+        monkeypatch.setattr(kept, "plan", planning)
+        view, room = lm._staging.view(), lm._room_bytes
+        base = lm._kept_staged[layer].coords[1]
+
+        def cut(*experts: int) -> list[Room]:
+            """A cut of one row that chose `experts`, by hand: what the router would have written is written for it."""
+            params = lm.params.read(np.empty(8, np.uint32))
+            params[1] = 1
+            lm.params.write(params)
+            picks = np.zeros((1, e.taken), np.uint32)
+            picks[0, : len(experts)] = experts
+            picks[0, len(experts) :] = experts[-1]  # a row gives its taken picks: the last named again, which is one choice
+            lm.chosen.write(picks)
+            lm._cut(layer, 1)
+            return plans[-1]
+
+        def holds() -> None:
+            """Every room the layer keeps holds the archive's bytes of its expert."""
+            for expert in kept.held[layer]:
+                first, size, _ = lm._expert_layout(layer, expert)[0][0]
+                at = base + kept.slots[layer].index(expert) * room
+                assert bytes(view[at : at + size]) == lm.reader.read_span(first, size), (expert, kept.held[layer], kept.slots[layer])
+
+        lm.device.begin(module.STREAM)  # a cut ends the batch being recorded and begins one
+        assert cut(0) == [Room(0, 0, True, True)] and kept.held[layer] == [0]  # a free room
+        holds()
+        assert cut(1) == [Room(1, 1, True, True)] and kept.held[layer] == [0, 1]  # the other free room
+        holds()
+        assert cut(1, 0) == [Room(1, 1, True, False), Room(0, 0, True, False)]  # both kept: read by nothing
+        assert kept.held[layer] == [1, 0]
+        holds()
+        assert cut(1, 2) == [Room(1, 1, True, False), Room(2, 0, True, True)]  # the layer is full: 0, chosen before 1, gives up its room
+        assert kept.held[layer] == [1, 2] and kept.slots[layer] == [2, 1]
+        holds()
+        assert cut(3, 4) == [Room(3, 0, False, True), Room(4, 1, False, True)]  # more than the layer could spare: rooms of the step's own
+        assert kept.held[layer] == [1, 2] and kept.slots[layer] == [2, 1]
+        holds()
+        lm.device.submit()
+        assert lm.generate(PROMPTS[2], NEW_TOKENS) == [*PROMPTS[2], *greedy[2]]
+
+

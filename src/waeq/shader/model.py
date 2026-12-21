@@ -110,6 +110,64 @@ def placed(data: PageData, by: int) -> PageData:
     return replace(data, arrays={name: at + by for name, at in data.arrays.items()})
 
 
+@dataclass(frozen=True)
+class Room:
+    """Where a cut puts an expert its rows chose: the expert, the room it lies in, counted among
+    the layer's kept ones or among the step's own; whether the layer keeps that room after the
+    step, and whether the archive is read into it."""
+
+    expert: int
+    at: int
+    kept: bool
+    read: bool
+
+
+class Kept:
+    """The experts each layer keeps on the device from step to step, a layer's own apart from the
+    others', the least recently chosen the first out.
+
+    A chosen expert that is kept is read by nothing: its pages lie where the step that read them
+    put them, with the levels made then. One that is not kept is read into a kept room that is
+    free, or into that of the least recently chosen expert the cut does not itself hold. A cut
+    that chooses more than the layer could spare, as the rows of a prompt do between them, keeps
+    what the layer has and puts nothing out: every expert it chooses that is not kept goes to a
+    room of the step's own, read and left behind. So goes one that finds every kept room held by
+    an expert of the same cut.
+    """
+
+    def __init__(self, layers: Iterable[int], size: int) -> None:
+        if int(size) < 1:
+            raise ValueError(f"a layer would keep {size} experts, and none")
+        self.size = int(size)
+        self.held: dict[int, list[int]] = {layer: [] for layer in layers}  # a layer's kept experts, the least recently chosen first
+        self.slots: dict[int, list[int | None]] = {layer: [None] * self.size for layer in self.held}  # the expert in each of a layer's kept rooms
+
+    def plan(self, layer: int, chosen: Sequence[int], rooms: int) -> list[Room]:
+        """A room for each expert of `chosen`, in their order, and the layer's kept ones as they
+        stand after the cut. `rooms` is how many rooms of the step's own there are."""
+        held, slots = self.held[layer], self.slots[layer]
+        missing = [expert for expert in chosen if expert not in held]
+        # the kept rooms the cut may read into: the free ones, then those of the least recently chosen it does not hold itself
+        filling = [at for at, expert in enumerate(slots) if expert is None]
+        filling += [slots.index(expert) for expert in held if expert not in chosen][: max(0, len(missing) - len(filling))]
+        if 2 * len(missing) > self.size:
+            filling = []  # more than the layer could spare: nothing kept, nothing put out
+        plan: list[Room] = []
+        spare = iter(range(rooms))
+        for expert in chosen:
+            if expert in held:
+                plan.append(Room(expert, slots.index(expert), True, False))
+            elif filling:
+                plan.append(Room(expert, filling.pop(0), True, True))
+            else:
+                plan.append(Room(expert, next(spare), False, True))
+        read_into = {room.at: room.expert for room in plan if room.kept and room.read}
+        self.slots[layer] = [read_into.get(at, expert) for at, expert in enumerate(slots)]
+        # what stands after the cut: those kept and not chosen, in their order, then this cut's own in theirs
+        self.held[layer] = [expert for expert in held if expert not in chosen and expert in self.slots[layer]] + [room.expert for room in plan if room.kept]
+        return plan
+
+
 def read_into(target: memoryview, fd: int, offset: int) -> None:
     """A file's bytes into `target` from its byte `offset`, with no copy on the host's side: a
     positional read, which leaves the file offset alone, so threads share the file."""
@@ -252,7 +310,7 @@ class _ExpertPages:
     """
 
     coords: Buffer | tuple[Buffer, int]
-    levels: Buffer
+    levels: Buffer | tuple[Buffer, int]
     tables: dict[str, Buffer]  # the end of a matrix's name (`gate_proj`) to its table
 
     def as_pages(self) -> Pages:
@@ -674,9 +732,18 @@ class ShaderCausalLM:
         *,
         residency: str = "weights",
         max_positions: int | None = None,
+        kept: int = 0,
     ) -> None:
         if residency not in RESIDENCIES:
             raise ValueError(f"residency is one of {RESIDENCIES}, not {residency!r}")
+        if int(kept) < 0:
+            raise ValueError(f"a layer would keep {kept} experts, and no negative number of them")
+        if int(kept) and residency != "stream":
+            raise ValueError(f"a layer keeps experts from step to step under stream, not under {residency!r}")
+        self.kept = int(kept)
+        self._kept: Kept | None = None
+        self._kept_of: dict[int, int] = {}
+        self._kept_total = 0
         self.reader = reader
         self.device = device
         self.residency = residency
@@ -716,9 +783,10 @@ class ShaderCausalLM:
         self._staged: _ExpertPages | None = None
         self._staging: Buffer | None = None
         self._staging_view: memoryview | None = None
-        self._stream_levels: Buffer | None = None
+        self._kept_staged: dict[int, _ExpertPages] = {}
+        self._cut_groups: list[_ExpertPages] = []
         self._stream_pool: ThreadPoolExecutor | None = None
-        self._room_bytes = self._rooms = self._level_bytes = 0
+        self._room_bytes = self._rooms = self._level_bytes = self._parts_bytes = self._own = 0
         # the linear-attention layers, and the place each one's states have, which the load needs
         # to tell what a layer is made of
         self._linear_at = [None] * s.layers
@@ -1171,7 +1239,8 @@ class ShaderCausalLM:
         pages, made as the batch that reads them is recorded; and a table a matrix, saying of
         every expert where its own begin. One of each for the whole model: a layer's experts are
         read, used and left behind before the next layer's router has said which of its own to
-        read. A room for every pick of a chunk's rows, so no chunk wants more than there are."""
+        read. A room for every pick of a chunk's rows, so no chunk wants more than there are.
+        Where a layer keeps experts (`kept`), its kept rooms are a block of their own."""
         layers = [layer for layer, e in enumerate(self.shape.experts) if e is not None]
         taken = max(self.shape.experts[layer].taken for layer in layers)
         count = max(self.shape.experts[layer].count for layer in layers)
@@ -1184,18 +1253,39 @@ class ShaderCausalLM:
         self._room_bytes = room
         self._level_bytes = (levels + 255) // 256 * 256
         self._rooms = ROWS * taken
-        self._staging = self.device.buffer(self._rooms * self._room_bytes)
+        self._kept = Kept(layers, self.kept) if self.kept else None
+        self._room_bytes = room
+        self._level_bytes = (levels + 255) // 256 * 256
+        self._parts_bytes = len(PARTS) * self._level_bytes  # the levels of all an expert's matrices
+        self._rooms = ROWS * taken
+        self._kept = Kept(layers, self.kept) if self.kept else None
+        self._kept_total = len(layers) * self.kept
+
+        # A block of rooms is their pages, then the levels of them all: the matrix kernels are bound
+        # at its byte, and a table says of an expert where its pages begin from there, so a block is
+        # what a binding reaches, 4 GiB. A layer's kept rooms are a block, a layer's after the one
+        # before's, and the rooms of a step's own come after every layer's.
+        kept_block = self.kept * (self._room_bytes + self._parts_bytes)
+        self._kept_of = {layer: index * kept_block for index, layer in enumerate(layers)}
+        self._own = len(layers) * kept_block
+        self._staging = self.device.buffer(self._own + self._rooms * (self._room_bytes + self._parts_bytes))
         self._staging_view = self._staging.view()
-        self._stream_levels = self.device.buffer(self._rooms * len(PARTS) * self._level_bytes)
-        self._staged = _ExpertPages((self._staging, 0), self._stream_levels, {part: self.device.buffer(16 * count) for part in PARTS})
+
+        def block(at: int, rooms: int) -> _ExpertPages:
+            return _ExpertPages((self._staging, at), (self._staging, at + rooms * self._room_bytes), {part: self.device.buffer(16 * count) for part in PARTS})
+
+        self._staged = block(self._own, self._rooms)
+        self._kept_staged = {layer: block(at, self.kept) for layer, at in self._kept_of.items()}
+        self._cut_groups = [self._staged]
         self._stream_pool = ThreadPoolExecutor(max_workers=min(8, self._rooms))
 
     def _cut(self, layer: int, rows: int) -> None:
         """After a layer's router chose and before its experts are read. Where the residency
         records once, the batch goes on as it was. Under ``stream`` the batch ends here and is
         run; the experts the rows chose are read from the archive into their rooms, a thread a
-        read; and a batch goes on from here, in which the levels of their pages are made before
-        the matrices read them, and the tables say of every expert where its pages begin."""
+        read, but those a layer keeps, which lie where the step that read them put them; and a
+        batch goes on from here, in which the levels of the pages read are made before the
+        matrices read them, and the tables say of every expert where its pages begin."""
         if self._staged is None:
             return
         e = self.shape.experts[layer]
@@ -1208,12 +1298,16 @@ class ShaderCausalLM:
         if not chosen:
             return
         view, room, base = self._staging_view, self._room_bytes, self.reader.payload_start
+        plan = self._kept.plan(layer, chosen, self._rooms) if self._kept is not None else [Room(expert, at, False, True) for at, expert in enumerate(chosen)]
         reads: list[tuple[int, int, int]] = []  # a read: the byte in the archive, the bytes, the byte of the staging it goes to
-        layouts: list[dict[str, int]] = []
-        for place, expert in enumerate(chosen):
-            expert_reads, where, _ = self._expert_layout(layer, expert)
-            layouts.append(where)
-            reads += [(first, size, place * room + at) for first, size, at in expert_reads]
+        # an expert chosen: the block its room is in, its room among the block's, where its matrices lie in it, and whether read
+        placed_: dict[int, tuple[_ExpertPages, int, dict[str, int], bool]] = {}
+        for place in plan:
+            block = self._kept_staged[layer] if place.kept else self._staged
+            expert_reads, where, _ = self._expert_layout(layer, place.expert)
+            placed_[place.expert] = (block, place.at, where, place.read)
+            if place.read:
+                reads += [(first, size, block.coords[1] + place.at * room + at) for first, size, at in expert_reads]
 
         def one(read: tuple[int, int, int]) -> None:
             first, size, at = read
@@ -1223,21 +1317,39 @@ class ShaderCausalLM:
                 read_into(view[at : at + size], self.reader.fileno, base + first)
 
         list(self._stream_pool.map(one, reads))
-        if view is not None:
-            self._staging.flush(0, len(chosen) * room)
-        words = {part: np.zeros((e.count, 4), "<u4") for part in PARTS}
-        for place, expert in enumerate(chosen):
-            for index, part in enumerate(PARTS):
+        # what each block's tables say: a block of this cut's rooms, and its words a matrix, an expert four
+        words = [(block, {part: np.zeros((e.count, 4), "<u4") for part in PARTS}) for block in (self._staged, self._kept_staged.get(layer)) if block is not None]
+        said_of = {id(block): said for block, said in words}
+        read_blocks: set[int] = set()  # the blocks read into, by identity
+        for expert, (block, index, where, was_read) in placed_.items():
+            for matrix, part in enumerate(PARTS):
                 end = self._expert_name(layer, expert, part)
                 first = self._arrays_of(end)[0]
-                at = place * room + layouts[place][part]  # where the matrix's first byte lies
                 data = placed(_pages_of(self.reader, self._names.get(end, end)), -first)  # its arrays from its first byte
-                levels_at = (place * len(PARTS) + index) * self._level_bytes
-                self.equations.levels((self._staging, at), data, out=(self._stream_levels, levels_at), independent=True)
-                # the coordinates from the buffer's start, as the table is read against it
-                words[part][expert] = (at + self.equations.at(data, "packed_idx"), levels_at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
-        for part, table in self._staged.tables.items():
-            table.write(words[part].reshape(-1))
+                coords_at, levels_at = index * room + where[part], index * self._parts_bytes + matrix * self._level_bytes
+                if was_read:
+                    self.equations.levels((self._staging, block.coords[1] + coords_at), data, out=(self._staging, block.levels[1] + levels_at), independent=True)
+                # the coordinates from the block's start, as the table is read against it
+                said_of[id(block)][part][expert] = (coords_at + self.equations.at(data, "packed_idx"), levels_at, int(data.meta["bits"]), int(data.meta["page_size"]).bit_length() - 1)
+            if was_read:
+                read_blocks.add(id(block))
+        if view is not None:
+            for block, _ in words:
+                if id(block) not in read_blocks:
+                    continue
+                rooms = self._rooms if block is self._staged else self.kept
+                self._staging.flush(block.coords[1], rooms * room)
+                self._staging.flush(block.levels[1], rooms * self._parts_bytes)
+        # the blocks an expert of this cut lies in, each with a table that says of every other expert that its pages are not there
+        self._cut_groups = []
+        for block, said in words:
+            here = np.array([expert in placed_ and placed_[expert][0] is block for expert in range(e.count)])
+            if not here.any():
+                continue
+            for part, table in block.tables.items():
+                said[part][~here, 2] = np.uint32(1) << np.uint32(31)
+                table.write(said[part].reshape(-1))
+            self._cut_groups.append(block)
 
     # The batches
 
@@ -1678,15 +1790,20 @@ class ShaderCausalLM:
             y=rows,
         )
         self._cut(layer, rows)
-        # a slot: its expert's gate and up, what they make, and its expert's down
+        # a slot: its expert's gate and up, what they make, and its expert's down. Under `stream` the
+        # experts of the cut lie in a block of a step's own rooms or, kept, in the layer's own: a
+        # block a group, bound on its own, and a table in each that leaves to the other the slots
+        # whose experts lie there
+        groups = self._cut_groups if pages is not None and self._staged is not None else [pages]
         if pages is not None:
-            # each read from the pages of the expert the slot chose: the gate into the buffer the
-            # activation comes out by, and the up into one beside it, with nothing to cut out after
-            for index, (target, part) in enumerate(((self.expert_act, "gate"), (self.expert_up, "up"))):
-                self._linear(
-                    "linear", inp, None, target, inputs=s.hidden, outputs=e.intermediate,
-                    pages=pages.as_pages(), table=pages.tables[part], select=1, per_row=e.taken, slots=slots, alongside=index > 0,
-                )
+            for group in groups:
+                # each read from the pages of the expert the slot chose: the gate into the buffer the
+                # activation comes out by, and the up into one beside it, with nothing to cut out after
+                for index, (target, part) in enumerate(((self.expert_act, "gate"), (self.expert_up, "up"))):
+                    self._linear(
+                        "linear", inp, None, target, inputs=s.hidden, outputs=e.intermediate,
+                        pages=group.as_pages(), table=group.tables[part], select=1, per_row=e.taken, slots=slots, alongside=index > 0,
+                    )
         else:
             self._linear(
                 "linear", inp, None, self.expert_feed, inputs=s.hidden, outputs=2 * e.intermediate,
@@ -1699,10 +1816,11 @@ class ShaderCausalLM:
         # each slot's activation is a row of x of its own, read by its own expert: so a row has
         # one slot, and the rows are the slots
         if pages is not None:
-            self._linear(
-                "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
-                pages=pages.as_pages(), table=pages.tables["down"], select=1, per_row=1, slots=slots, params=counted,
-            )
+            for group in groups:
+                self._linear(
+                    "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
+                    pages=group.as_pages(), table=group.tables["down"], select=1, per_row=1, slots=slots, params=counted,
+                )
         else:
             self._linear(
                 "linear", self.expert_act, None, self.expert_out, inputs=e.intermediate, outputs=s.hidden,
@@ -1919,7 +2037,8 @@ class ShaderCausalLM:
             + sum(p.levels.size + sum(t.size for t in p.tables.values()) for p in experts)
         )
         if self._staged is not None:
-            held += self._staging.size + self._stream_levels.size + sum(t.size for t in self._staged.tables.values())
+            held += self._staging.size + sum(t.size for t in self._staged.tables.values())
+            held += sum(sum(t.size for t in block.tables.values()) for block in self._kept_staged.values())
         return held
 
     def close(self) -> None:
@@ -1956,6 +2075,7 @@ class ShaderCausalLM:
         residency: str = "weights",
         max_positions: int | None = None,
         verify_checksum: bool = False,
+        kept: int = 0,
     ) -> ShaderCausalLM:
         """Load an archive onto a device: one given, one by index or name, or the best there is.
 
@@ -1969,7 +2089,7 @@ class ShaderCausalLM:
             own = not isinstance(device, Device)
             opened = open_device(device) if own else device
             try:
-                model = cls(reader, opened, residency=residency, max_positions=max_positions)
+                model = cls(reader, opened, residency=residency, max_positions=max_positions, kept=kept)
             except BaseException:
                 if own:
                     opened.close()
