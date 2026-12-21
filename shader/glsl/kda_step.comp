@@ -22,8 +22,10 @@
 //
 // Every thread of a head reads the same row and makes the same decay, share and unit vectors, so
 // nothing is shared and no barrier stands: a thread's column of the state is its own. The state
-// is read and written through its one binding. A thread past the heads' coordinates leaves, so a
-// width that is not a multiple of 64 is no trouble.
+// is read and written through its one binding, and written once a row: the decayed column is not
+// stored, for the delta needs it whole before any coordinate's share is known, and the one store
+// takes it decayed and already written towards the value. A thread past the heads' coordinates
+// leaves, so a width that is not a multiple of 64 is no trouble.
 
 layout(local_size_x = 64) in;
 
@@ -88,16 +90,18 @@ void main() {
         float query_norm = exact_div(1.0, sqrt(query_squares + 1e-6)) * scale;
         float key_norm = exact_div(1.0, sqrt(key_squares + 1e-6));
 
+        // what the state holds where the key points, decayed: read alone, nothing stored yet
         float remembered = 0.0;
         for (uint k = 0; k < dim; k++) {
             float decayed = state.values[state_at + k * dim] * decay_of(t, head, k, qkv, a);
-            state.values[state_at + k * dim] = decayed;
             remembered += decayed * (mixed.values[row + qkv + head * dim + k] * key_norm);
         }
         float delta = (mixed.values[row + 2u * qkv + head * dim + v] - remembered) * beta;
+        // the state written once: decayed again by its channel, which the read above left as it
+        // was, and written towards the value under the share
         float made = 0.0;
         for (uint k = 0; k < dim; k++) {
-            float s = state.values[state_at + k * dim] + (mixed.values[row + qkv + head * dim + k] * key_norm) * delta;
+            float s = state.values[state_at + k * dim] * decay_of(t, head, k, qkv, a) + (mixed.values[row + qkv + head * dim + k] * key_norm) * delta;
             state.values[state_at + k * dim] = s;
             made += (mixed.values[row + head * dim + k] * query_norm) * s;
         }
