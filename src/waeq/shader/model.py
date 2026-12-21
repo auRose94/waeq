@@ -90,6 +90,7 @@ SPARSE_TENSORS = (
 # The families whose every norm adds one to its gain before it multiplies by it.
 PLUS_ONE = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe")
 PARTS = ("gate", "up", "down")  # an expert's three matrices
+LEAST_PIECE = 1 << 20  # a read is cut no finer than this: a piece so small is done before the thread it asked for has paid
 
 
 def chosen_experts(picks: np.ndarray, count: int) -> list[int]:
@@ -177,6 +178,44 @@ def read_into(target: memoryview, fd: int, offset: int) -> None:
         if not got:
             raise ValueError(f"the file ends {len(target) - done} bytes short of its byte {offset + done}")
         done += got
+
+
+def spread(reads: Sequence[tuple[int, int, int]], workers: int, least: int = LEAST_PIECE) -> list[tuple[int, int, int]]:
+    """A cut's reads as pieces for the pool's workers, a piece the shape of a read: the byte of
+    the archive it begins at, the bytes it takes, and the byte of the room it goes to.
+
+    A cut whose reads are fewer than the workers has each read cut into its share of them, that
+    the threads in flight during the cut are as many as the copy needs to reach what the memory
+    gives; the pieces of a read lie in the room from where the read began, side by side as the
+    read's bytes lie in the archive, each beginning a page on. A read whose pieces would come out
+    under `least` bytes is left whole, a piece that small winning nothing from the thread it
+    asked for; its spare workers go to a read that has room for them. Reads as many as the
+    workers need no spreading, and neither do fewer workers than two.
+    """
+    if workers < 2 or not reads or len(reads) >= workers:
+        return list(reads)
+    count = len(reads)
+    shares = [workers // count] * count
+    for at in range(workers % count):
+        shares[at] += 1
+    # a read too small for its share keeps one piece: the workers it cannot use go to the first
+    # read that still has room for them, until none is left or none has
+    caps = [max(1, size // least) for _, size, _ in reads]
+    shares = [min(share, cap) for share, cap in zip(shares, caps)]
+    short = workers - sum(shares)
+    while short > 0 and any(share < cap for share, cap in zip(shares, caps)):
+        for at in range(count):
+            if short and shares[at] < caps[at]:
+                shares[at] += 1
+                short -= 1
+    pieces: list[tuple[int, int, int]] = []
+    for (first, size, at), share in zip(reads, shares):
+        edge = 0
+        for piece in range(1, share + 1):
+            end = size if piece == share else min(size, size * piece // share // 4096 * 4096)
+            pieces.append((first + edge, end - edge, at + edge))
+            edge = end
+    return pieces
 
 
 
@@ -786,6 +825,7 @@ class ShaderCausalLM:
         self._kept_staged: dict[int, _ExpertPages] = {}
         self._cut_groups: list[_ExpertPages] = []
         self._stream_pool: ThreadPoolExecutor | None = None
+        self._workers = 0
         self._room_bytes = self._rooms = self._level_bytes = self._parts_bytes = self._own = 0
         # the linear-attention layers, and the place each one's states have, which the load needs
         # to tell what a layer is made of
@@ -1277,15 +1317,20 @@ class ShaderCausalLM:
         self._staged = block(self._own, self._rooms)
         self._kept_staged = {layer: block(at, self.kept) for layer, at in self._kept_of.items()}
         self._cut_groups = [self._staged]
-        self._stream_pool = ThreadPoolExecutor(max_workers=min(8, self._rooms))
+        # the threads a cut's reads run on. Eight is where the copy of them stops gaining, the
+        # memory's bandwidth being the end of it whether eight or thirty-two read; the reads a cut
+        # has fewer than this, `spread` cuts into pieces that keep the workers to their work
+        self._workers = min(8, self._rooms)
+        self._stream_pool = ThreadPoolExecutor(max_workers=self._workers)
 
     def _cut(self, layer: int, rows: int) -> None:
         """After a layer's router chose and before its experts are read. Where the residency
         records once, the batch goes on as it was. Under ``stream`` the batch ends here and is
-        run; the experts the rows chose are read from the archive into their rooms, a thread a
-        read, but those a layer keeps, which lie where the step that read them put them; and a
-        batch goes on from here, in which the levels of the pages read are made before the
-        matrices read them, and the tables say of every expert where its pages begin."""
+        run; the experts the rows chose are read from the archive into their rooms, the reads
+        fewer than the pool's workers spread over them a piece a thread by `spread`, but those a
+        layer keeps, which lie where the step that read them put them; and a batch goes on from
+        here, in which the levels of the pages read are made before the matrices read them, and
+        the tables say of every expert where its pages begin."""
         if self._staged is None:
             return
         e = self.shape.experts[layer]
@@ -1316,7 +1361,7 @@ class ShaderCausalLM:
             else:
                 read_into(view[at : at + size], self.reader.fileno, base + first)
 
-        list(self._stream_pool.map(one, reads))
+        list(self._stream_pool.map(one, spread(reads, self._workers)))
         # what each block's tables say: a block of this cut's rooms, and its words a matrix, an expert four
         words = [(block, {part: np.zeros((e.count, 4), "<u4") for part in PARTS}) for block in (self._staged, self._kept_staged.get(layer)) if block is not None]
         said_of = {id(block): said for block, said in words}

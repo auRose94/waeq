@@ -51,7 +51,7 @@ from waeq.codecs.layer_trajectory import decode_trajectory_basis
 from waeq.container import WaeqReader
 from waeq.encoder import encode_safetensors_model
 from waeq.shader.decode import PageData, read_as_pages
-from waeq.shader.model import ROWS, Delta, Experts, Kept, Room, ShaderCausalLM, chosen_experts, placed, read_into, read_shape
+from waeq.shader.model import ROWS, Delta, Experts, Kept, Room, ShaderCausalLM, chosen_experts, placed, read_into, read_shape, spread
 from waeq.shader.vk import Device, HostError, devices
 from waeq.types import CodecConfig
 
@@ -808,6 +808,54 @@ def test_what_a_layer_keeps_of_its_experts_from_step_to_step():
     assert kept.plan(2, [8], rooms=6) == [Room(8, 0, True, True)] and kept.held[1] == [9, 0, 7, 3] and kept.slots[2] == [8, None, None, None]
     with pytest.raises(ValueError, match="keep 0 experts"):
         Kept([1], size=0)
+
+
+def test_the_reads_of_a_cut_are_spread_over_the_workers():
+    """`spread`: a cut whose reads are fewer than the pool's workers has each read cut into its
+    share of pieces, the pieces of a read tiling it, in the room as in the archive; a read whose
+    pieces would fall under the least is left whole and its spare workers go to a read that has
+    room for them; reads as many as the workers, or one worker, are as they were."""
+    MIB = 1 << 20
+    expert = (10 << 30, 8 * MIB, 100 << 30)  # an expert's read: where it begins, its bytes, its room
+
+    def tiled(pieces: list[tuple[int, int, int]], read: tuple[int, int, int]) -> bool:
+        """Whether `pieces` are `read`, cut: the same bytes, side by side, nothing twice."""
+        first, size, at = read
+        here = 0
+        for begin, long, room in pieces:
+            if begin != first + here or room != at + here or not 0 < long <= size - here:
+                return False
+            here += long
+        return here == size
+
+    def of(pieces: list[tuple[int, int, int]], read: tuple[int, int, int]) -> list[tuple[int, int, int]]:
+        """The pieces of `pieces` that lie in `read`."""
+        first, size, _ = read
+        return [piece for piece in pieces if first <= piece[0] < first + size]
+
+    # one read, eight workers: eight pieces, a megabyte a piece
+    pieces = spread([expert], 8)
+    assert len(pieces) == 8 and tiled(pieces, expert)
+    assert [piece[1] for piece in pieces] == [MIB] * 8
+    # four reads, eight workers: a piece a half, and each read's pieces together in its room
+    reads = [(at, 8 * MIB, room) for at, room in ((10 << 30, 100 << 30), (20 << 30, 200 << 30), (30 << 30, 300 << 30), (40 << 30, 400 << 30), (50 << 30, 500 << 30), (60 << 30, 600 << 30), (70 << 30, 700 << 30), (80 << 30, 800 << 30))]
+    pieces = spread(reads[:4], 8)
+    assert len(pieces) == 8 and all(tiled(of(pieces, read), read) for read in reads[:4])
+    # seven reads, eight workers: the first read a piece the more, four megabytes each of it
+    pieces = spread(reads[:7], 8)
+    assert len(pieces) == 8 and sum(tiled(of(pieces, read), read) for read in reads[:7]) == 7
+    assert sum(piece[1] == 4 * MIB for piece in pieces) == 2
+    # reads as many as the workers, or the more, or one worker, or none at all: as they were
+    assert spread(reads, 8) == reads
+    assert spread(reads + reads[:2], 8) == reads + reads[:2]
+    assert spread([expert], 1) == [expert]
+    assert spread([], 8) == []
+    # a read under the least a piece has: whole, whatever the workers, beside the big one's seven
+    small = (50 << 30, MIB // 2, 500 << 30)
+    assert spread([small, expert], 8) == [small, *spread([expert], 7)]
+    # the spare workers of the small read go to the big one: five pieces of it, the small one whole
+    pieces = spread([expert, small], 6)
+    assert len(pieces) == 6 and tiled(of(pieces, expert), expert) and of(pieces, small) == [small]
 
 
 def test_a_tensor_s_page_data_moves_by_one_step():
