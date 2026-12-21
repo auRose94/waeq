@@ -1,0 +1,65 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// The causal convolution at the door of a KDA layer, GLM-5.3-Flash's linear attention: a thread
+// takes a channel of every row of a chunk. What goes in is not one mixed buffer but the three the
+// layer's matrices made, a block of rows each, for the release keeps the queries', keys' and
+// values' projections apart: a channel's part says which block, and its place in the part says
+// the row. An output is the channel's inputs over the last `kernel` places, the newest last,
+// each multiplied by its weight and summed in order, and silu of that. GLM keeps no bias here,
+// and a model that kept one would be refused before a device is touched.
+//
+// The weights are the release's own three tensors, a part's [qkv][kernel] each: q_conv1d,
+// k_conv1d and v_conv1d, bound where they lie, so a residency that evaluates them a step at a
+// time is read fresh. The places before the chunk's first are in the state, which holds a
+// channel's last `kernel` inputs and is left holding the last of the chunk: zeros before the
+// first. A channel's state is read and written through its one binding, by the thread of that
+// channel alone, which reads each element before any is written over. A thread past the
+// channels leaves, so a width that is not a multiple of 64 is no trouble.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Mixed { float values[]; } mixed;  // the queries' rows, then the keys', then the values', a block `part_stride` floats apart
+layout(std430, binding = 2) buffer State { float values[]; } state;  // bound at this layer's: [conv_dim][kernel]
+layout(std430, binding = 3) buffer Output { float values[]; } y;  // [rows][conv_dim]
+layout(std430, binding = 4) readonly buffer QueryWeights { uint words[]; } qw;  // float16, [qkv][kernel]
+layout(std430, binding = 5) readonly buffer KeyWeights { uint words[]; } kw;  // float16, [qkv][kernel]
+layout(std430, binding = 6) readonly buffer ValueWeights { uint words[]; } vw;  // float16, [qkv][kernel]
+
+layout(push_constant) uniform Push {
+    uint qkv;          // the channels of one of the three
+    uint part_stride;  // floats from one part's block of mixed to the next
+    uint conv_dim;     // the channels of the three together, a row of y
+    uint kernel;
+};
+
+// The input of a channel of a part at a place counted from the chunk's first: before the chunk,
+// in the state, whose last place is the place before the first.
+float input_at(int place, uint part, uint within) {
+    uint channel = part * qkv + within;
+    return place < 0 ? state.values[channel * kernel + uint(place + int(kernel))]
+                     : mixed.values[part * part_stride + uint(place) * qkv + within];
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= conv_dim) return;
+    uint rows = params.values[1];
+    uint part = c / qkv;
+    uint within = c - part * qkv;
+    uint at = within * kernel;
+
+    for (uint t = 0; t < rows; t++) {
+        float total = 0.0;
+        for (uint j = 0; j < kernel; j++) {
+            float weight = part == 0u ? half_of(qw.words[(at + j) >> 1u], (at + j) & 1u)
+                         : part == 1u ? half_of(kw.words[(at + j) >> 1u], (at + j) & 1u)
+                                      : half_of(vw.words[(at + j) >> 1u], (at + j) & 1u);
+            total += weight * input_at(int(t) + int(j) - int(kernel) + 1, part, within);
+        }
+        y.values[t * conv_dim + c] = total / (1.0 + exp(-total));
+    }
+    for (uint p = 0; p < kernel; p++) state.values[c * kernel + p] = input_at(int(rows) - int(kernel) + int(p), part, within);
+}
