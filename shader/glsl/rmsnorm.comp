@@ -7,10 +7,15 @@
 // The reciprocal root is a root and an exact division, as torch's rsqrt is to within an ULP; a
 // device's own inversesqrt is an approximation.
 //
+// A thread asks for its share sixteen values at a time, four a read, and what is asked for
+// together is waited for together. Each read behind a guard of its own, as this once was, was
+// waited for alone: a workgroup is one compute unit's loads, and the widest row a token of
+// GLM-5.3-Flash normalises, 16384 values, took 81 us where it takes 17.
+//
 // A family may add one to the gain before it multiplies by it, as Qwen3.5 does everywhere it
 // normalises: flags says so, and the gain is bound as the checkpoint keeps it.
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;
 layout(std430, binding = 1) readonly buffer Input { float values[]; } x;
@@ -24,32 +29,66 @@ layout(push_constant) uniform Push {
     uint flags;  // bit 0: the gain is one more than what the checkpoint keeps
 };
 
-shared float s_sum[64];
+const uint THREADS = 256u;
+const uint A_PASS = 16u;  // the values a thread takes a pass
+
+shared float s_sum[THREADS];
 
 void main() {
     uint m = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationIndex;
-    // a thread's share, four values asked for at a time and each added as it comes: the sum is
-    // what it would be asked for one at a time
-    float total = 0.0;
-    for (uint i = tid; i < hidden; i += 256u) {
-        float a = i < hidden ? x.values[m * stride + i] : 0.0;
-        float b = i + 64u < hidden ? x.values[m * stride + i + 64u] : 0.0;
-        float c = i + 128u < hidden ? x.values[m * stride + i + 128u] : 0.0;
-        float d = i + 192u < hidden ? x.values[m * stride + i + 192u] : 0.0;
-        total += a * a;
-        total += b * b;
-        total += c * c;
-        total += d * d;
+    uint at = m * stride;
+    // a thread's share, four parts summed as they come and added in a fixed order at the end
+    float p0 = 0.0;
+    float p1 = 0.0;
+    float p2 = 0.0;
+    float p3 = 0.0;
+    for (uint i = tid * A_PASS; i < hidden; i += THREADS * A_PASS) {
+        if (i + A_PASS <= hidden) {
+            for (uint g = 0u; g < A_PASS / 4u; g++) {
+                uint k = at + i + 4u * g;
+                float a = x.values[k];
+                float b = x.values[k + 1u];
+                float c = x.values[k + 2u];
+                float d = x.values[k + 3u];
+                p0 += a * a;
+                p1 += b * b;
+                p2 += c * c;
+                p3 += d * d;
+            }
+        } else {
+            // the row's last values, fewer than a pass: one past the row reads the last one's, and
+            // counts for nothing
+            for (uint j = 0u; j < A_PASS; j++) {
+                float a = x.values[at + min(i + j, hidden - 1u)];
+                p0 += (i + j < hidden) ? a * a : 0.0;
+            }
+        }
     }
-    s_sum[tid] = total;
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    s_sum[tid] = ((p0 + p1) + p2) + p3;
+    for (uint span = THREADS / 2u; span > 0u; span >>= 1u) {
         barrier();
-        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        if (tid < span) s_sum[tid] += s_sum[tid + span];
     }
     barrier();
     float scale = exact_div(1.0, sqrt(s_sum[0] / float(hidden) + uintBitsToFloat(eps_bits)));
     float one = (flags & 1u) != 0u ? 1.0 : 0.0;
-    for (uint i = tid; i < hidden; i += 64u)
-        y.values[m * stride + i] = (one + half_of(gain.words[i >> 1u], i & 1u)) * (x.values[m * stride + i] * scale);
+    for (uint i = tid * A_PASS; i < hidden; i += THREADS * A_PASS) {
+        if (i + A_PASS <= hidden) {
+            for (uint g = 0u; g < A_PASS / 4u; g++) {
+                uint k = i + 4u * g;
+                y.values[at + k] = (one + half_of(gain.words[k >> 1u], k & 1u)) * (x.values[at + k] * scale);
+                y.values[at + k + 1u] = (one + half_of(gain.words[k >> 1u], (k + 1u) & 1u)) * (x.values[at + k + 1u] * scale);
+                y.values[at + k + 2u] = (one + half_of(gain.words[(k + 2u) >> 1u], (k + 2u) & 1u)) * (x.values[at + k + 2u] * scale);
+                y.values[at + k + 3u] = (one + half_of(gain.words[(k + 3u) >> 1u], (k + 3u) & 1u)) * (x.values[at + k + 3u] * scale);
+            }
+        } else {
+            for (uint j = 0u; j < A_PASS; j++) {
+                if (i + j < hidden) {
+                    uint k = i + j;
+                    y.values[at + k] = (one + half_of(gain.words[k >> 1u], k & 1u)) * (x.values[at + k] * scale);
+                }
+            }
+        }
+    }
 }

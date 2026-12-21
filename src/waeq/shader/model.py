@@ -1698,7 +1698,7 @@ class ShaderCausalLM:
             d.dispatch(
                 "hc_gates",
                 (self.params, self.hc_made, self._binding(f"{hc}_base"), self._binding(f"{hc}_scale"), self.hc_pre, self.hc_post, self.hc_comb),
-                {"streams": n, "iters": g.sinkhorn, "eps_bits": float_bits(np.float32(g.hc_eps))}, x=(rows + 63) // 64,
+                {"streams": n, "iters": g.sinkhorn, "eps_bits": float_bits(np.float32(g.hc_eps))}, x=rows,  # a workgroup a row
             )
             d.dispatch("hc_collapse", (self.params, self.streams, self.hc_pre, self.normed), {"hidden": s.hidden, "count": n}, x=(s.hidden + 63) // 64, y=rows)
             self._norm(f"{at}.{norm}.weight", self.normed, self.x, rows=rows)

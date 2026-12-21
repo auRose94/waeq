@@ -6,7 +6,14 @@
 // keeps its residual in several streams, and every block collapses them to one row and writes
 // its own back into each): what each stream gives the block (pre), what the block gives each
 // stream back (post), and how the streams are mixed among themselves (comb), a matrix kept near
-// doubly stochastic by Sinkhorn's steps. A thread takes a row: all of it is a few dozen numbers.
+// doubly stochastic by Sinkhorn's steps. All of it is a few dozen numbers.
+//
+// A workgroup takes a row and keeps the mixing matrix in shared memory, a thread one entry of
+// it, and every sum is read from what the threads wrote. Kept in the buffer it goes out to, the
+// matrix went out to the memory and came back for every sum, a thousand round trips in one
+// thread, and a layer's gates took 143 us on the Radeon 8060S where they take 8. An entry's
+// arithmetic is what it was, operation for operation, and each sum is over its row or column in
+// order as it was.
 
 layout(local_size_x = 64) in;
 
@@ -26,9 +33,12 @@ layout(push_constant) uniform Push {
 
 const uint MOST = 8u;  // the streams a model may keep
 
+shared float held[MOST * MOST];  // the mixing matrix as it stands, an entry a thread
+
 void main() {
-    uint m = gl_GlobalInvocationID.x;  // a thread a row
+    uint m = gl_WorkGroupID.x;  // a workgroup a row
     if (m >= params.values[1]) return;
+    uint tid = gl_LocalInvocationIndex;
     uint n = streams;
     uint wide = (2u + n) * n;
     uint at = m * wide;
@@ -36,49 +46,59 @@ void main() {
     float pre_scale = half_of(scale.words[0u], 0u);
     float post_scale = half_of(scale.words[0u], 1u);
     float comb_scale = half_of(scale.words[1u], 0u);
-    for (uint i = 0u; i < n; i++) {
-        float w = made.values[at + i] * pre_scale + half_of(base.words[i >> 1u], i & 1u);
-        pre.values[m * n + i] = 1.0 / (1.0 + exp(-w)) + eps;
-    }
-    for (uint i = 0u; i < n; i++) {
+    // what each stream gives the block, and what the block gives each back: a thread a stream
+    if (tid < n) {
+        float w = made.values[at + tid] * pre_scale + half_of(base.words[tid >> 1u], tid & 1u);
+        pre.values[m * n + tid] = 1.0 / (1.0 + exp(-w)) + eps;
+    } else if (tid >= MOST && tid < MOST + n) {
+        uint i = tid - MOST;
         uint j = n + i;
         float w = made.values[at + j] * post_scale + half_of(base.words[j >> 1u], j & 1u);
         post.values[m * n + i] = 2.0 / (1.0 + exp(-w));
     }
-    // the mixing: a softmax along each row of the matrix, then an epsilon, then normalised by
-    // what each column adds up to
-    for (uint r = 0u; r < n; r++) {
-        float top = 0.0;
-        for (uint c = 0u; c < n; c++) {
-            uint j = 2u * n + r * n + c;
-            float w = made.values[at + j] * comb_scale + half_of(base.words[j >> 1u], j & 1u);
-            comb.values[m * n * n + r * n + c] = w;
-            top = max(top, w);
-        }
-        float total = 0.0;
-        for (uint c = 0u; c < n; c++) {
-            float w = exp(comb.values[m * n * n + r * n + c] - top);
-            comb.values[m * n * n + r * n + c] = w;
-            total += w;
-        }
-        for (uint c = 0u; c < n; c++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / total + eps;
+    uint r = tid / MOST;
+    uint c = tid % MOST;
+    bool live = r < n && c < n;  // an entry the matrix has; the rest stand for nothing and stay zero
+    float w = 0.0;
+    if (live) {
+        uint j = 2u * n + r * n + c;
+        w = made.values[at + j] * comb_scale + half_of(base.words[j >> 1u], j & 1u);
     }
-    for (uint c = 0u; c < n; c++) {
-        float total = 0.0;
-        for (uint r = 0u; r < n; r++) total += comb.values[m * n * n + r * n + c];
-        for (uint r = 0u; r < n; r++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / (total + eps);
-    }
+    // The mixing: a softmax along each row of the matrix, then an epsilon, then normalised by
+    // what each column adds up to. A pass reads the matrix, then a barrier, then a thread writes
+    // its own entry, then a barrier: what a pass reads is whole, and no thread overwrites what
+    // another is still reading.
+    held[tid] = w;
+    barrier();
+    float top = 0.0;
+    for (uint i = 0u; i < n; i++) top = max(top, held[r * MOST + i]);
+    w = live ? exp(w - top) : 0.0;
+    barrier();
+    held[tid] = w;
+    barrier();
+    float total = 0.0;
+    for (uint i = 0u; i < n; i++) total += held[r * MOST + i];
+    w = live ? w / total + eps : 0.0;
+    barrier();
+    held[tid] = w;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < n; i++) total += held[i * MOST + c];
+    w = live ? w / (total + eps) : 0.0;
     // the steps that are left: each row to one, then each column
     for (uint step = 1u; step < iters; step++) {
-        for (uint r = 0u; r < n; r++) {
-            float total = 0.0;
-            for (uint c = 0u; c < n; c++) total += comb.values[m * n * n + r * n + c];
-            for (uint c = 0u; c < n; c++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / (total + eps);
-        }
-        for (uint c = 0u; c < n; c++) {
-            float total = 0.0;
-            for (uint r = 0u; r < n; r++) total += comb.values[m * n * n + r * n + c];
-            for (uint r = 0u; r < n; r++) comb.values[m * n * n + r * n + c] = comb.values[m * n * n + r * n + c] / (total + eps);
-        }
+        barrier();
+        held[tid] = w;
+        barrier();
+        total = 0.0;
+        for (uint i = 0u; i < n; i++) total += held[r * MOST + i];
+        w = live ? w / (total + eps) : 0.0;
+        barrier();
+        held[tid] = w;
+        barrier();
+        total = 0.0;
+        for (uint i = 0u; i < n; i++) total += held[i * MOST + c];
+        w = live ? w / (total + eps) : 0.0;
     }
+    if (live) comb.values[m * n * n + r * n + c] = w;
 }
