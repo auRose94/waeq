@@ -72,6 +72,11 @@ SHADERS: dict[str, Shader] = {
     "conv": Shader("conv.comp"),
     "delta": Shader("delta.comp"),
     "gnorm": Shader("gnorm.comp"),
+    # GLM-5.3-Flash's linear attention: its convolution over the three matrices' own blocks, its
+    # delta rule under a decay a key channel has, and its output norm under a sigmoid gate
+    "kda_conv": Shader("kda_conv.comp"),
+    "kda_step": Shader("kda_step.comp"),
+    "kda_gnorm": Shader("kda_gnorm.comp"),
     "sample": Shader("sample.comp"),
 }
 

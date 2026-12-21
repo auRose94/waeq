@@ -1,0 +1,106 @@
+#version 450
+
+#include "waeq_float.glsl"
+
+// A KDA layer over a chunk of rows: the gated delta rule, a row at a time. A thread takes one
+// value coordinate of one head, and the rows in order: what a token leaves in the state is what
+// the next reads. A prompt chunk and a single token are the same kernel. What delta.comp is to
+// Qwen3.5's, this is to GLM-5.3-Flash's, whose decay is not a head's but a key channel's own,
+// and is made before the kernel runs:
+//
+//   state = state * exp(g)              a key channel's own decay
+//   remembered = state^T key            what the state already holds where the key points
+//   delta = (value - remembered) * beta
+//   state = state + key * delta         written towards the value, under the share
+//   out = state^T query
+//
+// The row's query and key are made unit vectors over the head's coordinates, and the query is
+// scaled by 1 / sqrt(dim). The decay's log is exp(gate) + dt_bias, a key channel's, under A_log
+// of the head: with a lower bound, g = bound * sigmoid(exp(A_log) * (gate + dt_bias)); without
+// one, g = -exp(A_log) * softplus(gate + dt_bias), torch's softplus. `mode` says which, `bound`
+// carries the bound. The share is the sigmoid of what b's projection made.
+//
+// Every thread of a head reads the same row and makes the same decay, share and unit vectors, so
+// nothing is shared and no barrier stands: a thread's column of the state is its own. The state
+// is read and written through its one binding. A thread past the heads' coordinates leaves, so a
+// width that is not a multiple of 64 is no trouble.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params { uint values[]; } params;  // [1] rows
+layout(std430, binding = 1) readonly buffer Mixed { float values[]; } mixed;  // [rows][conv_dim]: a row's queries, then its keys, then its values
+layout(std430, binding = 2) readonly buffer Gate { float values[]; } gate;  // [rows][qkv]: what f_b made
+layout(std430, binding = 3) readonly buffer Shares { float values[]; } shares;  // [rows][heads]: what b made
+layout(std430, binding = 4) readonly buffer Decays { uint words[]; } a_log;  // float16, a head
+layout(std430, binding = 5) readonly buffer Offsets { uint words[]; } dt_bias;  // float16, a key channel
+layout(std430, binding = 6) buffer State { float values[]; } state;  // bound at this layer's: [heads][dim][dim]
+layout(std430, binding = 7) buffer Output { float values[]; } y;  // [rows][qkv]
+
+layout(push_constant) uniform Push {
+    uint heads;
+    uint dim;
+    uint conv_dim;    // floats from one row of mixed to the next
+    uint scale_bits;  // 1 / sqrt(dim), as the bits of a float
+    uint mode;        // 0: the decay under its lower bound; 1: the softplus
+    uint bound_bits;  // the lower bound, as the bits of a float
+};
+
+// log(1 + e^x), and x itself from 20 on, where e^x is past what the sum could tell: torch's softplus.
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+
+// A key channel's decay for the row at `t`: g as the gate made it, and exp(g). The gate is a
+// row's, and dt_bias a channel's own, whatever the row.
+float decay_of(uint t, uint head, uint k, uint qkv, float a) {
+    uint at = t * qkv + head * dim + k;
+    uint channel = head * dim + k;
+    float inner = gate.values[at] + half_of(dt_bias.words[channel >> 1u], channel & 1u);
+    float g = mode == 0u
+        ? uintBitsToFloat(bound_bits) / (1.0 + exp(-exp(a) * inner))
+        : -exp(a) * softplus(inner);
+    return exp(g);
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uint head = n / dim;
+    uint v = n - head * dim;
+    if (head >= heads) return;
+    uint qkv = heads * dim;
+    uint state_at = head * dim * dim + v;  // a key coordinate's row of the head's state, at this thread's column
+    float scale = uintBitsToFloat(scale_bits);
+    float a = half_of(a_log.words[head >> 1u], head & 1u);
+
+    for (uint t = 0; t < params.values[1]; t++) {
+        uint row = t * conv_dim;
+        float beta = 1.0 / (1.0 + exp(-shares.values[t * heads + head]));
+
+        // the row's query and key, made unit vectors: the norm is over the sum of the squares and an epsilon, as the FLA library has it
+        float query_squares = 0.0;
+        float key_squares = 0.0;
+        for (uint k = 0; k < dim; k++) {
+            float q = mixed.values[row + head * dim + k];
+            float key = mixed.values[row + qkv + head * dim + k];
+            query_squares += q * q;
+            key_squares += key * key;
+        }
+        float query_norm = exact_div(1.0, sqrt(query_squares + 1e-6)) * scale;
+        float key_norm = exact_div(1.0, sqrt(key_squares + 1e-6));
+
+        float remembered = 0.0;
+        for (uint k = 0; k < dim; k++) {
+            float decayed = state.values[state_at + k * dim] * decay_of(t, head, k, qkv, a);
+            state.values[state_at + k * dim] = decayed;
+            remembered += decayed * (mixed.values[row + qkv + head * dim + k] * key_norm);
+        }
+        float delta = (mixed.values[row + 2u * qkv + head * dim + v] - remembered) * beta;
+        float made = 0.0;
+        for (uint k = 0; k < dim; k++) {
+            float s = state.values[state_at + k * dim] + (mixed.values[row + qkv + head * dim + k] * key_norm) * delta;
+            state.values[state_at + k * dim] = s;
+            made += (mixed.values[row + head * dim + k] * query_norm) * s;
+        }
+        y.values[t * qkv + head * dim + v] = made;
+    }
+}
