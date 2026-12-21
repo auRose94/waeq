@@ -50,6 +50,9 @@ SHADERS: dict[str, Shader] = {
     # the levels alone of pages whose knots come from records, a thread a page: what the
     # residencies `pages` and `stream` have made where the kernel above gives a page a workgroup
     "levels_spline_record": Shader("levels_spline_record.comp"),
+    # the same, an expert's three tensors in the one dispatch: a row a tensor, a thread a page,
+    # and what every page of a tensor shares made once by the host (waeq.shader.decode)
+    "levels_expert_record": Shader("levels_expert_record.comp"),
     "decode_quantile_curve": Shader("decode_quantile_curve.comp"),
     "decode_passthrough": Shader("decode_passthrough.comp"),
     # the division and the float16 conversions of the device and of waeq_float.glsl, for tests

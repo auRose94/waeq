@@ -14,6 +14,7 @@ of waeq.shader.model.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
@@ -246,6 +247,9 @@ class Equations:
         # linspace gave them; the curve codecs are evaluated at these and no others.
         self.axis = device.buffer(4 * (2**9 - 2))
         self.axis.write(torch.cat([normalize_coords(1 << bits) for bits in range(1, 9)]).numpy())
+        # An expert's three tensors' share of what every page of a curve keeps, made once for the
+        # three (`levels_of_expert`): the basis buffer, and the word each row's share begins at.
+        self._expert_basis: dict[tuple, tuple[Buffer, list[int]]] = {}
 
     def axis_at(self, bits: int) -> int:
         return 4 * ((1 << bits) - 2)
@@ -318,6 +322,116 @@ class Equations:
         else:
             self._chebyshev(payload, data, out, at, independent, levels_only=True)
         return whole
+
+    def levels_of_expert(
+        self,
+        parts: Sequence[tuple[Buffer | tuple[Buffer, int], PageData]],
+        outs: Sequence[Buffer | tuple[Buffer, int]],
+        *,
+        independent: bool = False,
+    ) -> None:
+        """Record the one dispatch that makes an expert's three tensors' pages' levels, where
+        three calls to `levels` would make three: a row of the dispatch a tensor, named by the
+        second workgroup dimension, a thread a page. Each tensor is bound where its arrays lie
+        and where its levels go, as `levels` binds one, and the three need not have anything of
+        their layout the same: their bases of coordinates, their records and their counts of
+        pages are their own, and so is their width's place on the u axis.
+
+        What every page of a tensor shares is not made a page at a time: the knots' places, and
+        at each level's place on the u axis the interval and the four of the Hermite basis there,
+        are made once on the host into the buffer of the last binding, in `pchip_eval`'s
+        arithmetic, so the kernel makes nothing of a page but what the page's record says. The
+        buffer is kept for the three from the first cut that chose them.
+
+        Every tensor of the three must keep its knots in curve records, and its knot positions
+        where the host can read them (`fetch`), as the experts a streamed step reads all do;
+        anything else goes back to `levels`, a dispatch a tensor. `parts` is three (binding,
+        PageData) pairs and `outs` three bindings, as `levels` takes them one at a time.
+        """
+        if len(parts) != 3 or len(outs) != 3:
+            raise ValueError(f"an expert is three tensors, and these are {len(parts)} over {len(outs)}")
+        if any(data.codec != "spline_quantile" or "curve_record" not in data.meta or data.fetch is None for _, data in parts):
+            for (payload, data), out in zip(parts, outs):
+                self.levels(payload, data, out=out, independent=independent)
+            return
+        # what the three are, said without reading the archive: a tensor's name says it in a
+        # model, and the rest is there for a blob that has no name of its own
+        key = tuple(
+            (data.name, int(data.meta["bits"]), int(data.meta["num_pages"]), data.shape, int(data.arrays.get("x_knots", 0)))
+            for _, data in parts
+        )
+        held = self._expert_basis.get(key)
+        if held is None:
+            shares = [self._basis_share(data) for _, data in parts]
+            basis_at = []
+            words = 0
+            for share in shares:
+                basis_at.append(words)
+                words += share.size
+            basis = self.device.buffer(max(4 * words, 16))
+            basis.write(np.concatenate(shares))
+            held = self._expert_basis[key] = (basis, basis_at)
+        basis, basis_at = held
+        rows = []
+        for (payload, data), out in zip(parts, outs):
+            payload, data = self.within_reach(payload, data)
+            num_pages, _page_len = self._pages(data)
+            if isinstance(out, tuple):
+                buffer, at = out
+                if at % 4:
+                    raise ValueError(f"the levels are written from byte {at}, not on a word")
+                buffer, at = self.from_nearer(buffer, at)
+            else:
+                buffer, at = out, 0
+            rows.append((payload, buffer, at, num_pages, 1 << int(data.meta["bits"]), self._record(data, num_pages, int(data.meta["num_knots"]))))
+        push: dict[str, int] = {}
+        for index, (_payload, _buffer, at, num_pages, levels, rec) in enumerate(rows):
+            push[f"num_pages{index}"] = num_pages
+            push[f"levels{index}"] = levels
+            push[f"out_at{index}"] = at
+            push[f"rec_at{index}"] = rec["rec_at"]
+            push[f"rec_bits{index}"] = rec["rec_bits"]
+            push[f"tpl_at{index}"] = rec["tpl_at"]
+            push[f"steps_at{index}"] = rec["steps_at"]
+            push[f"curve_bits{index}"] = rec["curve_bits"]
+            push[f"inner_bits{index}"] = rec["inner_bits"]
+            push[f"basis_at{index}"] = basis_at[index]
+        self.device.dispatch(
+            "levels_expert_record",
+            (rows[0][0], rows[1][0], rows[2][0], rows[0][1], rows[1][1], rows[2][1], basis),
+            push,
+            x=(max(row[3] for row in rows) + 63) // 64,
+            y=3,
+            independent=independent,
+        )
+
+    def _basis_share(self, data: PageData) -> np.ndarray:
+        """A tensor's share of what every page of it keeps, as 32-bit words: the knots' places
+        float32, then at each level's place on the u axis the interval it falls in and the four of
+        the Hermite basis there. It is `pchip_eval`'s arithmetic, float32 and in the order the
+        curve kernel evaluates it, a quotient as NumPy divides (`exact_div` is that quotient on
+        any conforming device), so the kernel that reads these instead of making them a page at a
+        time writes the same level to the bit."""
+        bits = int(data.meta["bits"])
+        levels = 1 << bits
+        knots = int(data.meta["num_knots"])
+        x = np.frombuffer(data.fetch("x_knots"), dtype="<f4")[:knots].copy()
+        # the places on the u axis, as the axis buffer holds them: the encoder's linspace gave them
+        xq = np.clip(normalize_coords(levels).numpy(), x[0], x[knots - 1])
+        # the last knot that is not past the place, clamped to the intervals, as the kernel takes it
+        j = np.searchsorted(x, xq, side="right").astype(np.int64) - 1
+        np.clip(j, 0, knots - 2, out=j)
+        x0 = x[j]
+        h = x[j + 1] - x0
+        t = (xq - x0) / h
+        t2 = t * t
+        t3 = t2 * t
+        h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        h10 = (t3 - 2.0 * t2 + t) * h
+        h01 = -2.0 * t3 + 3.0 * t2
+        h11 = (t3 - t2) * h
+        # the intervals as float32 words of their own bits, that the whole is one and the same width
+        return np.concatenate([x, h00, h10, h01, h11, j.astype(np.uint32).view(np.float32)]).view(np.uint32)
 
     @staticmethod
     def from_nearer(out: Buffer, at: int) -> tuple[Buffer | tuple[Buffer, int], int]:

@@ -147,13 +147,16 @@ class SparseAttention:
             x=rows,
         )
         host.matmul(kernel, s.q_resid, f"{at}.q_b_proj.weight", s.q, inputs=self.q_lora_rank, outputs=self.qk_width, rows=rows)
-        host.matmul(kernel, s.q_resid, f"{at}.indexer.wq_b.weight", s.index_q, inputs=self.q_lora_rank, outputs=self.index_heads * self.index_dim, rows=rows)
+        # the indexer's queries read the normed rank too, and nothing of the queries' matrix
+        host.matmul(kernel, s.q_resid, f"{at}.indexer.wq_b.weight", s.index_q, inputs=self.q_lora_rank, outputs=self.index_heads * self.index_dim, rows=rows, alongside=True)
 
         # the latent: kv_a_proj_with_mqa under its RMSNorm; kv_b_proj makes a position's keys and
         # values from it, and the attention reads this chunk's own from where they land. The
         # indexer's keys, under their LayerNorm, and its gates, go where the cache keeps them,
-        # at the count the kernels read
-        host.matmul(kernel, host.x, f"{at}.kv_a_proj_with_mqa.weight", s.latent_raw, inputs=self.hidden, outputs=self.kv_lora_rank, rows=rows)
+        # at the count the kernels read. The matrices that read the block's input alone, writing
+        # a buffer of their own, run alongside what stands before them: the two that read what
+        # another wrote (the latent under its norm, the indexer's keys raw) are waited for.
+        host.matmul(kernel, host.x, f"{at}.kv_a_proj_with_mqa.weight", s.latent_raw, inputs=self.hidden, outputs=self.kv_lora_rank, rows=rows, alongside=True)
         d.dispatch(
             "rmsnorm",
             (p, s.latent_raw, host.binding(f"{at}.kv_a_layernorm.weight"), s.latent),
@@ -161,15 +164,15 @@ class SparseAttention:
             x=rows,
         )
         host.matmul(kernel, s.latent, f"{at}.kv_b_proj.weight", s.kv_new, inputs=self.kv_lora_rank, outputs=self.kv_width, rows=rows)
-        host.matmul(kernel, host.x, f"{at}.indexer.wk.weight", s.keys_raw, inputs=self.hidden, outputs=self.index_dim, rows=rows)
+        host.matmul(kernel, host.x, f"{at}.indexer.wk.weight", s.keys_raw, inputs=self.hidden, outputs=self.index_dim, rows=rows, alongside=True)
         d.dispatch(
             "dsa_norm",
             (p, s.state, s.keys_raw, host.binding(f"{at}.indexer.k_norm.weight"), host.binding(f"{at}.indexer.k_norm.bias"), s.index_keys),
             {"width": self.index_dim, "stride": self.index_dim, "out_stride": self.index_dim, "eps_bits": self.index_eps_bits},
             x=rows,
         )
-        host.matmul(kernel, host.x, f"{at}.indexer.weights_proj.weight", s.index_weights, inputs=self.hidden, outputs=self.index_heads, rows=rows)
-        host.matmul(kernel, host.x, f"{at}.indexer.index_kpool_compress_gate", s.gates_new, inputs=self.hidden, outputs=self.index_dim, rows=rows)
+        host.matmul(kernel, host.x, f"{at}.indexer.weights_proj.weight", s.index_weights, inputs=self.hidden, outputs=self.index_heads, rows=rows, alongside=True)
+        host.matmul(kernel, host.x, f"{at}.indexer.index_kpool_compress_gate", s.gates_new, inputs=self.hidden, outputs=self.index_dim, rows=rows, alongside=True)
 
         # the pool: workgroup 0 files the chunk's gates into the cache, the others pool the groups
         # the chunk completes; then the scores and the positions they pick. The score dispatch
@@ -226,5 +229,7 @@ class SparseAttention:
         # count advanced after them: a dispatch of its own, for the attention's workgroups were
         # still reading the count while they gathered, and one that wrote it would race them
         d.dispatch("dsa_advance", (p, s.kv_new, s.cache_kv, s.state), {"kv_width": self.kv_width}, x=1)
-        host.matmul(kernel, s.attn, f"{at}.o_proj.weight", host.out, inputs=self.qk_width, outputs=self.hidden, rows=rows)
+        # the output matrix reads the attention's row, which stood before the advance, and the
+        # cache and the count it writes are nothing it reads
+        host.matmul(kernel, s.attn, f"{at}.o_proj.weight", host.out, inputs=self.qk_width, outputs=self.hidden, rows=rows, alongside=True)
         self.count = count + rows

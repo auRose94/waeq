@@ -38,7 +38,7 @@ from waeq.math_ops import eval_spline_quantile_pages, normalize_coords, pack_bit
 from waeq.shader.build import SHADERS, build, includes, source_text, spirv_path
 from waeq.shader.decode import Equations, PageData, decode, levels_bytes, of_basis, of_blob, of_entry, read_as_pages, readable_as_pages, weight_bytes, weights
 from waeq.shader.export import AXIS, NFC, SPIRV, axis_at, export_godot, nfc_tables
-from waeq.shader.model import FULL, Layer, RESIDENCIES, ROWS, ShaderCausalLM, WAVE_OUTPUTS, prompt_chunks, read_into, read_shape
+from waeq.shader.model import FULL, Layer, RESIDENCIES, ROWS, ShaderCausalLM, WAVE_OUTPUTS, placed, prompt_chunks, read_into, read_shape
 from waeq.shader.spirv import float_bits, pack, push_constant_bytes, push_constant_layout
 from waeq.shader.vk import Buffer, Device, HostError, devices
 from waeq.types import CodecConfig, EncodedBlob
@@ -284,6 +284,88 @@ def test_the_levels_a_thread_a_page_makes_are_the_decoded_weights_to_the_bit(dev
     numel = _record_tensor(width).numel()
     named = table[np.arange(numel) // 512, unpack_bits(blob.arrays["packed_idx"], numel, bits)]
     assert np.array_equal(named, decode(device, blob, equations=equations).view(np.uint16).reshape(-1))
+
+
+@requires_vulkan
+@pytest.mark.parametrize("bits", [4, 6])
+def test_an_expert_s_levels_are_made_in_the_one_dispatch_to_the_bit(device, equations, bits: int) -> None:
+    """The levels of an expert's three recorded tensors, which `levels_of_expert` makes in the
+    one dispatch: a row of it a tensor, over pages whose counts and layouts differ, they are the
+    tensor at a time kernel's to the bit, and through the coordinates they give the decoded
+    weights. The three lie side by side in one payload, as the residency `stream` reads them,
+    and their levels go side by side into one buffer."""
+    blobs = [encode_tensor("w", _record_tensor(width), CodecConfig(codec="spline_quantile", bits=bits, page_size=512, curve_record=width)) for width in (67, 73, 35)]
+    raws, datas = zip(*(of_blob(blob) for blob in blobs))
+    bases = []
+    at = 0
+    for raw in raws:
+        bases.append(at)
+        at += (len(raw) + 255) // 256 * 256
+    payload = device.buffer(at + 256)
+    for raw, base in zip(raws, bases):
+        payload.write(raw, base)
+    # a tensor's arrays are the binding's: each section is bound where it begins, and the arrays
+    # are the blob's own, as the residency `stream` reads an expert's matrices into a room
+    parts = [((payload, base), data) for base, data in zip(bases, datas)]
+    spans = [(levels_bytes(data) + 255) // 256 * 256 for _binding, data in parts]
+    starts = [0, spans[0], spans[0] + spans[1]]
+    out = device.buffer(sum(spans) + 256)
+    device.begin()
+    equations.levels_of_expert(parts, [(out, start) for start in starts])
+    device.submit()
+    for index, ((blob, (binding, data)), start, span) in enumerate(zip(zip(blobs, parts), starts, spans)):
+        held = out.read(np.empty(span // 4, np.uint32), start)
+        pages, per_page = int(data.meta["num_pages"]), 1 << bits
+        table = held.view(np.uint16)[: pages * per_page].reshape(pages, per_page)
+        # the levels are the tensor at a time kernel's, to the bit
+        device.begin()
+        alone = equations.levels(binding, data)
+        device.submit()
+        assert np.array_equal(table, alone.read(np.empty(alone.size // 4, np.uint32)).view(np.uint16)[: pages * per_page].reshape(pages, per_page))
+        # and through the coordinates, the decoded weights'
+        numel = int(np.prod(data.shape))
+        named = table[np.arange(numel) // 512, unpack_bits(blob.arrays["packed_idx"], numel, bits)]
+        assert np.array_equal(named, decode(device, blob, equations=equations).reshape(-1).view(np.uint16)), index
+
+
+@requires_vulkan
+def test_an_expert_s_levels_are_one_dispatch(device, equations, monkeypatch) -> None:
+    """The three tensors' levels are the one dispatch: `levels_expert_record`, over the most
+    pages' workgroups and a row a tensor. A tensor whose knots are not records goes back to
+    `levels`, a dispatch a tensor, where the other kernel takes a page a workgroup."""
+    asked: list[tuple[str, int, int]] = []  # a kernel, and the workgroups it was given
+    dispatch = device.dispatch
+
+    def kept(kernel, buffers, push, **how):
+        asked.append((kernel, how.get("x", 1), how.get("y", 1)))
+        return dispatch(kernel, buffers, push, **how)
+
+    monkeypatch.setattr(device, "dispatch", kept)
+    blobs = [encode_tensor("w", _record_tensor(width), CodecConfig(codec="spline_quantile", bits=4, page_size=512, curve_record=width)) for width in (67, 73, 35)]
+    raws, datas = zip(*(of_blob(blob) for blob in blobs))
+    bases = []
+    at = 0
+    for raw in raws:
+        bases.append(at)
+        at += (len(raw) + 255) // 256 * 256
+    payload = device.buffer(at + 256)
+    for raw, base in zip(raws, bases):
+        payload.write(raw, base)
+    parts = [((payload, base), data) for base, data in zip(bases, datas)]
+    device.begin()
+    equations.levels_of_expert(parts, [device.buffer(levels_bytes(data)) for _binding, data in parts])
+    device.submit()
+    pages = [int(data.meta["num_pages"]) for _binding, data in parts]
+    assert asked == [("levels_expert_record", (max(pages) + 63) // 64, 3)], asked
+    plain = encode_tensor("w", _tensors()["gaussian"], CodecConfig(codec="spline_quantile", bits=4, page_size=512))
+    raw_plain, data_plain = of_blob(plain)
+    payload_plain = device.buffer((len(raw_plain) + 255) // 256 * 256 + 256)
+    payload_plain.write(raw_plain)
+    asked.clear()
+    device.begin()
+    equations.levels_of_expert([((payload_plain, 0), data_plain)] * 3, [device.buffer(levels_bytes(data_plain)) for _ in range(3)])
+    device.submit()
+    assert [name for name, _x, _y in asked] == ["decode_spline_quantile"] * 3, asked
 
 
 @requires_vulkan

@@ -162,7 +162,8 @@ class Host:
     """What ``SparseAttention`` may assume of the runtime's ``ShaderCausalLM``, by the ``linear``
     and ``linear16`` kernels as ``_linear`` dispatches them: a matrix is
     ``out[:rows, :outputs] = x[:rows, :inputs] @ W.T``, weights and gains the float16 of the
-    archive's tensors, float32 in and out."""
+    archive's tensors, float32 in and out. ``alongside`` is the runtime's `alongside`: a matrix
+    that needs nothing the dispatch before it wrote is recorded as the independent one."""
 
     def __init__(self, device: Device, state: dict[str, torch.Tensor]):
         self.device = device
@@ -184,13 +185,14 @@ class Host:
         """The parameter block a step reads its rows from, before the batch is begun."""
         self.params.write(np.array([0, rows, 0, 0], np.uint32))
 
-    def matmul(self, kernel: str, x, weight: str, out, *, inputs: int, outputs: int, rows: int) -> None:
+    def matmul(self, kernel: str, x, weight: str, out, *, inputs: int, outputs: int, rows: int, alongside: bool = False) -> None:
         self.device.dispatch(
             kernel,
             (self.params, x, self._tensors[weight], out, None, self.chosen),
             {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 0, "select": 0, "per_row": 0},
             x=(outputs + 3) // 4,
             y=1,
+            independent=alongside,
         )
 
     def binding(self, name: str):

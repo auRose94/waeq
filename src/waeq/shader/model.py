@@ -982,10 +982,11 @@ class ShaderCausalLM:
         wrote onto."""
         return self.block_out
 
-    def matmul(self, kernel: str, x: Buffer, weight: str, out: Buffer, *, inputs: int, outputs: int, rows: int = 1) -> None:
+    def matmul(self, kernel: str, x: Buffer, weight: str, out: Buffer, *, inputs: int, outputs: int, rows: int = 1, alongside: bool = False) -> None:
         """What a block asks its host for a matrix: the rows of `out` are those of `x` under the
-        tensor's float16, read as pages where the residency does."""
-        self._linear(kernel, x, weight, out, inputs=inputs, outputs=outputs)
+        tensor's float16, read as pages where the residency does. `alongside` is `_linear`'s: a
+        matrix that needs nothing the dispatch before it wrote is left to run beside it."""
+        self._linear(kernel, x, weight, out, inputs=inputs, outputs=outputs, alongside=alongside)
 
     def binding(self, name: str) -> Buffer | tuple[Buffer, int]:
         """What a block asks its host for a tensor of one dimension."""
@@ -1555,10 +1556,11 @@ class ShaderCausalLM:
             self._counts[rows].write(np.array([0, rows, 0, 0, 0, 0, 0, 0], np.uint32))
         return self._counts[rows]
 
-    def _slice(self, source: Buffer, target: Buffer, width: int, stride: int, skip: int, rows: int) -> None:
+    def _slice(self, source: Buffer, target: Buffer, width: int, stride: int, skip: int, rows: int, independent: bool = False) -> None:
         """Copy `width` floats of each row of `source`, from `skip` into the row, into `target`,
-        where a kernel that binds whole buffers can read them as rows of their own."""
-        self.device.dispatch("slice", (self.params, source, target), {"width": width, "stride": stride, "skip": skip}, x=(width + 63) // 64, y=rows)
+        where a kernel that binds whole buffers can read them as rows of their own. `independent`
+        is the dispatch's: one that reads nothing the dispatch before it wrote runs alongside it."""
+        self.device.dispatch("slice", (self.params, source, target), {"width": width, "stride": stride, "skip": skip}, x=(width + 63) // 64, y=rows, independent=independent)
 
     def _evaluate(self, layer: int) -> None:
         """Record the equations of a layer's tensors, as far as a step evaluates them itself.
@@ -1607,8 +1609,9 @@ class ShaderCausalLM:
             # a row of the one output is the queries, then the keys, then the values: each comes out
             # into a buffer of its own, where the next kernels read rows at their own stride
             self._slice(self.qkv, self.q, s.q_width, fused, 0, rows)
-            self._slice(self.qkv, self.k, s.kv_width, fused, s.q_width, rows)
-            self._slice(self.qkv, self.v, s.kv_width, fused, s.q_width + s.kv_width, rows)
+            # the keys and the values read the one output, which the queries' cutting does not touch
+            self._slice(self.qkv, self.k, s.kv_width, fused, s.q_width, rows, independent=True)
+            self._slice(self.qkv, self.v, s.kv_width, fused, s.q_width + s.kv_width, rows, independent=True)
         elif s.gated:
             # the query matrix makes a head's queries and, after them, a gate of its own: the
             # queries come out into a buffer of their own, and the gate is read where it was left
@@ -1653,14 +1656,17 @@ class ShaderCausalLM:
             # a head at a time, over its own coordinates, before anything is turned. Into buffers
             # of their own: a kernel that wrote over what it read would have one buffer bound as
             # read-only and as writable at once, which Vulkan leaves undefined, and a device may
-            # then read what was written: Godot's did, and gave another answer every run.
-            for values, heads, out, part in ((self.q, s.heads, self.qn, "q"), (self.k, s.kv_heads, self.kn, "k")):
+            # then read what was written: Godot's did, and gave another answer every run. The
+            # keys' norm runs alongside the queries': what it reads was written before them, and
+            # it writes a buffer of its own.
+            for index, (values, heads, out, part) in enumerate(((self.q, s.heads, self.qn, "q"), (self.k, s.kv_heads, self.kn, "k"))):
                 gain = f"{at}.self_attn.{part}_norm.weight"
                 d.dispatch(
                     "rmsnorm",
                     (self.params, values, self._binding(gain) if gain in self._tensors else self._ones, out),
                     {"hidden": s.head_dim, "stride": s.head_dim, "eps_bits": self._eps_bits, "flags": int(s.plus_one)},
                     x=heads * rows,
+                    independent=index > 0,
                 )
             q, k = self.qn, self.kn
         else:
@@ -1835,11 +1841,14 @@ class ShaderCausalLM:
         out = self.x if out is None else out
         if s.fused_feed:
             self._linear(kernel, inp, f"{at}.mlp.gate_up_proj.weight", self.gate_up, inputs=s.hidden, outputs=2 * s.intermediate)
-            # a row of the one output is the gate, then the up
+            # a row of the one output is the gate, then the up: the up's cutting reads what the
+            # matrix wrote, which the gate's cutting does not touch
             self._slice(self.gate_up, self.gate, s.intermediate, 2 * s.intermediate, 0, rows)
-            self._slice(self.gate_up, self.up, s.intermediate, 2 * s.intermediate, s.intermediate, rows)
+            self._slice(self.gate_up, self.up, s.intermediate, 2 * s.intermediate, s.intermediate, rows, independent=True)
         else:
-            for name, target in (("gate", self.gate), ("up", self.up)):
+            # the up matrix needs nothing the gate's wrote: both read the normed rows and write a
+            # buffer of their own
+            for index, (name, target) in enumerate((("gate", self.gate), ("up", self.up))):
                 self._linear(
                     kernel,
                     inp,
@@ -1848,6 +1857,7 @@ class ShaderCausalLM:
                     inputs=s.hidden,
                     outputs=s.intermediate,
                     bias=self._bias(f"{at}.mlp.{name}_proj.bias"),
+                    alongside=index > 0,
                 )
         self._swiglu(self.up, self.gate, s.intermediate, rows)
         self._linear(

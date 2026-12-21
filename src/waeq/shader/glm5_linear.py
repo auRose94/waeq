@@ -126,10 +126,11 @@ class LinearAttention:
         host, device = self.host, self.host.device
         qkv, dim, heads = self.qkv, self.head_dim, self.heads
 
-        # the queries, keys and values, into their blocks of one buffer
+        # the queries, keys and values, into their blocks of one buffer: the three read the
+        # block's input alone, and the convolution waits for the last of them
         host.matmul(kernel, host.x, f"{self._tree}.q_proj.weight", (self.mixed, 0), inputs=self.hidden, outputs=qkv, rows=rows)
-        host.matmul(kernel, host.x, f"{self._tree}.k_proj.weight", (self.mixed, 4 * self._part_stride), inputs=self.hidden, outputs=qkv, rows=rows)
-        host.matmul(kernel, host.x, f"{self._tree}.v_proj.weight", (self.mixed, 8 * self._part_stride), inputs=self.hidden, outputs=qkv, rows=rows)
+        host.matmul(kernel, host.x, f"{self._tree}.k_proj.weight", (self.mixed, 4 * self._part_stride), inputs=self.hidden, outputs=qkv, rows=rows, alongside=True)
+        host.matmul(kernel, host.x, f"{self._tree}.v_proj.weight", (self.mixed, 8 * self._part_stride), inputs=self.hidden, outputs=qkv, rows=rows, alongside=True)
         # the convolution at the door, over what the state holds, and its silu
         device.dispatch(
             "kda_conv",
@@ -138,12 +139,14 @@ class LinearAttention:
             {"qkv": qkv, "part_stride": self._part_stride, "conv_dim": self.conv_dim, "kernel": self.conv_kernel},
             x=(self.conv_dim + 63) // 64,
         )
-        # the forget gate's two, a head's share, and the norm's gate: narrow matrices of their own
-        host.matmul(kernel, host.x, f"{self._tree}.f_a_proj.weight", self.f_a, inputs=self.hidden, outputs=dim, rows=rows)
-        host.matmul(kernel, host.x, f"{self._tree}.b_proj.weight", self.b, inputs=self.hidden, outputs=heads, rows=rows)
-        host.matmul(kernel, host.x, f"{self._tree}.g_a_proj.weight", self.g_a, inputs=self.hidden, outputs=dim, rows=rows)
+        # the forget gate's two, a head's share, and the norm's gate: narrow matrices of their
+        # own, which read the block's input alone, as the wide one of each pair reads what its
+        # narrow one wrote and is waited for
+        host.matmul(kernel, host.x, f"{self._tree}.f_a_proj.weight", self.f_a, inputs=self.hidden, outputs=dim, rows=rows, alongside=True)
+        host.matmul(kernel, host.x, f"{self._tree}.b_proj.weight", self.b, inputs=self.hidden, outputs=heads, rows=rows, alongside=True)
+        host.matmul(kernel, host.x, f"{self._tree}.g_a_proj.weight", self.g_a, inputs=self.hidden, outputs=dim, rows=rows, alongside=True)
         host.matmul(kernel, self.f_a, f"{self._tree}.f_b_proj.weight", self.f_b, inputs=dim, outputs=qkv, rows=rows)
-        host.matmul(kernel, self.g_a, f"{self._tree}.g_b_proj.weight", self.g_b, inputs=dim, outputs=qkv, rows=rows)
+        host.matmul(kernel, self.g_a, f"{self._tree}.g_b_proj.weight", self.g_b, inputs=dim, outputs=qkv, rows=rows, alongside=True)
         # the rule over the state, a row at a time, and the output under its norm and its gate
         device.dispatch(
             "kda_step",

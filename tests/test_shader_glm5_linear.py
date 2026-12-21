@@ -237,7 +237,7 @@ class Host:
     def binding(self, name: str):
         return self._held[name]
 
-    def matmul(self, kernel: str, x, weight: str, out, *, inputs: int, outputs: int, rows: int) -> None:
+    def matmul(self, kernel: str, x, weight: str, out, *, inputs: int, outputs: int, rows: int, alongside: bool = False) -> None:
         buffer, at = out if isinstance(out, tuple) else (out, 0)
         self.device.dispatch(
             kernel,
@@ -245,6 +245,7 @@ class Host:
             {"inputs": inputs, "outputs": outputs, "x_stride": inputs, "y_stride": outputs, "flags": 0, "select": 0, "per_row": 0},
             x=(outputs + 3) // 4,
             y=rows,
+            independent=alongside,
         )
 
 

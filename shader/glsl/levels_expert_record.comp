@@ -1,0 +1,251 @@
+#version 450
+
+// The levels alone of an expert's three tensors, whose knot values come from curve records
+// (`spline_quantile`, docs/curve-records.md), in the one dispatch: gate, up and down are bound
+// each through bindings of their own, and the dispatch's second workgroup dimension names the
+// row, the tensor, a thread of whose pages takes. A thread a page, nothing shared, no barrier,
+// as `levels_spline_record` is; that kernel takes a tensor a dispatch, where the residency
+// `stream` has an expert's three to make at every cut.
+//
+// What the levels of a tensor's pages all share is not made a page at a time. The knots' places,
+// and at each level's place on the u axis the interval the place falls in and the four of the
+// Hermite basis there, depend on the archive's codec parameters alone, and the host makes them
+// once for a tensor into the buffer of binding 6 (`Equations.levels_of_expert`), in the
+// arithmetic of `pchip_eval`, float32 and in the order of this family's own, a quotient as
+// `exact_div` rounds. What is a page's own is the knots out of its record, the running maximum
+// over them, and the slopes of its curve through them: those are `levels_spline_record`'s
+// operation for operation, in single precision with nothing contracted or reassociated
+// (`precise`), every quotient by exact_div and float16 by hand (waeq_float.glsl). So a level is
+// the Python decoder's to the bit, and the weights the matrix kernels multiply from it are
+// unchanged. A record keeps two tails and six inner knots, so a page has eight knots here and
+// nothing else; pages whose knot values are float16 in the archive take the other kernel.
+//
+// The knots, their places and their slopes are a thread's own, in arrays indexed by constants
+// alone, that they stay in registers; the interval a level falls in is read from the host's
+// basis, and the knots of the interval are taken by selects. The arrays are not `precise`, as
+// the other kernel's in shared memory are not: the arithmetic that reads them is, value by
+// value. Marked `precise` and passed along as parameters, they gave levels on the Radeon 8060S
+// under RADV that did not depend on the page.
+
+#include "waeq_float.glsl"
+
+layout(local_size_x = 64) in;
+
+// The three tensors' payloads, as whole words, each bound from where the tensor's arrays begin.
+layout(std430, binding = 0) readonly buffer Payload0 { uint words[]; } payload0;
+layout(std430, binding = 1) readonly buffer Payload1 { uint words[]; } payload1;
+layout(std430, binding = 2) readonly buffer Payload2 { uint words[]; } payload2;
+// The three tensors' levels, float16 two to a word, `levels / 2` words a page, each bound from
+// where they go.
+layout(std430, binding = 3) buffer Levels0 { uint words[]; } out0;
+layout(std430, binding = 4) buffer Levels1 { uint words[]; } out1;
+layout(std430, binding = 5) buffer Levels2 { uint words[]; } out2;
+// The three rows' shares of the curve's own, a share a row: the knots' places, float32, then at
+// each of the `levels` places on the u axis the four of the basis and the interval, a share
+// beginning at the word its row's push constant says.
+layout(std430, binding = 6) readonly buffer Basis { uint words[]; } basis;
+
+layout(push_constant) uniform Push {
+    uint num_pages0;   // pages the first tensor has, and so for the second and the third
+    uint num_pages1;
+    uint num_pages2;
+    uint levels0;      // levels in a page's curve, 2^bits, of the first, and so for the others
+    uint levels1;
+    uint levels2;
+    uint out_at0;      // byte of the first level's word in the first output, and so on
+    uint out_at1;
+    uint out_at2;
+    uint rec_at0;      // byte of the first page's record in the first binding, and so on
+    uint rec_at1;
+    uint rec_at2;
+    uint rec_bits0;    // bits a record takes, of the first, and so on
+    uint rec_bits1;
+    uint rec_bits2;
+    uint tpl_at0;      // byte of the first curve template in the first binding, int16, six a curve
+    uint tpl_at1;
+    uint tpl_at2;
+    uint steps_at0;    // byte of the first step exponent in the first binding, uint8, six of them
+    uint steps_at1;
+    uint steps_at2;
+    uint curve_bits0;  // bits of a record's curve index, of the first, and so on
+    uint curve_bits1;
+    uint curve_bits2;
+    uint inner_bits0;  // bits of a record's inner residual, of the first, and so on
+    uint inner_bits1;
+    uint inner_bits2;
+    uint basis_at0;    // word of the first tensor's share of the basis, and so for the others
+    uint basis_at1;
+    uint basis_at2;
+};
+
+const uint KNOTS = 8u;
+
+// The row this dispatch's second workgroup dimension names.
+uint row_of() {
+    return gl_GlobalInvocationID.y;
+}
+
+// The one of three values the row names: what a push constant says a row's own.
+uint of_row(uint zero, uint one, uint two) {
+    uint row = row_of();
+    return row == 0u ? zero : (row == 1u ? one : two);
+}
+
+// A word of the row's payload.
+uint payload_word(uint at) {
+    uint row = row_of();
+    if (row == 0u) return payload0.words[at];
+    if (row == 1u) return payload1.words[at];
+    return payload2.words[at];
+}
+
+// A word of the row's levels, written from the word `at` of them, past the byte `out_at` names.
+void write_word(uint out_at, uint at, uint word) {
+    uint row = row_of();
+    if (row == 0u) out0.words[(out_at >> 2u) + at] = word;
+    else if (row == 1u) out1.words[(out_at >> 2u) + at] = word;
+    else out2.words[(out_at >> 2u) + at] = word;
+}
+
+// The field of `width` bits at `at` bits into the records, least significant bit first, counted
+// in bits from the word that the byte offset `rec_at` begins in.
+uint record_field(uint rec_at, uint at, uint width) {
+    uint bit = 8u * (rec_at & 3u) + at;
+    uint word = (rec_at >> 2) + (bit >> 5);
+    uint shift = bit & 31u;
+    uint value = payload_word(word) >> shift;
+    // a field that crosses a word continues in the next one
+    if (shift + width > 32u) value |= payload_word(word + 1u) << (32u - shift);
+    return value & ((1u << width) - 1u);
+}
+
+// A curve's k-th inner knot, int16 two to a word.
+int template_of(uint tpl_at, uint curve, uint k) {
+    uint half_index = (tpl_at >> 1) + curve * 6u + k;
+    uint halves = (payload_word(half_index >> 1) >> (16u * (half_index & 1u))) & 0xFFFFu;
+    return halves < 0x8000u ? int(halves) : int(halves) - 0x10000;
+}
+
+// and the step exponent of the same knot, uint8 four to a word.
+uint step_of(uint steps_at, uint k) {
+    uint word = (steps_at >> 2) + (k >> 2);
+    return (payload_word(word) >> (8u * (k & 3u))) & 0xFFu;
+}
+
+// One knot value out of a page's record: `m` is the float16 maximum, `end` says the last knot is
+// the tail it is, `curve` names the page's curve, and `t` the other tail's share of `m`. The
+// last knot is +m where end says the last is the tail, and -m where it says the first is; the
+// remaining tail is its share of m signed the other way, and +0 when the share is 0, whichever
+// end. Every knot is a product exact in single precision rounded once to float16.
+precise float knot_of(uint rec_at, uint rec_bits, uint curve_bits, uint inner_bits, uint tpl_at, uint steps_at, uint at, uint end, uint t, uint curve, precise float m, uint k) {
+    if (k == 0u || k == KNOTS - 1u) {
+        precise float other = 0.0;
+        if (t != 0u) {
+            precise float share = float(t) * (1.0 / 256.0) * m;
+            other = end == 1u ? -share : share;
+        }
+        precise float value = k == KNOTS - 1u ? (end == 1u ? m : other) : (end == 1u ? other : -m);
+        return f16_bits_to_f32(f32_to_f16_bits(value));
+    }
+    uint field = record_field(rec_at, at + 25u + curve_bits + (k - 1u) * inner_bits, inner_bits);
+    int residual = int(field);
+    if (inner_bits != 0u && field >= (1u << (inner_bits - 1u))) residual -= 1 << int(inner_bits);
+    int whole = template_of(tpl_at, curve, k - 1u) + residual;
+    precise float scale = uintBitsToFloat((127u - step_of(steps_at, k - 1u)) << 23u);  // 2^-step
+    return f16_bits_to_f32(f32_to_f16_bits(m * float(whole) * scale));
+}
+
+// One-sided shape-preserving end slope (Fritsch-Butland).
+precise float end_slope(precise float h_a, precise float h_b, precise float del_a, precise float del_b) {
+    precise float numerator = (2.0 * h_a + h_b) * del_a - h_a * del_b;
+    precise float d = exact_div(numerator, h_a + h_b);
+    if (d * del_a <= 0.0) d = 0.0;
+    bool opposite = del_a * del_b <= 0.0;
+    bool too_big = abs(d) > 3.0 * abs(del_a);
+    if (opposite && too_big) d = 3.0 * del_a;
+    return d;
+}
+
+// The k-th of eight, chosen at run time and read by selects alone: `which` is 0 to 7.
+precise float eighth(precise float v[KNOTS], uint which) {
+    precise float chosen = v[0];
+    for (uint i = 1u; i < KNOTS; i++)
+        chosen = which == i ? v[i] : chosen;
+    return chosen;
+}
+
+// The curve through the knots `y` with the slopes `m` at the level's place on the u axis, as
+// float16 bits: the interval `level` falls in and the four of the Hermite basis there are the
+// host's share of the basis, past the knots' places, and the knots and their slopes the page's
+// own, read by selects.
+uint level_bits(uint levels, uint basis_at, float y[KNOTS], float m[KNOTS], uint level) {
+    uint at = basis_at + KNOTS;
+    uint j = basis.words[at + 4u * levels + level];
+    precise float h00 = uintBitsToFloat(basis.words[at + level]);
+    precise float h10 = uintBitsToFloat(basis.words[at + levels + level]);
+    precise float h01 = uintBitsToFloat(basis.words[at + 2u * levels + level]);
+    precise float h11 = uintBitsToFloat(basis.words[at + 3u * levels + level]);
+    precise float y0 = eighth(y, j);
+    precise float y1 = eighth(y, j + 1u);
+    precise float m0 = eighth(m, j);
+    precise float m1 = eighth(m, j + 1u);
+    return f32_to_f16_bits(h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1);
+}
+
+void main() {
+    uint page = gl_GlobalInvocationID.x;
+    uint num_pages = of_row(num_pages0, num_pages1, num_pages2);
+    if (page >= num_pages) return;
+    uint levels = of_row(levels0, levels1, levels2);
+    uint rec_at = of_row(rec_at0, rec_at1, rec_at2);
+    uint rec_bits = of_row(rec_bits0, rec_bits1, rec_bits2);
+    uint tpl_at = of_row(tpl_at0, tpl_at1, tpl_at2);
+    uint steps_at = of_row(steps_at0, steps_at1, steps_at2);
+    uint curve_bits = of_row(curve_bits0, curve_bits1, curve_bits2);
+    uint inner_bits = of_row(inner_bits0, inner_bits1, inner_bits2);
+    uint basis_at = of_row(basis_at0, basis_at1, basis_at2);
+    // the knots' places, the host's share of the basis, and the knot values of this page out of
+    // its record
+    float x[KNOTS];
+    float y[KNOTS];
+    float m[KNOTS];
+    for (uint i = 0u; i < KNOTS; i++) x[i] = uintBitsToFloat(basis.words[basis_at + i]);
+    uint at = page * rec_bits;
+    uint end = record_field(rec_at, at + 16u, 1u);
+    uint t = record_field(rec_at, at + 17u, 8u);
+    uint curve = record_field(rec_at, at + 25u, curve_bits);
+    precise float most = f16_bits_to_f32(record_field(rec_at, at, 16u));
+    for (uint k = 0u; k < KNOTS; k++) y[k] = knot_of(rec_at, rec_bits, curve_bits, inner_bits, tpl_at, steps_at, at, end, t, curve, most, k);
+    // a running maximum over the knots, the first knot's on first, and a knot that is zero is +0
+    // after it, the pattern 0x0000, whichever way it got there: it was zero, or too small for float16
+    for (uint k = 1u; k < KNOTS; k++) y[k] = max(y[k - 1u], y[k]);
+    for (uint k = 0u; k < KNOTS; k++) y[k] = y[k] == 0.0 ? 0.0 : y[k];
+
+    // the slopes: a one-sided slope at the two ends, and between them a weighted harmonic mean of
+    // the secants either side where they share a sign, zero where they do not
+    m[0] = end_slope(x[1] - x[0], x[2] - x[1], exact_div(y[1] - y[0], x[1] - x[0]), exact_div(y[2] - y[1], x[2] - x[1]));
+    m[KNOTS - 1u] = end_slope(
+        x[KNOTS - 1u] - x[KNOTS - 2u], x[KNOTS - 2u] - x[KNOTS - 3u],
+        exact_div(y[KNOTS - 1u] - y[KNOTS - 2u], x[KNOTS - 1u] - x[KNOTS - 2u]),
+        exact_div(y[KNOTS - 2u] - y[KNOTS - 3u], x[KNOTS - 2u] - x[KNOTS - 3u])
+    );
+    for (uint k = 1u; k < KNOTS - 1u; k++) {
+        precise float d0 = exact_div(y[k] - y[k - 1u], x[k] - x[k - 1u]);
+        precise float d1 = exact_div(y[k + 1u] - y[k], x[k + 1u] - x[k]);
+        precise float h0 = x[k] - x[k - 1u];
+        precise float h1 = x[k + 1u] - x[k];
+        precise float w1 = 2.0 * h1 + h0;
+        precise float w2 = h1 + 2.0 * h0;
+        precise float denominator = exact_div(w1, d0) + exact_div(w2, d1);
+        m[k] = 0.0;
+        if (d0 * d1 > 0.0) m[k] = exact_div(w1 + w2, denominator);
+    }
+
+    // the levels as float16, two to a word, where the weights would have gone
+    uint out_at = of_row(out_at0, out_at1, out_at2);
+    for (uint w = 0u; w < levels / 2u; w++) {
+        uint one = level_bits(levels, basis_at, y, m, 2u * w);
+        uint two = level_bits(levels, basis_at, y, m, 2u * w + 1u);
+        write_word(out_at, page * (levels / 2u) + w, one | (two << 16u));
+    }
+}
