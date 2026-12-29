@@ -258,7 +258,14 @@ enum { MAPPED, DEVICE_MEMORY, STAGING };
  * buffer the host maps takes the one it caches first, for the same reason. Where the GPU is
  * integrated, its memory being the host's own, such a buffer takes the type the host caches
  * before the device's own uncached one, with nothing lost at the GPU's end: a step under
- * `equations` reads the whole archive from one, and takes the same under either. */
+ * `equations` reads the whole archive from one, and takes the same under either.
+ *
+ * Where the two are not the host's own memory split one way, that order costs: a Windows iGPU
+ * whose firmware has carved most of the RAM out as the device's own keeps what the host caches
+ * in what the system has left, some 16 GiB of 128, and a model holding more than that is refused
+ * at submit. WQ_VK_LOCAL_FIRST in the environment takes the device's own, host-visible type
+ * before the host's cached one, where that is: what the host writes into it, it writes
+ * uncached. */
 static void memory_types_in_order(const WqVk *v, int want, uint32_t bits, uint32_t *order, int *count) {
     const uint32_t host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     const uint32_t coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -281,6 +288,14 @@ static void memory_types_in_order(const WqVk *v, int want, uint32_t bits, uint32
         {local | host, 0},
         {host, 0},
     };
+    const uint32_t shared_local_first[][2] = {   // the same, the device's own before what the host caches
+        {local | host | coherent | cached, 0},
+        {local | host | coherent, 0},
+        {host | coherent | cached, 0},
+        {host | coherent, 0},
+        {local | host, 0},
+        {host, 0},
+    };
     const uint32_t own[][2] = {
         {local, host},
         {local, 0},
@@ -294,9 +309,11 @@ static void memory_types_in_order(const WqVk *v, int want, uint32_t bits, uint32
         {local | host | coherent, 0},
         {host, 0},
     };
+    const int local_first = want == MAPPED && getenv("WQ_VK_LOCAL_FIRST") != NULL;
     const uint32_t(*passes)[2] =
         want == DEVICE_MEMORY ? own : want == STAGING ? staging
-        : v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? shared : mapped;
+        : v->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? mapped
+        : local_first ? shared_local_first : shared;
     const int counts[] = {6, 4, 5};
     int n = 0;
     for (int p = 0; p < counts[want]; p++)

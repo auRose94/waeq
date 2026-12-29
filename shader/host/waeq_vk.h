@@ -27,55 +27,63 @@ extern "C" {
 #define WQ_BINDINGS 8
 #define WQ_PUSH_MAX 128
 
+/* A function of the library's interface, which the library built from this file exports. A
+ * Windows DLL exports nothing unless a function says so; the others export everything. */
+#ifdef _WIN32
+#define WQ_API __declspec(dllexport)
+#else
+#define WQ_API
+#endif
+
 typedef struct WqVk WqVk;
 
 /* The names of the devices wq_create can open, one a line as "index<TAB>name<TAB>kind",
  * where kind is discrete, integrated, virtual or cpu. Writes at most `cap` bytes. */
-int wq_devices(char *out, size_t cap);
+WQ_API int wq_devices(char *out, size_t cap);
 
 /* Open a device: `index` is a line of wq_devices, or -1 for the best one there is, which is
  * hardware when any is present. WQ_VK_DEVICE in the environment overrides `index`, and
  * WQ_VK_VALIDATE=1 asks for the validation layers where they are installed. */
-WqVk *wq_create(int index);
-void wq_destroy(WqVk *vk);
-const char *wq_error(void);
+WQ_API WqVk *wq_create(int index);
+WQ_API void wq_destroy(WqVk *vk);
+WQ_API const char *wq_error(void);
 
 /* The device's name, its kind (0 cpu, 1 virtual, 2 integrated, 3 discrete), the shared
  * memory a workgroup may use and the largest range a storage buffer binding may cover. */
-int wq_info(WqVk *vk, char *name, size_t cap, int *kind, uint64_t *max_shared, uint64_t *max_range);
+WQ_API int wq_info(WqVk *vk, char *name, size_t cap, int *kind, uint64_t *max_shared, uint64_t *max_range);
 
 /* A buffer of `size` bytes. `device_local` 0 asks for memory the host can map, which on an
  * APU or a GPU with a large BAR is the device's own memory and needs no copy; 1 asks for the
  * device's own memory first and falls back to mapped memory where there is none. */
-uint32_t wq_buffer(WqVk *vk, uint64_t size, int device_local);
+WQ_API uint32_t wq_buffer(WqVk *vk, uint64_t size, int device_local);
 
 /* Free a buffer. A batch still recorded may bind it, so the buffer stays until no recorded
  * batch does: the other batches are left as they are, and run again. */
-void wq_free(WqVk *vk, uint32_t buffer);
-uint64_t wq_size(WqVk *vk, uint32_t buffer);
+WQ_API void wq_free(WqVk *vk, uint32_t buffer);
+WQ_API uint64_t wq_size(WqVk *vk, uint32_t buffer);
 
 /* The mapping of a host-visible buffer, or NULL for one in device memory. */
-void *wq_map(WqVk *vk, uint32_t buffer);
+WQ_API void *wq_map(WqVk *vk, uint32_t buffer);
 
 /* Make bytes the host wrote through a mapping, and not through wq_write, the device's: nothing
  * where the mapping is coherent, as on an integrated GPU. `offset` and `size` bound what was
  * written. */
-int wq_flush(WqVk *vk, uint32_t buffer, uint64_t offset, uint64_t size);
+WQ_API int wq_flush(WqVk *vk, uint32_t buffer, uint64_t offset, uint64_t size);
 
 /* Copy to and from a buffer. A buffer in device memory goes through a staging copy. A copy
  * lands before any batch recorded after it runs, so a batch being recorded may be written to. */
-int wq_write(WqVk *vk, uint32_t buffer, uint64_t offset, const void *data, uint64_t size);
-int wq_read(WqVk *vk, uint32_t buffer, uint64_t offset, void *data, uint64_t size);
+WQ_API int wq_write(WqVk *vk, uint32_t buffer, uint64_t offset, const void *data, uint64_t size);
+WQ_API int wq_read(WqVk *vk, uint32_t buffer, uint64_t offset, void *data, uint64_t size);
 
 /* A compute pipeline from SPIR-V. `push_bytes` is what its dispatches pass, 0 for none. */
-uint32_t wq_pipeline(WqVk *vk, const void *spirv, size_t bytes, uint32_t push_bytes);
+WQ_API uint32_t wq_pipeline(WqVk *vk, const void *spirv, size_t bytes, uint32_t push_bytes);
 
 /* Start a batch in slot `slot` (0 to 7). Any batch recorded in that slot before is dropped. */
-int wq_begin(WqVk *vk, int slot);
+WQ_API int wq_begin(WqVk *vk, int slot);
 
 /* One dispatch in the batch: buffer `buffers[i]` at `offsets[i]` goes to binding i, and 0
  * leaves that binding unbound. The binding covers the buffer from its offset to its end. */
-int wq_dispatch(
+WQ_API int wq_dispatch(
     WqVk *vk,
     uint32_t pipeline,
     const uint32_t *buffers,
@@ -88,7 +96,7 @@ int wq_dispatch(
 
 /* The same, for a dispatch that needs nothing the dispatches before it wrote: it is left to
  * run alongside them. A dispatch through wq_dispatch after it waits for all of them. */
-int wq_dispatch_independent(
+WQ_API int wq_dispatch_independent(
     WqVk *vk,
     uint32_t pipeline,
     const uint32_t *buffers,
@@ -100,13 +108,13 @@ int wq_dispatch_independent(
     uint32_t z);
 
 /* End the batch, run it and wait for it. It stays recorded. */
-int wq_submit(WqVk *vk);
+WQ_API int wq_submit(WqVk *vk);
 
 /* Run the batch recorded in `slot` again, as it was recorded, and wait for it. */
-int wq_replay(WqVk *vk, int slot);
+WQ_API int wq_replay(WqVk *vk, int slot);
 
 /* How many dispatches the batch recorded in `slot` holds: 0 when none is. */
-uint32_t wq_batch_length(WqVk *vk, int slot);
+WQ_API uint32_t wq_batch_length(WqVk *vk, int slot);
 
 #ifdef __cplusplus
 }
