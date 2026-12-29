@@ -70,5 +70,7 @@ jobs:
 
       - name: Run the shader tests
         # the last file holds the Godot side of the tokenizer: its tables are tested here, and
-        # what needs Godot itself skips where it is not installed
-        run: pytest -v tests/test_shader.py tests/test_shader_rope.py tests/test_shader_models.py tests/test_shader_godot.py
+        # what needs Godot itself skips where it is not installed. The GLM-5.3-Flash files are
+        # among them: a kernel of theirs changed its dispatch, and the tests chosen by hand
+        # were not the ones that held it
+        run: pytest -v tests/test_shader.py tests/test_shader_rope.py tests/test_shader_models.py tests/test_shader_glm5.py tests/test_shader_glm5_linear.py tests/test_shader_glm5_model.py tests/test_shader_glm5_sparse.py tests/test_shader_godot.py

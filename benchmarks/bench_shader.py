@@ -2,15 +2,17 @@
 """The compute shaders on a real archive: what a device makes of a .waeq, and how fast.
 
     PYTHONPATH=src python3 -m benchmarks.bench_shader ARCHIVE [--device N|NAME]
-                            [--residency weights,pages,equations] [--prompt TEXT] [--tokens N]
-                            [--temperature T] [--top-k K] [--seed S] [--reference]
+                            [--residency weights,pages,equations,stream] [--kept N] [--prompt TEXT]
+                            [--tokens N] [--temperature T] [--top-k K] [--seed S] [--reference]
 
 Under each residency it reports how long the archive takes to load (its payload uploaded, and
 its page equations evaluated as far as they are at load), what the device holds apart from the
 archive, the prompt's prefill, and the tokens a second of greedy or sampled generation.
 `weights` evaluates every equation once; `equations` keeps each layer's weights off the device
 and evaluates them anew for every token; `pages` expands nothing, the matrix kernels reading
-each tensor's coordinates and the levels of its pages, made once at load.
+each tensor's coordinates and the levels of its pages, made once at load. `stream` holds none
+of a layer's experts, reading from the archive the ones a token chose, and `--kept N` keeps the
+N most lately chosen experts of each layer on the device from token to token.
 
 With --reference, torch runs the weights the device decoded, in float32: the logits of the
 prompt are compared with the device's, and so is the greedy continuation. That needs the
@@ -130,6 +132,7 @@ def main() -> None:
     parser.add_argument("archive", type=Path)
     parser.add_argument("--device", default=None, help="a device's index, or part of its name")
     parser.add_argument("--residency", default=",".join(RESIDENCIES))
+    parser.add_argument("--kept", type=int, default=0, help="experts a layer keeps on the device from token to token, under stream")
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--tokens", type=int, default=64, help="tokens a generation is timed over")
     parser.add_argument("--temperature", type=float, default=0.0)
@@ -142,7 +145,7 @@ def main() -> None:
     with open_device(args.device) as device:
         tokenizer = None
         for residency in args.residency.split(","):
-            lm, load = _timed(lambda: ShaderCausalLM.from_waeq(args.archive, device=device, residency=residency))
+            lm, load = _timed(lambda: ShaderCausalLM.from_waeq(args.archive, device=device, residency=residency, kept=args.kept))
             with lm:
                 if tokenizer is None:
                     tokenizer = lm.tokenizer()

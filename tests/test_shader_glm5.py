@@ -99,7 +99,7 @@ def test_a_hyper_connection_s_gates_are_transformers_s(device) -> None:
     )
     device.dispatch(
         "hc_gates", (params, raw, _f16(device, connection.base), _f16(device, connection.scale), pre, post_made, comb_made),
-        {"streams": STREAMS, "iters": ITERS, "eps_bits": float_bits(np.float32(HC_EPS))}, x=(rows + 63) // 64,
+        {"streams": STREAMS, "iters": ITERS, "eps_bits": float_bits(np.float32(HC_EPS))}, x=rows,  # a workgroup a row, as the model dispatches it
     )
     device.dispatch("hc_collapse", (params, kept, pre, fallen), {"hidden": HIDDEN, "count": STREAMS}, x=(HIDDEN + 63) // 64, y=rows)
     device.submit()
