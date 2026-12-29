@@ -89,7 +89,8 @@ def test_reader_serves_many_threads_at_once(tmp_path: Path, monkeypatch: pytest.
     The second run takes the path of a platform without positional reads (Windows): seek and read under a lock.
     """
     if not positional_reads:
-        monkeypatch.delattr(os, "pread")
+        # nothing to take away where the platform has none: it already takes that path
+        monkeypatch.delattr(os, "pread", raising=False)
     torch.manual_seed(1)
     cfg = CodecConfig(codec="hybrid", trajectory_mode="spline", trajectory_ratio=1.0, bits=4, page_size=128)
     names = [f"model.layers.{i}.mlp.down_proj.weight" for i in range(24)]
