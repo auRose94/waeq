@@ -102,6 +102,10 @@ CONFIGS: dict[str, CodecConfig] = {
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="quantile_curve",
         bits=4, degree=7, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
     ),
+    "gptq_hybrid_pchip_5b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
+        bits=5, num_knots=8, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
+    ),
     "v2_hybrid_pchip_3b": CodecConfig(
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
         bits=3, num_knots=8, page_size=512,
@@ -258,6 +262,8 @@ PAIRS = (
     ("v2_hybrid_pchip_5b", "gptq_hybrid_pchip_4b"),
     ("v2_hybrid_pchip_6b", "gptq_hybrid_pchip_4b"),
     ("v2_hybrid_pchip_3b", "gptq_hybrid_pchip_3b"),
+    ("v2_hybrid_pchip_5b", "gptq_hybrid_pchip_5b"),
+    ("v2_hybrid_pchip_6b", "gptq_hybrid_pchip_5b"),
     ("gptq_hybrid_pchip_4b", "gptq_hybrid_pchip_3b"),
 )
 
