@@ -25,7 +25,24 @@ import pytest
 from waeq.shader.export import NFC, SYLLABLES, export_godot, nfc_tables
 
 PROJECT = Path(__file__).resolve().parents[1] / "examples" / "godot"
-GODOT = shutil.which("godot")
+
+
+def _find_godot() -> str | None:
+    """`godot`, as a package manager or CI names it. WinGet on Windows keeps the version in the
+    executable's name and puts its folder on the PATH, so `Godot_*_win64.exe` is taken from the
+    first folder of the PATH that has one; the console launcher beside it is not, as a run's
+    output is read from a pipe. None where there is neither."""
+    found = shutil.which("godot")
+    if found is not None:
+        return found
+    for folder in os.get_exec_path():
+        named = sorted(glob.glob(os.path.join(folder, "Godot*_win64.exe")))
+        if named:
+            return named[0]
+    return None
+
+
+GODOT = _find_godot()
 requires_godot = pytest.mark.skipif(GODOT is None, reason="godot is not installed")
 
 
