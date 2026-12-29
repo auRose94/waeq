@@ -23,7 +23,7 @@ import torch
 from waeq.container import WaeqReader
 from waeq.entropy import canonical_table
 from waeq.math_ops import normalize_coords
-from waeq.shader.vk import Buffer, Device
+from waeq.shader.vk import Buffer, Device, Pieces
 from waeq.types import BlobIndexEntry, EncodedBlob
 
 # What the shaders have room for: shared memory a workgroup may use, and the bits of a table.
@@ -320,26 +320,35 @@ class Equations:
         return whole
 
     @staticmethod
-    def from_nearer(out: Buffer, at: int) -> tuple[Buffer | tuple[Buffer, int], int]:
+    def from_nearer(out: Buffer | Pieces, at: int) -> tuple[Buffer | tuple[Buffer, int], int]:
         """A buffer and the byte in it a decoder writes at, as its dispatch takes them: the
         buffer whole and the byte told, where a push constant holds the byte, 32 bits of it;
         and where it does not, the buffer bound from 256 bytes before the byte at most and the
         byte told from there. A host that binds whole buffers only, as Godot's does, writes no
-        further than 4 GiB into one for that reason."""
+        further than 4 GiB into one for that reason. Where the buffer is in pieces, the piece
+        the byte lies in is the buffer, bound whole, and the byte is told within it."""
+        if isinstance(out, Pieces):
+            return out.at(at)
         if at < 2**32:
             return out, at
         base = at // 256 * 256
         return (out, base), at - base
 
-    def within_reach(self, payload: Buffer, data: PageData) -> tuple[Buffer | tuple[Buffer, int], PageData]:
+    def within_reach(self, payload: Buffer | Pieces, data: PageData) -> tuple[Buffer | Pieces | tuple[Buffer | Pieces, int], PageData]:
         """The payload as a binding reaches the whole of a tensor, and the tensor's arrays as
         bytes into what is bound. Where the tensor lies beyond the reach, the binding begins
-        256 bytes before its first array at most, and every array is taken from there."""
+        256 bytes before its first array at most, and every array is taken from there. A payload
+        in pieces is always bound so: the byte says which piece, and the arrays are taken from
+        it within that piece."""
         first = min(data.arrays.values())
         last = max(at + data.sizes.get(name, 0) for name, at in data.arrays.items())
-        if last <= self.max_range:
+        if last <= self.max_range and not isinstance(payload, Pieces):
             return payload, data
         base = first // 256 * 256
+        if isinstance(payload, Pieces):
+            # the piece the tensor lies in begins no later than its first array, and a binding
+            # begins no earlier than the piece
+            base = max(base, first - payload.at(first)[1])
         if last - base > self.max_range:
             raise ValueError(
                 f"a tensor's pages take {last - base} bytes of the archive from its byte {base}, and a binding "

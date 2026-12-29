@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -58,7 +59,7 @@ from waeq.shader.decode import (
     weight_bytes,
 )
 from waeq.shader.spirv import float_bits
-from waeq.shader.vk import Buffer, Device, open_device
+from waeq.shader.vk import Buffer, Device, HostError, Pieces, open_device
 
 # The rows a chunk of a prompt has room for, the outputs a matrix kernel gives a wave of threads,
 # and the slots the three batches live in; a fourth for what goes on after a cut under ``stream``.
@@ -91,6 +92,26 @@ SPARSE_TENSORS = (
 PLUS_ONE = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe")
 PARTS = ("gate", "up", "down")  # an expert's three matrices
 LEAST_PIECE = 1 << 20  # a read is cut no finer than this: a piece so small is done before the thread it asked for has paid
+
+# The bytes a piece of a payload holds where a device makes no buffer of the whole of it: 2 GiB,
+# which the Radeon 8060S's Windows driver makes where it makes none of 4 GiB. A piece is cut
+# where an entry begins, so nothing a kernel binds lies across two.
+PIECE = 2 << 30
+
+
+def _spans(begins: list[int], end: int) -> list[tuple[int, int]]:
+    """The payload's bytes from 0 to `end` as the spans of buffers holding at most ``PIECE``
+    bytes each: a span ends at the last of the entries' `begins` that lies before it would. An
+    entry past the size alone is a span of its own, whole as it is."""
+    spans, start = [], 0
+    while end - start > PIECE:
+        cut = max((begin for begin in begins if start < begin <= start + PIECE), default=None)
+        if cut is None:
+            break
+        spans.append((start, cut - start))
+        start = cut
+    spans.append((start, end - start))
+    return spans
 
 
 def chosen_experts(picks: np.ndarray, count: int) -> list[int]:
@@ -172,12 +193,106 @@ class Kept:
 def read_into(target: memoryview, fd: int, offset: int) -> None:
     """A file's bytes into `target` from its byte `offset`, with no copy on the host's side: a
     positional read, which leaves the file offset alone, so threads share the file."""
+    if sys.platform == "win32":
+        _read_into_windows(target, fd, offset)
+        return
     done = 0
     while done < len(target):
         got = os.preadv(fd, [target[done:]], offset + done)
         if not got:
             raise ValueError(f"the file ends {len(target) - done} bytes short of its byte {offset + done}")
         done += got
+
+
+if sys.platform == "win32":
+    # Windows has no pread. ReadFile given an OVERLAPPED reads at the offset in it, not at the
+    # file pointer's, which is the positional read preadv is: a thread's read is of the bytes it
+    # asked for whoever else is reading the file. How much it read is taken from
+    # GetOverlappedResult, which returns at once for a handle that waits for nothing, as one
+    # Python opened does, and waits for one opened overlapped. Such a handle takes one read at a
+    # time, the pool's threads waiting on each other's where preadv's ran side by side: a thread
+    # reads through a handle of its own of the same file, opened on its first read and closed with it.
+    import ctypes
+    import msvcrt
+    import threading
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE),
+        ]
+
+    class _FileInfo(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD), ("created", wintypes.FILETIME), ("accessed", wintypes.FILETIME), ("written", wintypes.FILETIME),
+            ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD), ("size_low", wintypes.DWORD), ("links", wintypes.DWORD),
+            ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(_Overlapped)]
+    _kernel32.ReadFile.restype = wintypes.BOOL
+    _kernel32.GetOverlappedResult.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Overlapped), ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
+    _kernel32.GetOverlappedResult.restype = wintypes.BOOL
+    _kernel32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_FileInfo)]
+    _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _IO_PENDING = 997  # ERROR_IO_PENDING: the read in flight on a handle opened overlapped, not failed
+    _GENERIC_READ, _FILE_SHARE_READ, _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL = 0x80000000, 1, 3, 0x80
+    _INVALID_HANDLE = wintypes.HANDLE(-1).value
+    _own_handles = threading.local()  # a thread's handles of the files it reads, by the descriptor each was opened from
+
+    def _file_id(handle) -> tuple[int, int]:
+        """Which file a handle is of: its volume and its index there, which a descriptor's number
+        does not say, the numbers coming round as files are closed and others opened."""
+        info = _FileInfo()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return info.volume, (info.index_high << 32) | info.index_low
+
+    class _OwnHandle:
+        """A handle a thread reads a file through, closed with the thread: of the file a descriptor
+        is, found by the descriptor."""
+
+        def __init__(self, fd: int, file_id: tuple[int, int]) -> None:
+            self.file_id = file_id
+            path = ctypes.create_unicode_buffer(32768)
+            if not _kernel32.GetFinalPathNameByHandleW(msvcrt.get_osfhandle(fd), path, len(path), 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.value = _kernel32.CreateFileW(path.value, _GENERIC_READ, _FILE_SHARE_READ, None, _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None)
+            if self.value == _INVALID_HANDLE:
+                raise ctypes.WinError(ctypes.get_last_error())
+
+        def __del__(self) -> None:
+            try:
+                _kernel32.CloseHandle(self.value)
+            except Exception:  # noqa: BLE001 - nothing can be done with it at interpreter shutdown
+                pass
+
+    def _read_into_windows(target: memoryview, fd: int, offset: int) -> None:
+        handles = getattr(_own_handles, "of", None)
+        if handles is None:
+            handles = _own_handles.of = {}
+        file_id = _file_id(msvcrt.get_osfhandle(fd))
+        if getattr(handles.get(fd), "file_id", None) != file_id:  # a descriptor's number is another file's now
+            handles[fd] = _OwnHandle(fd, file_id)
+        handle = handles[fd].value
+        done = 0
+        while done < len(target):
+            at = offset + done
+            overlapped, got = _Overlapped(Offset=at & 0xFFFFFFFF, OffsetHigh=at >> 32), wintypes.DWORD()
+            read = _kernel32.ReadFile(handle, ctypes.byref(ctypes.c_char.from_buffer(target), done), len(target) - done, None, ctypes.byref(overlapped))
+            if not (read or ctypes.get_last_error() == _IO_PENDING) or not _kernel32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(got), True):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not got.value:
+                raise ValueError(f"the file ends {len(target) - done} bytes short of its byte {at}")
+            done += got.value
 
 
 def spread(reads: Sequence[tuple[int, int, int]], workers: int, least: int = LEAST_PIECE) -> list[tuple[int, int, int]]:
@@ -820,8 +935,9 @@ class ShaderCausalLM:
         # step's experts are read into, and the threads that read them
         self._moved: dict[str, int] | None = None
         self._staged: _ExpertPages | None = None
-        self._staging: Buffer | None = None
+        self._staging: Buffer | Pieces | None = None
         self._staging_view: memoryview | None = None
+        self._staging_mapped = False
         self._kept_staged: dict[int, _ExpertPages] = {}
         self._cut_groups: list[_ExpertPages] = []  # under `stream`, the blocks of the experts a pass computes
         self._stream_pool: ThreadPoolExecutor | None = None
@@ -1182,6 +1298,13 @@ class ShaderCausalLM:
                 f"a layer's experts take {last - base} bytes of the archive from its byte {base}, and a binding "
                 f"on this device reaches {self.device.max_storage_range}"
             )
+        if isinstance(self.payload, Pieces) and self.payload.at(base)[0] is not self.payload.at(last - 1)[0]:
+            # one binding reaches one piece: the payload's pieces are cut where no expert's arrays
+            # begin, and a layer's experts are whole in one where a piece holds them
+            raise NotImplementedError(
+                f"a layer's experts take {last - base} bytes of the archive from its byte {base}, across pieces of a "
+                f"payload this device holds in pieces of {PIECE} bytes, and one binding reaches one piece under pages"
+            )
         coords = (self.payload, base)
         sizes = [levels_bytes(data) for data in datas.values()]
         levels = self.device.buffer(sum(sizes))
@@ -1208,13 +1331,61 @@ class ShaderCausalLM:
         layer's experts, an entry's bytes with the next beginning 256 bytes on, each read as one
         straight into the buffer where the host can write it so. `self._moved` then says how far
         each entry's arrays moved by. The experts are read from the archive by ``_cut``, the few a
-        layer's rows choose at a time."""
+        layer's rows choose at a time.
+
+        A device may make no buffer of the whole, and says so by refusing it: the payload is then
+        held in pieces, each cut where a tensor that is no expert's begins, so nothing a kernel
+        binds lies across two, a layer's experts among them."""
         if self.residency != "stream":
             payload = self.reader.read_payload()
-            self.payload = self.device.buffer((len(payload) + 255) // 256 * 256 + 256)
-            self.payload.write(payload)
+            size = (len(payload) + 255) // 256 * 256 + 256
+            try:
+                self.payload = self.device.buffer(size)
+                self.payload.write(payload)
+                return
+            except HostError:
+                pass  # no buffer of the whole: its bytes go up in pieces, cut where a tensor that is no expert's begins
+            experts = {
+                self._names.get(self._expert_name(layer, index, part), self._expert_name(layer, index, part))
+                for layer, e in enumerate(self.shape.experts)
+                if e is not None
+                for index in range(e.count)
+                for part in PARTS
+            }
+            begins = sorted(
+                min(int(info["offset"]) for info in entry.arrays.values()) for entry in self.reader.manifest.entries if entry.name not in experts
+            )
+            spans = _spans(begins, size)
+            self.payload = Pieces(self.device, spans)
+            for start, length in spans:
+                self.payload.write(payload[start : start + length], start)
             return
-        reader, moved, pieces = self.reader, {}, []
+        self._moved, pieces, spans = self._layout(names, None)
+        try:
+            self.payload = self.device.buffer(spans[0][1])
+        except HostError:
+            # no buffer of the whole: the same entries in pieces, a piece begun where the entry
+            # that would reach past its end begins
+            self._moved, pieces, spans = self._layout(names, PIECE)
+            self.payload = Pieces(self.device, spans)
+        through = False
+        for first, size, start in pieces:
+            buffer, at = self.payload.at(start) if isinstance(self.payload, Pieces) else (self.payload, start)
+            view = buffer.view()
+            if view is None:
+                buffer.write(self.reader.read_span(first, size), at)
+            else:
+                read_into(view[at : at + size], self.reader.fileno, self.reader.payload_start + first)
+                through = True
+        if through:
+            self.payload.flush(0, self.payload.size)
+
+    def _layout(self, names: list[str], piece: int | None) -> tuple[dict[str, int], list[tuple[int, int, int]], list[tuple[int, int]]]:
+        """Under ``stream``, the payload the device holds laid out: how far each entry's arrays
+        moved by, the reads (the byte in the archive, the bytes, the byte they go to), and the
+        spans of its buffers, one whole unless no buffer may hold more than `piece` bytes, when the
+        entry that would reach past a piece's end begins the next."""
+        reader, moved, pieces, starts = self.reader, {}, [], [0]
         seen: set[str] = set()
         cursor = 0
         for name in names:
@@ -1228,19 +1399,13 @@ class ShaderCausalLM:
             first = min(int(info["offset"]) for info in entry.arrays.values())
             size = max(int(info["offset"]) + int(info["length"]) for info in entry.arrays.values()) - first
             start = (cursor + 255) // 256 * 256
+            if piece is not None and start > starts[-1] and start + size > starts[-1] + piece:
+                starts.append(start)
             pieces.append((first, size, start))
             moved[entry.name] = start - first
             cursor = start + size
-        self._moved = moved
-        self.payload = self.device.buffer((cursor + 255) // 256 * 256 + 256)
-        view = self.payload.view()
-        for first, size, start in pieces:
-            if view is None:
-                self.payload.write(self.reader.read_span(first, size), start)
-            else:
-                read_into(view[start : start + size], self.reader.fileno, self.reader.payload_start + first)
-        if view is not None and pieces:
-            self.payload.flush(0, cursor)
+        starts.append((cursor + 255) // 256 * 256 + 256)
+        return moved, pieces, [(start, following - start) for start, following in zip(starts, starts[1:])]
 
     def _arrays_of(self, name: str) -> tuple[int, int]:
         """Where a tensor's arrays lie together in the archive's payload: the byte they begin at
@@ -1315,8 +1480,15 @@ class ShaderCausalLM:
         kept_block = self.kept * (self._room_bytes + self._parts_bytes)
         self._kept_of = {layer: index * kept_block for index, layer in enumerate(layers)}
         self._own = len(layers) * kept_block
-        self._staging = self.device.buffer(self._own + self._rooms * (self._room_bytes + self._parts_bytes))
-        self._staging_view = self._staging.view()
+        own = self._rooms * (self._room_bytes + self._parts_bytes)
+        try:
+            self._staging = self.device.buffer(self._own + own)
+        except HostError:
+            # no buffer of the whole: a block a buffer, as each is bound on its own
+            self._staging = Pieces(self.device, [(at, kept_block) for at in self._kept_of.values() if kept_block] + [(self._own, own)])
+        whole = self._staging.buffers[0] if isinstance(self._staging, Pieces) else self._staging
+        self._staging_view = None if isinstance(self._staging, Pieces) else whole.view()
+        self._staging_mapped = whole.view() is not None
 
         def block(at: int, rooms: int) -> _ExpertPages:
             return _ExpertPages((self._staging, at), (self._staging, at + rooms * self._room_bytes), {part: self.device.buffer(16 * count) for part in PARTS})
@@ -1405,8 +1577,13 @@ class ShaderCausalLM:
 
         def one(read: tuple[int, int, int]) -> None:
             first, size, at = read
+            if isinstance(self._staging, Pieces):
+                buffer, at = self._staging.at(at)
+                view = buffer.view()
+            else:
+                view = self._staging_view
             if view is None:
-                self._staging.write(self.reader.read_span(first, size), at)
+                self._staging.write(self.reader.read_span(first, size), read[2])
             else:
                 read_into(view[at : at + size], self.reader.fileno, base + first)
 
@@ -1432,7 +1609,7 @@ class ShaderCausalLM:
         for future in self._reading:
             future.result()  # what a read could not do is raised here, as the pool's own map raised it
         self._reading = []
-        layer, placed_, view, room = self._cut_layer, self._cut_placed, self._staging_view, self._room_bytes
+        layer, placed_, view, room = self._cut_layer, self._cut_placed, self._staging_mapped, self._room_bytes
         read_blocks: set[int] = set()  # the blocks read into, by identity
         for expert, (block, index, where, was_read, parts) in placed_.items():
             if not was_read:
@@ -1441,7 +1618,7 @@ class ShaderCausalLM:
                 coords_at, levels_at = index * room + where[part], index * self._parts_bytes + matrix * self._level_bytes
                 self.equations.levels((self._staging, block.coords[1] + coords_at), data, out=(self._staging, block.levels[1] + levels_at), independent=True)
             read_blocks.add(id(block))
-        if view is not None:
+        if view:
             for block in (self._staged, self._kept_staged.get(layer)):
                 if block is None or id(block) not in read_blocks:
                     continue

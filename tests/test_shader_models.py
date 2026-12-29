@@ -988,6 +988,58 @@ def test_under_stream_a_layer_keeps_the_experts_it_chose_before_and_reads_them_b
 
 
 @requires_vulkan
+@pytest.mark.parametrize("residency", MIXTURE_RESIDENCIES)
+@pytest.mark.parametrize("kept", [0, 4], ids=["none-kept", "four-kept"])
+def test_where_a_device_makes_no_buffer_of_the_whole_the_payload_and_the_rooms_go_up_in_pieces(device, mixtures, monkeypatch, residency: str, kept: int):
+    """A device may make no buffer past a size, as the Radeon 8060S's Windows driver makes none
+    of 4 GiB, and says so by refusing it: the payload is then held in pieces, each cut where an
+    entry begins, and under `stream` the rooms a block a buffer, bound as the one buffer's bytes
+    were. The logits are torch's and the tokens their greedy ones all the same."""
+    import waeq.shader.model as module
+    from waeq.shader.vk import Device, HostError, Pieces
+
+    if kept and residency != "stream":
+        pytest.skip("experts are kept under stream alone")
+    tiny = mixtures["glm4_moe"]
+    logits, greedy = _reference(tiny)
+    prompt, want = PROMPTS[2], logits[2]
+    whole, hold, stage = Device.buffer, ShaderCausalLM._hold_payload, ShaderCausalLM._hold_staging
+    refused = [False]  # whether the next buffer asked for is the whole, which this device refuses
+
+    def refusing(self, size, *, device_local=False):
+        if refused[0]:
+            refused[0] = False
+            raise HostError(f"a buffer of {size} bytes: this device makes none so large")
+        return whole(self, size, device_local=device_local)
+
+    def held(self, names):
+        refused[0] = True
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Device, "buffer", refusing)
+            hold(self, names)
+
+    def staged(self):
+        refused[0] = True
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Device, "buffer", refusing)
+            stage(self)
+
+    monkeypatch.setattr(module, "PIECE", 64 * 1024)  # a payload of 136 KB in pieces, each holding a layer's experts whole
+    monkeypatch.setattr(ShaderCausalLM, "_hold_payload", held)
+    monkeypatch.setattr(ShaderCausalLM, "_hold_staging", staged)
+    with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency=residency, kept=kept) as lm:
+        assert isinstance(lm.payload, Pieces) and len(lm.payload.buffers) > 1
+        assert all(buffer.size <= 64 * 1024 for buffer in lm.payload.buffers)
+        if residency == "stream":
+            assert isinstance(lm._staging, Pieces)
+            # a layer's kept rooms a block, then the rooms of a step's own: as many buffers as blocks
+            layers = sum(experts is not None for experts in lm.shape.experts)
+            assert len(lm._staging.buffers) == 1 + (layers if kept else 0)
+        np.testing.assert_allclose(lm.logits(prompt), want, rtol=0, atol=1e-5)
+        assert lm.generate(prompt, NEW_TOKENS)[len(prompt) :] == greedy[2]
+
+
+@requires_vulkan
 def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_it_reads(device, tmp_path, monkeypatch) -> None:
     """Under `stream` with fewer kept rooms than a layer has experts, the cuts driven by hand with
     the experts named: an expert the layer does not keep is read into a kept room, a free one first
