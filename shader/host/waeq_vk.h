@@ -139,6 +139,10 @@ int wq_replay(WqVk *vk, int slot);
 /* How many dispatches the batch recorded in `slot` holds: 0 when none is. */
 uint32_t wq_batch_length(WqVk *vk, int slot);
 
+/* SCRATCH INSTRUMENT, to be taken out before any commit. */
+int wq_progress(WqVk *vk, uint64_t *queued, uint64_t *done);
+int wq_await_progress(WqVk *vk, uint64_t last, uint64_t *done, uint64_t *when_ns);
+
 #ifdef __cplusplus
 }
 #endif

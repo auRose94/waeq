@@ -1055,9 +1055,10 @@ def test_under_stream_a_layer_puts_out_the_expert_chosen_least_recently_for_one_
 def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_are_read(device, tmp_path, monkeypatch) -> None:
     """Under `stream` with experts kept, a cut hands its reads to the pool and returns; the pass that
     goes on from it computes the experts that lie already, with the expert every token goes to, and
-    queues that stretch without a wait, so the device runs it while the reads are made; what was
-    read is computed in the stretch after, queued the same way behind it. A cut with nothing to
-    read has the one, and the model goes on from there, its tokens torch's greedy ones."""
+    queues that stretch without a wait, so the device runs it while the reads are made; the levels
+    of what was read and the pass over it are recorded behind it while the reads are the pool's
+    still, and queued once the host has waited for them. A cut with nothing to read has the one,
+    and the model goes on from there, its tokens torch's greedy ones."""
     import waeq.shader.model as module
 
     tiny = _encode(tmp_path, Glm4MoeConfig(**{**GLM, "n_routed_experts": 8}), make=_unstacked)
@@ -1067,7 +1068,7 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
         kept, e = lm._kept, lm.shape.experts[layer]
         assert kept is not None and kept.size == 2 < e.count
         seen: list[tuple] = []
-        cut, settle, submit = lm._cut, lm._settled, lm.device.submit
+        cut, settle, submit, levels = lm._cut, lm._settled, lm.device.submit, lm._levels
 
         def a_cut(at: int, rows: int) -> None:
             cut(at, rows)
@@ -1079,12 +1080,17 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
             settle()
             seen.append(("settled", bool(lm._reading), lm._cut_groups))
 
+        def a_levels() -> None:
+            seen.append(("levels", bool(lm._reading)))  # recorded while the reads are the pool's still
+            levels()
+
         def a_submit(wait: bool = True) -> None:
             submit(wait)
             seen.append(("submit", wait, bool(lm._reading), lm._cut_open))
 
         monkeypatch.setattr(lm, "_cut", a_cut)
         monkeypatch.setattr(lm, "_settled", a_settle)
+        monkeypatch.setattr(lm, "_levels", a_levels)
         monkeypatch.setattr(lm.device, "submit", a_submit)
 
         def by_hand(*experts: int) -> None:
@@ -1111,10 +1117,15 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
             ("submit", True, False, False),  # the router's batch, waited for: its choice is read
             ("cut", True, 1, True),  # a read is the pool's, and a block's experts lie already
             ("submit", False, True, True),  # what lies already, queued: nothing has waited for the read
+            ("levels", True),  # of what is read, recorded behind it, the read still the pool's
             ("settling", True, True),
             ("settled", False, [lm._kept_staged[layer]]),
             ("submit", False, False, False),  # what was read, queued behind it
         ]
+        # a kept block has a table for either pass, and neither is the other's
+        block = lm._kept_staged[layer]
+        assert block.lying is not None and block.lying["gate"] is not block.tables["gate"]
+        assert lm._cut_narrow[id(block.lying)] and lm._cut_narrow[id(block.tables)]
         # and over one of which both lie already: the one stretch, and nothing to follow the reads
         seen.clear()
         monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [5, 1])
@@ -1124,6 +1135,7 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
                 ("submit", True, False, False),
                 ("cut", False, 1, True),
                 ("submit", False, False, True),  # what lies already, queued, there being no read
+                ("levels", False),
                 ("settling", False, True),
                 ("settled", False, []),
             ]
@@ -1136,7 +1148,7 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
     # stretches are queued the same way, the first holding the expert every token goes to alone
     with ShaderCausalLM.from_waeq(tiny.archive, device=device, residency="stream") as lm:
         seen: list[tuple] = []
-        cut, settle, submit = lm._cut, lm._settled, lm.device.submit
+        cut, settle, submit, levels = lm._cut, lm._settled, lm.device.submit, lm._levels
         monkeypatch.setattr(module, "chosen_experts", lambda picks, count: [1, 5])
 
         def a_cut(at: int, rows: int) -> None:
@@ -1147,18 +1159,23 @@ def test_under_stream_the_experts_that_lie_already_are_computed_while_the_rest_a
             settle()
             seen.append(("settled", lm._cut_groups))
 
+        def a_levels() -> None:
+            seen.append(("levels", bool(lm._reading)))
+            levels()
+
         def a_submit(wait: bool = True) -> None:
             submit(wait)
             seen.append(("submit", wait))
 
         monkeypatch.setattr(lm, "_cut", a_cut)
         monkeypatch.setattr(lm, "_settled", a_settle)
+        monkeypatch.setattr(lm, "_levels", a_levels)
         monkeypatch.setattr(lm.device, "submit", a_submit)
         lm.device.begin(module.STREAM)
         try:
             lm._experts(layer, "linear", 1)
-            assert [name for name, *_ in seen] == ["submit", "cut", "submit", "settled", "submit"]
-            assert seen[1][1:] == (True, []) and seen[3][1:] == ([lm._staged],)  # a read, of nothing kept
+            assert [name for name, *_ in seen] == ["submit", "cut", "submit", "levels", "settled", "submit"]
+            assert seen[1][1:] == (True, []) and seen[3][1:] == (True,) and seen[4][1:] == ([lm._staged],)  # a read, of nothing kept
         finally:
             monkeypatch.undo()
             lm.device.submit()

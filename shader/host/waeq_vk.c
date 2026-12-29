@@ -16,6 +16,8 @@
  *   wq_replay     waits for what its slot queued, for a command buffer may be submitted again
  *                 only when the device is done with it, then queues its stretches in order and
  *                 waits for the last of them;
+ * and where WQ_VK_ASK says a number of microseconds, each of these asks the counter for that long
+ * before it sleeps: the end is known the sooner, and at the price of the waiting thread's time;
  *   wq_flush      waits not at all: it makes bytes the host wrote the device's, which is right
  *                 however the queue stands;
  *   wq_free       waits not at all: the pins hold a buffer a queued stretch binds, as one a
@@ -31,12 +33,14 @@
  * Where the device has no timeline semaphores, the host has none of this: every submit queues
  * and waits as it did, and wq_submit_later is refused.
  */
+#define _POSIX_C_SOURCE 199309L /* clock_gettime, for the wait that asks */
 #include "waeq_vk.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <vulkan/vulkan.h>
 
@@ -124,6 +128,7 @@ struct WqVk {
     uint64_t at;          /* the counter's value: everything queued on the device has reached it */
     uint64_t waited;      /* the most the host has asked the counter for, and got */
     int timeline_ok;      /* the device has timeline semaphores, and a later submit wants one */
+    uint64_t ask_ns;       /* how long a wait asks the counter before it sleeps: WQ_VK_ASK in microseconds */
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipe_layout;
     Slot slots[SLOTS];
@@ -565,6 +570,8 @@ WqVk *wq_create(int index) {
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &timeline_features};
     vkGetPhysicalDeviceFeatures2(v->physical, &features);
     v->timeline_ok = timeline_features.timelineSemaphore;
+    const char *ask = getenv("WQ_VK_ASK");
+    v->ask_ns = ask && *ask ? strtoull(ask, NULL, 10) * 1000ull : 0;
     const char *timeline_extension = "VK_KHR_timeline_semaphore";
     VkDeviceCreateInfo device = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -779,44 +786,50 @@ static int queue(WqVk *v, Slot *slot, VkCommandBuffer commands) {
     return 1;
 }
 
+/* Wait until the counter has come to `value`: asking it for as long as `ask_ns` says before the
+ * sleep by which the device's end wakes the host. An asking wait knows the end the sooner, and
+ * the core that asks is not let down into a state it is slow to come out of; at the price of its
+ * time while the device runs, which is why nothing is asked unless WQ_VK_ASK says so. */
+static int awaited(WqVk *v, uint64_t value) {
+    if (v->ask_ns) {
+        struct timespec began, now;
+        clock_gettime(CLOCK_MONOTONIC, &began);
+        for (;;) {
+            uint64_t at;
+            if (vkGetSemaphoreCounterValue(v->device, v->timeline, &at) == VK_SUCCESS && at >= value) {
+                v->waited = value;
+                return 1;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((uint64_t)(now.tv_sec - began.tv_sec) * 1000000000ull + (uint64_t)now.tv_nsec - (uint64_t)began.tv_nsec >= v->ask_ns)
+                break;
+        }
+    }
+    VkSemaphoreWaitInfo wait_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &v->timeline,
+        .pValues = &value,
+    };
+    VkResult waited = vkWaitSemaphores(v->device, &wait_info, WAIT_NS);
+    if (waited != VK_SUCCESS) {
+        set_error("a queued submit did not finish in ten minutes: a shader that does not terminate?");
+        return 0;
+    }
+    v->waited = value;
+    return 1;
+}
+
 /* Wait until the device has ended everything queued of `slot`, whose command buffers may then be
  * reset and begun again, whose pools may be emptied and whose pins let go. A value of the
  * counter covers every stretch queued before it, so this is the slot's own wait and no more. */
 static int drain_slot(WqVk *v, Slot *slot) {
-    if (slot->in_flight <= v->waited)
-        return 1;
-    VkSemaphoreWaitInfo wait_info = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = 1,
-        .pSemaphores = &v->timeline,
-        .pValues = &slot->in_flight,
-    };
-    VkResult waited = vkWaitSemaphores(v->device, &wait_info, WAIT_NS);
-    if (waited != VK_SUCCESS) {
-        set_error("a queued submit did not finish in ten minutes: a shader that does not terminate?");
-        return 0;
-    }
-    v->waited = slot->in_flight;
-    return 1;
+    return slot->in_flight <= v->waited ? 1 : awaited(v, slot->in_flight);
 }
 
 /* Wait until the device has ended everything queued on it at all. */
 static int drain(WqVk *v) {
-    if (v->at <= v->waited)
-        return 1;
-    VkSemaphoreWaitInfo wait_info = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = 1,
-        .pSemaphores = &v->timeline,
-        .pValues = &v->at,
-    };
-    VkResult waited = vkWaitSemaphores(v->device, &wait_info, WAIT_NS);
-    if (waited != VK_SUCCESS) {
-        set_error("a queued submit did not finish in ten minutes: a shader that does not terminate?");
-        return 0;
-    }
-    v->waited = v->at;
-    return 1;
+    return v->at <= v->waited ? 1 : awaited(v, v->at);
 }
 
 /* Copy between a buffer in device memory and the host through the staging buffer, a staging
@@ -1450,4 +1463,31 @@ uint32_t wq_batch_length(WqVk *v, int slot) {
     if (!v || slot < 0 || slot >= SLOTS)
         return 0;
     return v->slots[slot].recorded ? v->slots[slot].dispatches : 0;
+}
+
+/* SCRATCH INSTRUMENT, to be taken out before any commit: how many stretches were queued on the
+ * device and how many have ended, read off the counter without waiting. */
+int wq_progress(WqVk *v, uint64_t *queued, uint64_t *done) {
+    if (!v || !v->timeline_ok)
+        return 0;
+    *queued = v->at;
+    return vkGetSemaphoreCounterValue(v->device, v->timeline, done) == VK_SUCCESS;
+}
+
+/* SCRATCH INSTRUMENT: wait, asking the counter, until it is no longer `last`, and say when. */
+int wq_await_progress(WqVk *v, uint64_t last, uint64_t *done, uint64_t *when_ns) {
+    if (!v || !v->timeline_ok)
+        return 0;
+    for (;;) {
+        uint64_t value;
+        if (vkGetSemaphoreCounterValue(v->device, v->timeline, &value) != VK_SUCCESS)
+            return 0;
+        if (value != last) {
+            struct timespec at;
+            clock_gettime(CLOCK_MONOTONIC, &at);
+            *done = value;
+            *when_ns = (uint64_t)at.tv_sec * 1000000000ull + (uint64_t)at.tv_nsec;
+            return 1;
+        }
+    }
 }
