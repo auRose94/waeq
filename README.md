@@ -15,6 +15,10 @@ model.waeq   WAEQ0001 container: JSON manifest + SHA-256 + packed equation paylo
 token generation   weights are synthesized per layer on demand; W(x) can be evaluated at any x
 ```
 
+[![A model, as equations: a page of 512 weights sorted into the monotone curve Q(u) that replaces it, and the 28 same-shaped q_proj matrices drawn as one trajectory W(x) over depth](docs/img/waeq-equations.png)](docs/img/waeq-equations.svg)
+
+*Qwen2.5-1.5B-Instruct: page 2303 of layer 14's `self_attn.q_proj`, and that page in all 28 layers. Every curve is fitted by waeq's own encoder. Click the image for the vector.*
+
 ## What "equation" means here
 
 **Page equations (the quantizer).** A tensor is cut into pages of 512 weights. Each page is sorted into an empirical inverse CDF, refined with 10 Lloyd-Max iterations into 2^b reconstruction levels, and those levels are *not stored*: they are read off a smooth monotone curve fit through them. Each weight is stored as its b-bit coordinate (which of the 2^b levels it rounds to). Decoding evaluates the curve and looks the coordinate up.
@@ -24,8 +28,9 @@ token generation   weights are synthesized per layer on demand; W(x) can be eval
 | `quantile_curve` | degree-7 Chebyshev polynomial | 8 x fp16 coefficients | first version; one global polynomial per page |
 | `spline_quantile` | 8-knot monotone PCHIP | 8 x fp16 knots (positions shared by all pages) | local support: the steep tails of a 64-level codebook do not distort the dense centre |
 | `dct_block` | 16x16 orthonormal 2D DCT, then either curve on every coefficient | as the curve it uses | Gaussianizes heavy-tailed weights; no frequency is dropped. The curve is chosen per bit width: PCHIP at 6 bits and above, Chebyshev below |
+| `entropy_levels` | no curve: one uniform grid of cells for the tensor, in units of each page's RMS | a float16 RMS per page; the tensor's cell means and Huffman code lengths | the bits go where the weights are: 4.03 bits/param where the curve codecs take 4.25, at lower perplexity. Opt-in; WoEQ's Rust and GPU decoders do not read it yet, so it loads in Python |
 
-The curve costs 0.25 bits per weight (16 bytes per page) on top of the b-bit coordinate, so 4.25 and 6.25 bits/param: 3.76x and 2.56x smaller than FP16.
+The curve costs 0.25 bits per weight (16 bytes per page) on top of the b-bit coordinate, so 4.25 and 6.25 bits/param: 3.76x and 2.56x smaller than FP16. `entropy_levels` stores no curve: its scale is 0.031 bits per weight and a tensor's tables are small, so `--bits 4` is 4.03 bits/param (3.97x). Its rate is a mean code length, and `--code-bits` takes any value (4.219 is the 4.25 bits/param of a 4-bit archive of the curve codecs). The format is written out in `docs/entropy-levels.md`.
 
 The spatial codecs from the first draft (`chebyshev`, `spline`, low-pass `dct`) fit weight value against index inside a page. They are kept as ablations; on trained weights they reconstruct almost nothing (see per-tensor results).
 
@@ -91,6 +96,44 @@ Nearest rounding treats every weight alike, but a linear layer's output error is
 - **The layer-level objective does not rank variants the way the model does.** GPTQ cuts every layer's calibration output error to 0.22-0.28x of nearest rounding (5.6-6.6 dB), at 3, 4 and 5 bits alike, and activation order has the *best* figure (0.218 against 0.260) while giving the *worse* NLL. So the per-layer surrogate cannot be used to choose between variants; only the end-to-end paired NLL can.
 - Encoding is slower: about 9-10x nearest rounding on CPU (450-540 s against 47-112 s for this 1.5B model), plus about five minutes once for the calibration passes. The Hessians can be cached (`--hessian-cache`) and reused by every archive of the same model, and are deleted after use unless `keep_hessians=True` is passed to the Python API.
 - **Published**: the 5-bit GPTQ archive, `gptq_hybrid_pchip_5b`, in [`auRose94/Qwen2.5-1.5B-Instruct-waeq`](https://huggingface.co/auRose94/Qwen2.5-1.5B-Instruct-waeq), there named `Qwen2.5-1.5B-Instruct-waeq-gptq-pchip-5bit.waeq`.
+
+</details>
+
+<details>
+<summary><h3>Entropy-coded levels: the bits go where the weights are</h3></summary>
+
+The page codecs spend a fixed b bits on every weight, whether it sits in the dense centre of the distribution or in a tail. `entropy_levels` stores each page's RMS in float16 and one uniform grid of cells for the tensor in units of it, and writes each weight's cell with a Huffman code, one table per tensor. The step of the grid is chosen per tensor so that the mean code length is the rate asked for, which makes the cells near zero, where most weights sit, finer than a fixed-width code of the same rate can afford. A weight decodes with one multiply: its cell's mean times its page's scale. It is opt-in (`--hybrid-sub-codec entropy_levels`); the format and the plan it came from are in `docs/entropy-levels.md`. Same model, evaluation and calibration as the two sections above (`results/v4_entropy_qwen25-1.5b.json`). "At the 4-bit size" means the same bits/param as the page-curve archive of that width, scales included.
+
+| Config | Archive (MiB) | vs FP16 | bits/param | PPL | PPL ratio | dNLL vs source | Logit cosine | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v4_hybrid_entropy_3b` | 573.1 | 5.27x | 3.03 | 6.0967 | 1.627x | +0.487 +/- 0.046 | 0.8259 | 65.7% |
+| `gptq_hybrid_entropy_3219` | 614.8 | 4.91x | 3.26 | 4.6931 | 1.252x | **+0.225 +/- 0.025** | 0.9174 | 77.0% |
+| `v4_hybrid_entropy_4b` | 757.1 | 3.97x | 4.03 | 4.3965 | 1.173x | +0.160 +/- 0.029 | 0.9588 | 85.4% |
+| `v4_hybrid_entropy_4219` | 797.4 | 3.76x | 4.25 | 4.2410 | 1.132x | +0.124 +/- 0.027 | 0.9604 | 86.8% |
+| `gptq_hybrid_entropy_4219` | 797.8 | 3.76x | 4.25 | 3.9128 | 1.044x | **+0.043 +/- 0.013** | 0.9794 | 90.8% |
+| `v4_hybrid_entropy_5b` | 941.2 | 3.18x | 5.03 | 3.9293 | 1.049x | +0.048 +/- 0.015 | 0.9872 | 92.8% |
+
+Paired against the page-curve archives of the two sections above (nats; negative is better for the entropy levels):
+
+| Comparison | dNLL | Reading |
+|---|---:|---|
+| entropy levels with GPTQ, 4-bit size, vs PCHIP 4-bit with GPTQ | **−0.096 +/- 0.021** | entropy levels better, 4.5 sigma, 8 of 8 passages |
+| entropy levels, 4-bit size, vs PCHIP 4-bit, both nearest | **−0.082 +/- 0.026** | entropy levels better, 3.1 sigma, 7 of 8 |
+| GPTQ against nearest, on the entropy levels at the 4-bit size | **−0.081 +/- 0.027** | GPTQ better, 3.0 sigma, 7 of 8 (on PCHIP 4-bit: −0.067 +/- 0.027) |
+| entropy levels with GPTQ, 4-bit size, vs PCHIP 5-bit nearest / with GPTQ | −0.017 +/- 0.018 / +0.012 +/- 0.015 | no difference measured with either, at 798 against 981 MiB |
+| entropy levels with GPTQ, 3-bit size, vs PCHIP 3-bit nearest / with GPTQ | **−0.478 +/- 0.048 / −0.452 +/- 0.045** | entropy levels better, 10 sigma, 8 of 8 |
+| entropy levels with GPTQ, 3-bit size, vs PCHIP 4-bit nearest | +0.019 +/- 0.034 | no difference measured, at 615 against 797 MiB |
+| entropy levels, 3 code bits (573 MiB), vs PCHIP 3-bit (613 MiB) | **−0.217 +/- 0.045** | entropy levels better, 4.8 sigma, 7 of 8 |
+| entropy levels, 4 code bits (757 MiB), vs PCHIP 4-bit (797 MiB) | −0.046 +/- 0.027 | 1.7 sigma, under two: no difference measured |
+| entropy levels, 5 code bits (941 MiB), vs PCHIP 5-bit (981 MiB) | −0.013 +/- 0.014 | no difference measured |
+| entropy levels, 5 code bits, vs PCHIP 6-bit | +0.037 +/- 0.017 | PCHIP 6-bit better, 2.2 sigma |
+
+- **At the size of the 4-bit archive, the levels with GPTQ cost +0.043 nats: the 5-bit archives' quality at 19% less.** 798 MiB against 981; perplexity x1.044, logit cosine 0.979, top-1 91%; no difference measured from the PCHIP 5-bit archive or from its GPTQ twin.
+- **At the 3-bit size GPTQ is worth 0.45 nats on these levels**, where it was worth nothing measurable on the page curves (−0.026 +/- 0.041): +0.225 against +0.703, perplexity x1.25 against x2.02. That archive is +0.019 +/- 0.034 from the PCHIP 4-bit one, at 23% less.
+- **Without calibration the levels alone are 0.08 nats ahead at the 4-bit size** and 0.22 ahead at 3 code bits, where the archive is also 7% smaller. At 4 and 5 code bits, each 4-5% smaller than the page-curve archive of that width, the difference is under two standard errors; and the levels are +0.037 +/- 0.017 behind the 6-bit PCHIP archive.
+- **The layer-level objective does not see the 3-bit gain**, as it did not rank the variants above: GPTQ brings the calibration output error to 0.20x of nearest at 3.219 code bits and 0.22x at 4.219, and the NLL moves by 0.45 nats in the first case and 0.08 in the second.
+- **Encoding is slower than the page curves, and loading is the cost for now.** Nearest rounding encodes the 1.5B in about 5 minutes (298 s at 4.219 code bits), where the page curves take 35 s: the search for each tensor's step passes over its weights about 36 times. With GPTQ an archive takes about 9 minutes once the calibration statistics are collected (about 5 minutes, shared by every compensated archive of the model). WoEQ's Rust decoder and its GPU kernels do not read these pages, so the 1.5B decodes in about ten minutes in Python where a page-curve archive takes seconds. **No archive of them is published until that decoder exists** (`docs/entropy-levels.md`, phase 5).
+- Measured on this one model.
 
 </details>
 
@@ -417,10 +460,10 @@ The first pass of this experiment used 128 evaluation tokens and drew the same c
 
 ## Limitations
 
-- **Error compensation is opt-in and moderate.** The published archives use nearest rounding; GPTQ needs calibration text and the `--compensate` flag, multiplies encode time by about ten, and gains 0.03-0.07 nats (see Error compensation). There is no AWQ-style scaling, and DCT pages and compressed trajectories cannot be compensated (only identity-trajectory `spline_quantile` and `quantile_curve` pages can).
+- **Error compensation is opt-in and moderate.** The published archives use nearest rounding; GPTQ needs calibration text and the `--compensate` flag, multiplies encode time by about ten, and gains 0.03-0.07 nats on the page curves and 0.08-0.45 on entropy-coded levels (see Error compensation and Entropy-coded levels). There is no AWQ-style scaling, and DCT pages and compressed trajectories cannot be compensated (only identity-trajectory `spline_quantile`, `quantile_curve` and `entropy_levels` pages can).
 - **Mixed precision has one validated allocation.** First and last layers at +2 bits, measured on one 1.5B model; any plan is per checkpoint, and the probes that explain the others run on WikiText, where a 4-bit archive costs half the nats it costs on the evaluation passages. There is no proxy that predicts which matrices to demote.
 - **Small evaluation set.** 8 passages, 1,006 tokens, paired statistics. Paired comparisons resolve roughly 0.015 nats between configs of the same size; this is not a substitute for lm-eval-harness suites.
-- **No entropy coding.** b-bit coordinates are stored raw. A lossless range coder over them would recover only 4-6% (a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits and 5.71 at 6), and none of that is credited here.
+- **Entropy coding is opt-in, measured on one model, and decodes in Python.** `entropy_levels` Huffman-codes one uniform grid of cells a tensor: at the size of the 4-bit archive it costs 0.12 nats where the page curves cost 0.21, and with GPTQ 0.04 (see Entropy-coded levels). It is not the default, and WoEQ's Rust decoder and GPU kernels do not read it yet (the compute shaders do: 0.8 s to load the 1.5B, see In compute shaders), so in the Python runtime the 1.5B decodes in about ten minutes where a page-curve archive takes seconds; nothing published uses it. The page codecs' own coordinates are still stored raw: a range coder over a Gaussian Lloyd-Max index has 3.77 bits of entropy at 4 bits and 5.71 at 6, which is 4-6%, none of it credited here.
 - **Resident memory, not bandwidth.** The runtime synthesizes each linear layer's weight, uses it, and (optionally) memoizes it. With memoization on, a materialized copy of the model lives in RAM (fp32 on CPU for an fp16 dtype, so 2x the FP16 size) and the Python layer costs 2% (4.42 against 4.52 tokens/s for the 1.5B model in fp32 on CPU); with it off, every forward re-synthesizes the whole model, which is 5.2 s against 0.23 s of matmul per token for the 1.5B (24 ms per matrix, 3 ns per weight). There is no per-token memory-bandwidth saving; the win is storage and load-time footprint.
 - **CPU-only validation.** The GPU synthesis path exists and has a parity test, but this round of measurements is CPU because of the host ROCm problem.
 - **The shaders take a few families, and were measured on one device.** `waeq.shader` runs a dense model of the Llama family's layers (Llama, Mistral, Qwen2 and Qwen3, SmolLM, Phi-3), each as its config says it attends and turns, and a mixture of experts of Qwen3-MoE, Qwen2-MoE, GLM's `Glm4Moe` or Flint-1.1, held as float16 weights alone; Qwen3.5 runs too, its linear attention and its mixture, as the text of a checkpoint that keeps it under a vision tower; a model whose layers are of another kind is refused from its config alone. It was measured on one integrated Radeon under RADV, where it does 57 to 60 tokens a second on the 1.5B from float16 weights and 14 to 16 from a page curve's equations alone; the tests also run on lavapipe. A prompt goes in 16 rows at a time, at 18 ms a chunk on the 1.5B, and `entropy_levels` takes 1.1 s a token under `equations` ([shader/README.md](shader/README.md), what is slow). Sliding-window attention, a part-turned head, the mixtures and Qwen3.5's layers are held to small models, with no real model of any run; the smallest named mixture is 61 GB in bf16. Godot's runtime makes the default rotation's tables alone. There is one sequence at a time, no top-p, and no blend of a trajectory's pages.
@@ -497,6 +540,13 @@ waeq encode /path/to/hf-model model-mixed.waeq --codec hybrid --hybrid-sub-codec
 #     prediction of uniform encodings is good; its plans are not better than uniform (README).
 waeq plan-bits /path/to/hf-model plan.json --codec hybrid --hybrid-sub-codec spline_quantile --bits 4 \
     --widths 3,4,5,6 --budget-bits 4.25 --hessian-cache /tmp/hessians
+
+# 12. Entropy-coded levels: one uniform grid of cells a tensor, Huffman-coded. --bits is then the
+#     mean code length a weight (4.03 bits/param at 4); --code-bits takes any rate (4.219 is the
+#     4.25 bits/param of a 4-bit archive). With GPTQ: 0.043 nats on the 1.5B (README). Decodes in
+#     Python until WoEQ reads it: about ten minutes for the 1.5B.
+waeq encode /path/to/hf-model model-entropy.waeq --codec hybrid --hybrid-sub-codec entropy_levels \
+    --bits 4 --code-bits 4.219 --compensate gptq --hessian-cache /tmp/hessians
 ```
 
 ## Python API
@@ -563,6 +613,7 @@ token that way.
 [`examples/godot`](examples/godot/README.md) runs the same shaders from GDScript in a game, and
 gives the same tokens. It takes `glslc` and a C compiler (`sh shader/build.sh`);
 [shader/README.md](shader/README.md) has the rest, what is slow included.
+
 ## Benchmarks
 
 ```bash
@@ -577,10 +628,12 @@ python -m benchmarks.probe_bit_sensitivity SRC_DIR PLAN.json OUT.json --context 
     group:mlp.down_proj:0-3:3,5,6 ...      # NLL cost of moving one group of matrices (README, Mixed precision)
 python -m benchmarks.bench_moe_subset SRC_DIR OUT_DIR                         # MoE census + subset encode
 python -m benchmarks.bench_full_model SRC_DIR OUT_DIR --configs gptq_hybrid_pchip_5b --hessian-cache DIR   # compensated archives
+python -m benchmarks.bench_full_model SRC_DIR OUT_DIR --configs v4_hybrid_entropy_4219,gptq_hybrid_entropy_4219 \
+    --hessian-cache DIR                                                       # entropy-coded levels (README, Entropy-coded levels)
 python -m benchmarks.bench_gguf_interop --scratch DIR --output results/v2_gguf_interop.json                 # needs GGUF paths in the environment
 ```
 
-Raw outputs live in `results/` (`v2_*.json`, with `_meta` recording the model, dtype and command).
+Raw outputs live in `results/` (`v*_*.json`, with `_meta` recording the model, dtype and command).
 
 ## Repository layout
 

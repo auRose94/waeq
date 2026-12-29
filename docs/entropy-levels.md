@@ -1,9 +1,10 @@
 # Entropy-coded levels: the plan
 
-**Status:** 2026-12-05. Phases 1, 2 and 3 are done, as commits on the branch `entropy-levels`;
-the other phases are not started. The decisions below stand as recommended. Each phase is a
-commit on that branch, leaves the suite green, and leaves every archive that does not ask for
-the new codec byte for byte what it is today.
+**Status:** 2026-12-05. Phases 1 to 4 are done, as commits on the branch `entropy-levels`
+(Phase 4 without its version number, which waits for a word); phases 5 to 7 are not started.
+The decisions below stand as recommended. Each phase is a commit on that branch, leaves the
+suite green, and leaves every archive that does not ask for the new codec byte for byte what
+it is today.
 
 ## The idea in one paragraph
 
@@ -39,7 +40,9 @@ With GPTQ on top (`--compensate gptq`, the benchmark's WikiText calibration):
 | 3.25 | +0.676, x1.97 | +0.227, x1.26 |
 | 4.25 | +0.139, x1.15 | +0.088, x1.09 |
 
-(The entropy-coded columns there are 3.258 and 4.252 bits/param: GPTQ moves the rate a little.)
+(The entropy-coded columns there are 3.258 and 4.252 bits/param: GPTQ moves the rate a little.
+The 4.25 row of that column is wrong, by the harness's own fault: through archives it is +0.043,
+perplexity x1.04. Phase 4 says how it was found.)
 
 Three more facts that shape the plan:
 
@@ -47,8 +50,8 @@ Three more facts that shape the plan:
   it: -0.015 +/- 0.029, no difference) and 5-bit quality at 4.53 (+0.007 +/- 0.016). The rate is
   a continuous knob, which is why fractional targets are in Phase 2 and not left for later.
 - **GPTQ helps more on these levels than on the shipped ones** (-0.144 at 3.25 bits/param against
-  no difference measured on the shipped 3-bit levels). The two levers are independent: one
-  changes the levels, the other chooses among them.
+  no difference measured on the shipped 3-bit levels; through archives, -0.081 at the 4-bit size
+  as well). The two levers are independent: one changes the levels, the other chooses among them.
 - **Exceptions are a null** on both level sets (the largest 1% kept exactly: -0.002 +/- 0.006 on
   the shipped 4-bit levels), and entropy coding alone at the same size beats them. Not planned.
 
@@ -234,20 +237,65 @@ down. (It was: the suite green with and without WoEQ's module, 340 passed with i
 Done when CI is green and the encode of the 1.5B with compensation runs through the new codec.
 (It was: the suite green with and without WoEQ's module, 354 passed with it on the path.)
 
-### Phase 4: measure it through the real pipeline, and write it down (M)
+### Phase 4: measure it through the real pipeline, and write it down (M). Measured and written
 
-- `benchmarks/bench_full_model.py`: `entropy` configs at code lengths 3, 4, 4.219 and 5, and
-  the 3.219 and 4.219 ones with GPTQ, next to the existing arms of the same size.
-- `results/`: the JSON, with the command recorded as the other results do.
-- README: one collapsible subsection under Results with the paired table; the "No entropy
-  coding" bullet under Limitations replaced by what is true then; the page-codec table in "What
-  equation means here" gains a row. RESEARCH_LOG: a session entry. Version 0.9.0.
+- `benchmarks/bench_full_model.py`: six configs, `v4_hybrid_entropy_3b`, `_4b`, `_4219` and
+  `_5b`, and `gptq_hybrid_entropy_3219` and `_4219`, next to the arms of the same size, and
+  eight pairs among the printed ones. The rate in a name is a mean code length: 4219 is the
+  4.25 bits/param of a 4-bit archive of the page curves, 3219 the 3.25 of a 3-bit one.
+- `results/v4_entropy_qwen25-1.5b.json`, with the command recorded. The page-curve rows are
+  those of the earlier rounds, carried over: this run's source reproduces theirs to 1.5e-5 nats
+  a token, and `v2_hybrid_pchip_4b`, encoded and evaluated again as the control, gives +0.206
+  against their +0.206.
+- Measured, Qwen2.5-1.5B-Instruct, 8 passages, 1,006 tokens, nats against the source:
 
-With the Python decoder at about nine minutes a model (Phase 2), each archive here costs about
-that in evaluation; taking Phase 5 first makes it seconds.
+| Archive | Size | bits/param | Nearest rounding | With GPTQ |
+|---|---:|---:|---:|---:|
+| page curves, 3-bit | 613 MiB | 3.25 | +0.703 +/- 0.049 | +0.678 +/- 0.045 |
+| levels, 3 code bits | 573 MiB | 3.03 | +0.487 +/- 0.046 | |
+| levels, 3-bit size | 615 MiB | 3.26 | | **+0.225 +/- 0.025** |
+| page curves, 4-bit | 797 MiB | 4.25 | +0.206 +/- 0.028 | +0.139 +/- 0.019 |
+| levels, 4 code bits | 757 MiB | 4.03 | +0.160 +/- 0.029 | |
+| levels, 4-bit size | 798 MiB | 4.25 | +0.124 +/- 0.027 | **+0.043 +/- 0.013** |
+| page curves, 5-bit | 981 MiB | 5.25 | +0.061 +/- 0.015 | +0.031 +/- 0.009 |
+| levels, 5 code bits | 941 MiB | 5.03 | +0.048 +/- 0.015 | |
+| page curves, 6-bit | 1165 MiB | 6.25 | +0.010 +/- 0.008 | |
+
+- **At the 4-bit size the levels with GPTQ cost +0.043 +/- 0.013, perplexity x1.04: the 5-bit
+  archives' quality at 19% less.** Against the page curves with GPTQ they are -0.096 +/- 0.021
+  (8 of 8 passages); against them by nearest rounding alone, -0.082 +/- 0.026 (7 of 8). GPTQ is
+  worth -0.081 +/- 0.027 on the levels, where it is worth -0.067 +/- 0.027 on the page curves.
+  They are -0.017 +/- 0.018 from the page curves' 5-bit archive and +0.012 +/- 0.015 from its
+  GPTQ twin: no difference measured with either.
+- **At the 3-bit size they cost +0.225 +/- 0.025, perplexity x1.25 against x2.02**: -0.478 +/-
+  0.048 from the page curves (8 of 8), and +0.019 +/- 0.034 from the page curves' 4-bit archive,
+  at 23% less than that one.
+- Without calibration the levels alone are -0.082 +/- 0.026 at the 4-bit size, -0.217 +/- 0.045
+  at 3 code bits (where the archive is 7% smaller as well) and -0.046 +/- 0.027 at 4 code bits,
+  under two standard errors. At 5 code bits the page curves are within noise (-0.013 +/-
+  0.014), and the levels are +0.037 +/- 0.017 behind the page curves' 6-bit archive.
+- **Against the harness.** Three of the four arms it also ran agree: the levels alone at the
+  4-bit size (+0.124 against +0.123), with GPTQ at the 3-bit size (+0.225 against +0.227). The
+  fourth, GPTQ at the 4-bit size, came out better through archives (+0.043 against +0.088), and
+  the difference is understood: the harness's scratch quantizer gave a cell nothing falls in the
+  level 0, where the codec gives it the middle of its run. Over all 196 matrices, on the
+  encode's own statistics (`results/v4_entropy_empty_cell_qwen25-1.5b.json`), GPTQ's output
+  error is 0.223 of nearest rounding's under the codec's rule, as the encode recorded, and 0.371
+  under the harness's, as the harness recorded. GPTQ moves weights into empty cells; with the
+  level 0 the feedback runs away along the row, and on `down_proj` of layer 2, which holds 8.8%
+  of the model's nearest error, the matrix ends at 1.58x nearest against 0.011x. So the +0.088
+  in the table above was the harness's fault and not the lever's. It took three tries to see:
+  two samples that left that matrix out showed nothing, and the whole model showed it at once.
+- What it cost: 1 h 49 for the seven archives, about ten minutes of Python decoding each. The
+  calibration statistics are collected once, about five minutes. Phase 5 would make the
+  evaluation seconds.
+- README: the subsection "Entropy-coded levels" under Results, a row in the page-codec table,
+  a command-line example, and the two Limitations bullets that were no longer true. RESEARCH_LOG:
+  Session 32. **The version number is not bumped**: that is a word for Rose to give.
 
 Done when the numbers through archives agree with the harness within its standard errors, or the
-difference is understood and written down.
+difference is understood and written down. (They do, three of four; the fourth is the harness's
+error, above.)
 
 ### Phase 5: WoEQ reads it (M to L)
 

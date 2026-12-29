@@ -22,7 +22,14 @@ DECODERS = ("auto", "native", "python")
 # interleaved with those of the pattern beside it. Those the Python assembly places instead.
 CONTIGUOUS_JOINS = (None, 1)
 # The dtypes the module decodes to, by the names it gives them.
-DTYPES = {torch.bfloat16: "bfloat16", torch.float16: "float16", torch.float32: "float32", torch.float64: "float64"}
+DTYPES = {
+    torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
+    torch.float32: "float32",
+    torch.float64: "float64",
+    torch.float8_e4m3fn: "float8_e4m3fn",
+    torch.float8_e5m2: "float8_e5m2",
+}
 # From this many elements on, a tensor is worth the pool of workers the module starts;
 # below it the pool costs more than the decode.
 NATIVE_POOL_ELEMENTS = 1 << 20

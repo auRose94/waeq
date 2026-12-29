@@ -14,8 +14,11 @@ OUT_DIR/results.json (per-token NLLs included, so any two configs can be compare
 and a config is skipped if already present.
 
 Config names: v1 = Chebyshev quantile curve, v2 = PCHIP curve or block DCT + Chebyshev
-curve, v3 = block DCT + PCHIP curve; "hybrid" means every real page is kept and the
-cross-layer spline is the identity, so these measure the page codec alone. Configs with a
+curve, v3 = block DCT + PCHIP curve, v4 = entropy-coded levels (docs/entropy-levels.md),
+whose rate is a mean code length: 4219 is 4.219 code bits a weight, the 4.25 bits/param of a
+4-bit archive with its page curves, and 3219 the 3.25 of a 3-bit one; "hybrid" means every
+real page is kept and the cross-layer spline is the identity, so these measure the page codec
+alone. Configs with a
 "gptq_" / "gptqact_" / "imatrix_" prefix encode the same pages with error compensation
 (column-wise error feedback, the same with activation order, importance-weighted codebooks);
 their input statistics come from WikiText-103 validation blocks. "mixs_" / "mixe_" configs
@@ -137,6 +140,33 @@ CONFIGS: dict[str, CodecConfig] = {
     "gptq_hybrid_pchip_3b": CodecConfig(
         codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile",
         bits=3, num_knots=8, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
+    ),
+    # Entropy-coded levels (docs/entropy-levels.md): one uniform grid a tensor and one Huffman
+    # code, a float16 scale a page. The rate is a mean code length, so 4219 is the size of a
+    # 4-bit archive of the page curves, its scales included, and 3219 of a 3-bit one.
+    "v4_hybrid_entropy_3b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="entropy_levels",
+        bits=3, page_size=512,
+    ),
+    "v4_hybrid_entropy_4b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="entropy_levels",
+        bits=4, page_size=512,
+    ),
+    "v4_hybrid_entropy_4219": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="entropy_levels",
+        bits=4, code_bits=4.219, page_size=512,
+    ),
+    "v4_hybrid_entropy_5b": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="entropy_levels",
+        bits=5, page_size=512,
+    ),
+    "gptq_hybrid_entropy_3219": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="entropy_levels",
+        bits=3, code_bits=3.219, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
+    ),
+    "gptq_hybrid_entropy_4219": CodecConfig(
+        codec="hybrid", trajectory_mode="spline", hybrid_sub_codec="entropy_levels",
+        bits=4, code_bits=4.219, page_size=512, compensate="gptq", calibration_samples=CALIB_SAMPLES,
     ),
 }
 
@@ -384,6 +414,15 @@ PAIRS = (
     ("v2_hybrid_pchip_3b", "mixn_pchip_3e8"),
     ("v2_hybrid_pchip_3b", "mixn_pchip_3e8w"),
     ("mixn_pchip_3e8", "mixn_pchip_3e8w"),
+    # entropy-coded levels against the page curves, at the widths and at the size of their archives
+    ("v2_hybrid_pchip_3b", "v4_hybrid_entropy_3b"),
+    ("v2_hybrid_pchip_4b", "v4_hybrid_entropy_4b"),
+    ("v2_hybrid_pchip_5b", "v4_hybrid_entropy_5b"),
+    ("v2_hybrid_pchip_4b", "v4_hybrid_entropy_4219"),
+    ("v2_hybrid_pchip_3b", "gptq_hybrid_entropy_3219"),
+    ("gptq_hybrid_pchip_3b", "gptq_hybrid_entropy_3219"),
+    ("v4_hybrid_entropy_4219", "gptq_hybrid_entropy_4219"),
+    ("gptq_hybrid_pchip_4b", "gptq_hybrid_entropy_4219"),
 )
 
 
